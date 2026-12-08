@@ -1,0 +1,19 @@
+[project]
+name = "ascend-apex-hub"
+version = "0.1.0"
+description = "Knowledge collaboration and governance for Ascend Apex"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "alembic>=1.14,<2",
+    "fastapi>=0.115,<1",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2,<3",
+    "sqlalchemy>=2.0,<3",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["ruff>=0.11,<1"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

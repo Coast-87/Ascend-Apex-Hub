@@ -1,0 +1,46 @@
+x-hub: &hub
+  build: .
+  image: ascend-apex-hub:dev
+  environment:
+    PGHOST: postgres
+    PGDATABASE: apex
+    PGUSER: apex
+    PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: apex
+      POSTGRES_USER: apex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "apex", "-d", "apex"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    <<: *hub
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *hub
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${APEX_HTTP_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health/ready', timeout=4)"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
