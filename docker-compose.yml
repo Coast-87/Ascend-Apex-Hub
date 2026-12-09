@@ -24,13 +24,26 @@ services:
 
   migrate:
     <<: *hub
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-ec", "alembic upgrade head && python -m app.admin provision-local-api"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: apex
+      PGUSER: apex
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      APEX_API_PASSWORD: ${APEX_API_PASSWORD:-}
+      APEX_WORKER_PASSWORD: ${APEX_WORKER_PASSWORD:-}
     depends_on:
       postgres:
         condition: service_healthy
 
   api:
     <<: *hub
+    environment:
+      PGHOST: postgres
+      PGDATABASE: apex
+      PGUSER: apex_api
+      PGPASSWORD: ${APEX_API_PASSWORD:-${POSTGRES_PASSWORD}}
+      APEX_GLOBAL_ADMIN_TOKEN: ${APEX_GLOBAL_ADMIN_TOKEN:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -41,6 +54,19 @@ services:
       interval: 3s
       timeout: 5s
       retries: 10
+
+  governor:
+    <<: *hub
+    profiles: ["governance"]
+    command: ["python", "-m", "app.worker"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: apex
+      PGUSER: apex_worker
+      PGPASSWORD: ${APEX_WORKER_PASSWORD:-${APEX_API_PASSWORD:-${POSTGRES_PASSWORD}}}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 volumes:
   postgres-data:

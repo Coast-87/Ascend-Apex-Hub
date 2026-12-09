@@ -24,7 +24,13 @@ def liveness() -> HealthStatus:
 def readiness(request: Request, response: Response) -> HealthStatus:
     try:
         with request.app.state.database_engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
+            with connection.begin():
+                connection.execute(
+                    text(
+                        "SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = '2000ms'"
+                    )
+                )
+                connection.execute(text("SELECT 1"))
     except (DBAPIError, TimeoutError):
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return HealthStatus(status="unavailable")

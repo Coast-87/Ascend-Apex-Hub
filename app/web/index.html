@@ -1,0 +1,864 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>工作台 · Ascend Apex Hub</title>
+  <link rel="stylesheet" href="/manage/assets/dashboard.css?v=13">
+  <link rel="stylesheet" href="/manage/assets/flow.css?v=13">
+  <script type="module" src="/manage/assets/dashboard.js?v=14"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb ambient-orb-teal"></div>
+    <div class="ambient-orb ambient-orb-indigo"></div>
+  </div>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <div class="topbar-left">
+        <a class="brand" href="/" title="返回首页">
+          <span class="apex-mark" aria-hidden="true"></span>
+          <span class="brand-text">Ascend Apex Hub</span>
+        </a>
+        <button class="space-pill" id="connection-button" type="button" aria-haspopup="dialog" data-connected="false">
+          <span class="space-pill-dot" aria-hidden="true"></span>
+          <span id="space-label">加载工作区...</span>
+          <span class="space-pill-count" id="space-count-badge" hidden></span>
+        </button>
+      </div>
+
+      <nav class="view-tabs" aria-label="主视图切换" role="tablist">
+        <button class="view-tab" type="button" role="tab" id="tab-overview" data-view="overview" aria-selected="true" aria-controls="view-overview">工作台</button>
+        <button class="view-tab" type="button" role="tab" id="tab-knowledge" data-view="knowledge" aria-selected="false" aria-controls="view-knowledge">知识库</button>
+        <button class="view-tab" type="button" role="tab" id="tab-proposals" data-view="proposals" aria-selected="false" aria-controls="view-proposals">提案与流转</button>
+        <button class="view-tab" type="button" role="tab" id="tab-families" data-view="families" aria-selected="false" aria-controls="view-families">算子族</button>
+        <button class="view-tab" type="button" role="tab" id="tab-members" data-view="members" aria-selected="false" aria-controls="view-members">成员与凭据 <span class="tab-badge" id="members-tab-badge" hidden>0</span></button>
+        <button class="view-tab" type="button" role="tab" id="tab-teams" data-view="teams" aria-selected="false" aria-controls="view-teams" hidden>多团队 <span class="tab-badge" id="teams-tab-badge" hidden>0</span></button>
+      </nav>
+
+      <div class="topbar-right">
+        <time class="refreshed-time" id="refreshed-at" hidden>等待同步</time>
+
+        <button class="icon-button" id="refresh-button" type="button" title="刷新数据" aria-label="刷新数据">
+          <span class="refresh-icon" aria-hidden="true"></span>
+        </button>
+
+        <button class="icon-button" id="theme-toggle" type="button" title="切换浅色 / 深色主题" aria-label="切换明暗主题" aria-pressed="true">
+          <span class="theme-icon" aria-hidden="true"></span>
+        </button>
+
+        <button class="user-pill" id="user-pill" type="button" hidden aria-haspopup="dialog" title="账号设置、切换团队与退出登录">
+          <span class="user-pill-avatar" id="user-pill-avatar">A</span>
+          <span class="user-pill-name" id="user-pill-name">未登录</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell dashboard" id="main">
+    <p class="notice" id="page-message" role="status" hidden></p>
+
+    <!-- VIEW 1: CLEAN WORKSPACE HOME -->
+    <div class="view-panel" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <section class="ws-header">
+        <div>
+          <h1 class="ws-greeting" id="ws-greeting">工作台</h1>
+          <p class="ws-context" id="ws-context">正在同步当前团队空间...</p>
+        </div>
+        <div class="ws-header-actions">
+          <button class="button button-ghost button-sm" id="ws-my-token-btn" type="button">生成我的 API Token</button>
+          <button class="button button-glow button-sm" id="ws-add-account-btn" type="button" hidden>+ 添加成员账号</button>
+        </div>
+      </section>
+
+      <section class="ws-stats-grid" aria-label="工作区关键指标">
+        <button class="ws-stat-card" type="button" data-jump-view="knowledge">
+          <span class="ws-stat-label">当前知识库版本</span>
+          <strong class="ws-stat-value" id="ws-stat-release">—</strong>
+          <span class="ws-stat-sub" id="ws-stat-release-sub">点击浏览已发布知识</span>
+        </button>
+        <button class="ws-stat-card" type="button" data-jump-view="proposals">
+          <span class="ws-stat-label">待处理提案</span>
+          <strong class="ws-stat-value" id="ws-stat-pending">—</strong>
+          <span class="ws-stat-sub" id="ws-stat-pending-sub">待审、补证或争议记录</span>
+        </button>
+        <button class="ws-stat-card" type="button" data-jump-view="members">
+          <span class="ws-stat-label">团队成员账号</span>
+          <strong class="ws-stat-value" id="ws-stat-accounts">—</strong>
+          <span class="ws-stat-sub" id="ws-stat-accounts-sub">点击管理账号与角色</span>
+        </button>
+        <button class="ws-stat-card" type="button" data-jump-view="members">
+          <span class="ws-stat-label">活跃 API Token</span>
+          <strong class="ws-stat-value" id="ws-stat-tokens">—</strong>
+          <span class="ws-stat-sub" id="ws-stat-tokens-sub">供 Skill / MCP / NPU 调用</span>
+        </button>
+      </section>
+
+      <section class="ws-section" aria-labelledby="ws-tasks-heading">
+        <h2 class="ws-section-title" id="ws-tasks-heading">常用操作</h2>
+        <div class="ws-action-grid">
+          <button class="ws-action-tile" type="button" data-jump-view="members">
+            <span class="ws-action-title">管理团队成员与凭据</span>
+            <span class="ws-action-desc">创建或停用内部登录账号、调整成员角色，以及签发、轮换和吊销 API Token。</span>
+          </button>
+          <button class="ws-action-tile" type="button" data-jump-view="knowledge">
+            <span class="ws-action-title">检索团队知识库</span>
+            <span class="ws-action-desc">按芯片型号、算子类型与关键词查找已发布的实测铁律和参数边界。</span>
+          </button>
+          <button class="ws-action-tile" type="button" data-jump-view="proposals">
+            <span class="ws-action-title">审核提案与流转监控</span>
+            <span class="ws-action-desc">处理新提交的知识候选、查看入库流水线、核对签名快照或回滚版本。</span>
+          </button>
+          <button class="ws-action-tile" type="button" data-jump-view="families">
+            <span class="ws-action-title">算子族与复验证据</span>
+            <span class="ws-action-desc">维护已批准的算子族模板、核验实验证据并追踪历史条目失效记录。</span>
+          </button>
+        </div>
+      </section>
+
+      <div class="ws-bottom-grid">
+        <section class="panel ws-card">
+          <div class="ws-card-head">
+            <h2>最近提案</h2>
+            <button class="inline-action" type="button" data-jump-view="proposals">查看全部 →</button>
+          </div>
+          <ul class="ws-recent-list" id="ws-recent-list" hidden></ul>
+          <p class="ws-card-empty" id="ws-recent-empty">当前没有待处理提案，知识库运行正常。</p>
+        </section>
+
+        <section class="panel ws-card">
+          <div class="ws-card-head">
+            <h2>本地 Skill / NPU 接入</h2>
+          </div>
+          <p class="ws-connect-note">NPU 容器与命令行工具需使用 API Token（<code>apx_...</code>）接入，不会受网页登录状态影响。</p>
+          <div class="ws-endpoint-row">
+            <span>服务地址</span>
+            <code id="ws-origin-code">...</code>
+          </div>
+          <div class="ws-card-actions">
+            <button class="button button-ghost button-sm" id="ws-card-token-btn" type="button">签发我的 API Token</button>
+            <button class="button button-ghost button-sm" id="ws-copy-env-btn" type="button">复制接入环境变量</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- VIEW 2: PROPOSALS, FLOW PIPELINE & RELEASE TELEMETRY -->
+    <div class="view-panel" id="view-proposals" role="tabpanel" aria-labelledby="tab-proposals" hidden>
+      <div class="team-switcher-strip" id="overview-team-switcher" hidden aria-label="快速切换当前聚焦团队"></div>
+
+      <section class="panel flow-panel reveal" id="flow" aria-labelledby="flow-title">
+        <div class="flow-header">
+          <div class="flow-title-group">
+            <div class="section-title-row">
+              <h2 id="flow-title">知识流转全景</h2>
+              <span class="live-badge" id="flow-live-badge" data-state="idle">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span id="flow-live-text">待接入</span>
+              </span>
+            </div>
+          </div>
+          <div class="flow-tools">
+            <div class="probe-group" aria-label="服务健康探针">
+              <span class="probe-chip" id="api-status" data-state="neutral" title="API 存活探针 /health/live">
+                <span class="probe-dot" aria-hidden="true"></span>
+                <span class="probe-name">API</span>
+                <span class="probe-value">检测中</span>
+              </span>
+              <span class="probe-chip" id="database-status" data-state="neutral" title="数据库就绪探针 /health/ready">
+                <span class="probe-dot" aria-hidden="true"></span>
+                <span class="probe-name">DB</span>
+                <span class="probe-value">检测中</span>
+              </span>
+            </div>
+            <ul class="flow-legend" aria-label="连线说明">
+              <li><span class="legend-main" aria-hidden="true"></span>主流程</li>
+              <li><span class="legend-loop" aria-hidden="true"></span>复验与回流</li>
+            </ul>
+            <button class="button button-ghost button-sm" id="flow-motion-toggle" type="button" aria-pressed="true">运转动效</button>
+          </div>
+        </div>
+
+        <div class="flow-map" id="flow-map" data-motion="on">
+          <canvas id="flow-lines" aria-hidden="true"></canvas>
+          <canvas id="flow-motion" aria-hidden="true"></canvas>
+          <div class="flow-zones" id="flow-zones">
+            <div class="flow-zone flow-zone-client" aria-label="本地客户端域">
+              <span class="zone-label">本地客户端</span>
+              <div class="zone-grid zone-grid-client" id="flow-nodes-client"></div>
+            </div>
+            <div class="flow-zone flow-zone-hub" aria-label="Hub 治理中枢域">
+              <span class="zone-label">Hub 治理中枢</span>
+              <div class="zone-grid zone-grid-hub" id="flow-nodes-hub"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flow-detail" id="flow-detail" aria-live="polite" tabindex="-1">
+          <div class="flow-detail-primary">
+            <div class="flow-detail-head">
+              <h3 id="flow-detail-title">团队知识库</h3>
+              <span class="flow-detail-pill" id="flow-detail-status">连接后查看知识库</span>
+            </div>
+            <p id="flow-detail-description"></p>
+          </div>
+          <div class="flow-detail-meta">
+            <p id="flow-detail-route"></p>
+            <div class="flow-detail-actions">
+              <a class="inline-action" id="flow-detail-link" hidden></a>
+              <button class="button button-ghost button-sm" id="flow-detail-back" type="button">返回节点</button>
+            </div>
+          </div>
+        </div>
+        <noscript><p class="flow-noscript">用户与 Agent 经 Skill 接入 Hub，候选经过治理和复验后发布到知识库，签名快照再同步回本地。启用 JavaScript 可查看状态。</p></noscript>
+      </section>
+
+      <div class="bento-grid">
+        <section class="panel candidates-panel reveal" id="candidates" aria-labelledby="candidates-title">
+          <div class="candidate-heading">
+            <div>
+              <h2 id="candidates-title">候选记录</h2>
+              <p id="candidate-count">连接后查看当前团队的提交与治理结果。</p>
+            </div>
+            <form class="lookup-form" id="lookup-form">
+              <label class="visually-hidden" for="proposal-id">候选 UUID</label>
+              <div class="search-field">
+                <span class="search-icon" aria-hidden="true"></span>
+                <input id="proposal-id" type="search" placeholder="输入完整候选 UUID 精准定位..." required autocomplete="off" spellcheck="false" disabled>
+              </div>
+              <button class="button button-ghost button-sm" type="submit" id="lookup-button" disabled>定位</button>
+            </form>
+          </div>
+
+          <div class="filter-bar" id="status-pills" role="group" aria-label="按治理状态筛选">
+            <button type="button" class="filter-pill" data-status="" aria-pressed="true" disabled>全部</button>
+            <button type="button" class="filter-pill" data-status="pending" aria-pressed="false" disabled>待审</button>
+            <button type="button" class="filter-pill" data-status="reviewing" aria-pressed="false" disabled>审查中</button>
+            <button type="button" class="filter-pill" data-status="needs_evidence" aria-pressed="false" disabled>待补证</button>
+            <button type="button" class="filter-pill" data-status="disputed" aria-pressed="false" disabled>有争议</button>
+            <button type="button" class="filter-pill" data-status="accepted" aria-pressed="false" disabled>已接受</button>
+            <button type="button" class="filter-pill" data-status="rejected" aria-pressed="false" disabled>已拒绝</button>
+          </div>
+
+          <p class="lookup-message" id="lookup-message" role="status" hidden></p>
+
+          <div class="records" id="records" hidden>
+            <table>
+              <caption class="visually-hidden">当前团队的最近候选记录</caption>
+              <thead>
+                <tr>
+                  <th scope="col">候选 / 提交者</th>
+                  <th scope="col">治理状态</th>
+                  <th scope="col">处理原因</th>
+                  <th scope="col">收件时间</th>
+                </tr>
+              </thead>
+              <tbody id="proposal-rows"></tbody>
+            </table>
+          </div>
+          <div class="empty-state" id="candidate-empty">
+            <p id="candidate-empty-text">连接空间后可查看候选状态与处理原因。</p>
+          </div>
+        </section>
+
+        <div class="telemetry-stack">
+          <section class="panel release-panel reveal" id="release-panel" aria-labelledby="release-title">
+            <div class="panel-heading">
+              <div>
+                <h2 id="release-title">发布快照</h2>
+                <p id="release-caption"></p>
+              </div>
+              <span class="release-signature" id="release-signature" data-signed="false">未连接</span>
+            </div>
+
+            <div class="release-hero">
+              <div class="release-number" id="release-number">—</div>
+              <span class="release-parent" id="release-parent" hidden></span>
+            </div>
+
+            <dl class="release-metrics">
+              <div>
+                <dt>清单条目</dt>
+                <dd id="release-entries">—</dd>
+              </div>
+              <div>
+                <dt>撤销序号</dt>
+                <dd id="release-epoch">—</dd>
+              </div>
+              <div>
+                <dt>算子族</dt>
+                <dd id="release-families">—</dd>
+              </div>
+            </dl>
+
+            <div class="hash-strip">
+              <span class="hash-label">MANIFEST</span>
+              <code class="hash-value" id="release-hash">—</code>
+              <button class="copy-chip" id="copy-hash-button" type="button" hidden>复制</button>
+              <button class="copy-chip copy-chip-danger" id="rollback-button" type="button" hidden>回滚</button>
+            </div>
+          </section>
+
+          <section class="panel queue-panel reveal" id="queue-panel" aria-labelledby="queue-title">
+            <div class="panel-heading">
+              <div>
+                <h2 id="queue-title">治理队列</h2>
+                <p id="queue-description">连接后显示当前团队任务。</p>
+              </div>
+              <div class="queue-total">
+                <strong id="queue-total">—</strong>
+                <span>总任务</span>
+              </div>
+            </div>
+
+            <div class="segmented-bar" id="queue-segmented-bar" aria-hidden="true">
+              <span class="seg seg-completed" data-seg="completed"></span>
+              <span class="seg seg-running" data-seg="running"></span>
+              <span class="seg seg-pending" data-seg="pending"></span>
+              <span class="seg seg-dead" data-seg="dead"></span>
+            </div>
+
+            <div class="queue-grid">
+              <div class="queue-stat" data-job="pending">
+                <span class="stat-label"><i class="dot dot-pending"></i>待处理</span>
+                <output aria-live="off">—</output>
+              </div>
+              <div class="queue-stat" data-job="running">
+                <span class="stat-label"><i class="dot dot-running"></i>执行中</span>
+                <output aria-live="off">—</output>
+              </div>
+              <div class="queue-stat" data-job="completed">
+                <span class="stat-label"><i class="dot dot-completed"></i>已结束</span>
+                <output aria-live="off">—</output>
+              </div>
+              <div class="queue-stat" data-job="dead">
+                <span class="stat-label"><i class="dot dot-dead"></i>重试耗尽</span>
+                <output aria-live="off">—</output>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- VIEW 2: MULTI-TEAM COMMAND WALL & WHO'S DOING WHAT -->
+    <div class="view-panel" id="view-teams" role="tabpanel" aria-labelledby="tab-teams" hidden>
+      <section class="teams-wall-section">
+        <div class="wall-header">
+          <div>
+            <h2>多团队态势</h2>
+            <p id="teams-wall-subtitle"></p>
+          </div>
+          <div class="connect-banner-actions">
+            <button class="button button-ghost button-sm" id="global-admin-button" type="button">全局管理员汇总</button>
+            <button class="button button-ghost button-sm" id="admin-create-space-btn" type="button" hidden>+ 新建团队空间</button>
+            <button class="button button-glow button-sm" id="teams-add-button" type="button">+ 接入团队</button>
+          </div>
+        </div>
+        <div class="team-cards-grid" id="team-cards-grid"></div>
+      </section>
+
+      <div class="activity-bento">
+        <section class="panel subview-panel">
+          <div class="subview-header">
+            <div>
+              <h2>谁在干什么</h2>
+            </div>
+          </div>
+          <div class="filter-bar" id="activity-team-filter" role="group" aria-label="按团队筛选动态"></div>
+
+          <div class="activity-block">
+            <h3 class="block-label">进行中任务</h3>
+            <div class="work-list" id="active-work-list"></div>
+            <p class="block-empty" id="active-work-empty">暂无进行中任务。</p>
+          </div>
+
+          <div class="activity-block">
+            <h3 class="block-label">活跃成员</h3>
+            <div class="agents-grid" id="active-agents-list"></div>
+            <p class="block-empty" id="active-agents-empty">暂无活跃成员。</p>
+          </div>
+        </section>
+
+        <section class="panel subview-panel">
+          <div class="subview-header">
+            <div>
+              <h2>实时动态</h2>
+            </div>
+            <span class="count-pill" id="activity-feed-count">0 条</span>
+          </div>
+          <ol class="activity-feed" id="activity-feed"></ol>
+          <div class="empty-state" id="activity-feed-empty">
+            <p>接入团队空间后，这里会实时汇聚各团队最新操作记录。</p>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- VIEW 3: FLAGSHIP KNOWLEDGE VAULT & READER -->
+    <div class="view-panel" id="view-knowledge" role="tabpanel" aria-labelledby="tab-knowledge" hidden>
+      <div class="kb-shell">
+        <section class="panel kb-toolbar">
+          <form class="kb-search-row" id="knowledge-search-form">
+            <div class="kb-search-box">
+              <span class="search-icon" aria-hidden="true"></span>
+              <input id="knowledge-query" type="search" placeholder="检索算子定律、优化策略、错误码或硬件边界..." autocomplete="off" disabled>
+              <kbd class="kb-kbd" aria-hidden="true">/</kbd>
+            </div>
+            <div class="kb-context-inputs">
+              <input id="kb-soc-filter" type="search" placeholder="SoC (如 Ascend910B)" autocomplete="off" disabled>
+              <input id="kb-op-filter" type="search" placeholder="算子名" autocomplete="off" disabled>
+            </div>
+            <button class="button button-glow" id="knowledge-search-btn" type="submit" disabled>检索</button>
+          </form>
+
+          <div class="kb-facets-row">
+            <div class="kb-facet-group" id="kb-grade-pills" role="group" aria-label="按验证等级筛选">
+              <button type="button" class="filter-pill" data-kb-grade="" aria-pressed="true" disabled>全部等级</button>
+              <button type="button" class="filter-pill" data-kb-grade="L2" aria-pressed="false" disabled>L2 跨题验证</button>
+              <button type="button" class="filter-pill" data-kb-grade="L1" aria-pressed="false" disabled>L1 实测验证</button>
+            </div>
+            <div class="kb-facet-group" id="kb-enforcement-pills" role="group" aria-label="按约束级别筛选">
+              <button type="button" class="filter-pill" data-kb-enf="" aria-pressed="true" disabled>全部规则</button>
+              <button type="button" class="filter-pill" data-kb-enf="protected_rule" aria-pressed="false" disabled>受保护</button>
+              <button type="button" class="filter-pill" data-kb-enf="hard_ban" aria-pressed="false" disabled>硬性禁止</button>
+              <button type="button" class="filter-pill" data-kb-enf="conditional_warn" aria-pressed="false" disabled>条件告警</button>
+              <button type="button" class="filter-pill" data-kb-enf="advice" aria-pressed="false" disabled>优化建议</button>
+            </div>
+            <span class="kb-stats-pill" id="knowledge-subtitle">未接入快照</span>
+          </div>
+        </section>
+
+        <section class="panel kb-workspace">
+          <aside class="kb-nav-pane" aria-label="知识目录">
+            <div class="kb-list" id="knowledge-list"></div>
+            <div class="kb-list-empty" id="knowledge-empty">
+              <p id="knowledge-empty-text">接入团队空间后可浏览已发布知识库。</p>
+            </div>
+          </aside>
+
+          <article class="kb-reader-pane" id="kb-reader" aria-live="polite">
+            <div class="kb-reader-empty" id="kb-reader-empty">
+              <div class="kb-empty-glyph" aria-hidden="true">◇</div>
+              <h3>选择一条知识条目阅读</h3>
+              <p>左侧支持键盘 ↑ / ↓ 快速切换，右侧自动结构化呈现适用条件、边界与实测证据。</p>
+            </div>
+            <div class="kb-article" id="kb-article" hidden></div>
+          </article>
+        </section>
+      </div>
+    </div>
+
+    <!-- VIEW 4: FAMILIES & INVALIDATIONS -->
+    <div class="view-panel" id="view-families" role="tabpanel" aria-labelledby="tab-families" hidden>
+      <div class="families-layout">
+        <section class="panel subview-panel">
+          <div class="subview-header">
+            <div>
+              <h2>算子族注册表</h2>
+              <p id="families-subtitle">当前发布快照中已获维护者批准的算子族与模板。</p>
+            </div>
+            <span class="count-pill" id="families-count">0 族</span>
+          </div>
+          <div class="family-cards" id="family-cards"></div>
+          <div class="empty-state" id="families-empty">
+            <p id="families-empty-text">连接空间后查看当前版本注册的算子族。</p>
+          </div>
+        </section>
+
+        <section class="panel subview-panel">
+          <div class="subview-header">
+            <div>
+              <h2>撤销事件时间线</h2>
+              <p id="invalidations-subtitle">按撤销序号追踪历史条目失效记录。</p>
+            </div>
+            <span class="count-pill" id="invalidations-count">Epoch 0</span>
+          </div>
+          <ol class="invalidation-timeline" id="invalidation-timeline"></ol>
+          <div class="empty-state" id="invalidations-empty">
+            <p id="invalidations-empty-text">暂无撤销事件记录。</p>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel subview-panel maintainer-panel" id="maintainer-evidence-panel" hidden>
+        <div class="subview-header">
+          <div>
+            <h2>维护者证据核验</h2>
+          </div>
+          <span class="count-pill" id="evidence-count">0 条</span>
+        </div>
+        <div class="evidence-grid" id="evidence-list"></div>
+        <div class="empty-state" id="evidence-empty">
+          <p>当前团队暂无实测证据记录。</p>
+        </div>
+      </section>
+    </div>
+
+    <!-- VIEW 5: MEMBER ACCOUNTS & API TOKEN MANAGEMENT -->
+    <div class="view-panel" id="view-members" role="tabpanel" aria-labelledby="tab-members" hidden>
+      <section class="members-header-bar">
+        <div>
+          <h2>成员账号与 API Token 管理</h2>
+          <p id="members-subtitle">成员用账号密码登录工作台；下方 API Token 专供 Skill <code>query-dir</code>、MCP 与 NPU 容器调用并绑定到具体成员名下。</p>
+        </div>
+        <div class="connect-banner-actions">
+          <button class="button button-ghost button-sm" id="members-refresh-btn" type="button" disabled>刷新</button>
+          <button class="button button-ghost button-sm" id="my-token-issue-btn" type="button" hidden>+ 签发我的 API Token</button>
+          <button class="button button-glow button-sm" id="account-create-btn" type="button" disabled>+ 添加成员账号</button>
+        </div>
+      </section>
+
+      <div class="members-kpi-grid" id="members-kpi-grid">
+        <article class="panel kpi-card">
+          <span class="kpi-label">成员账号</span>
+          <strong class="kpi-value" id="kpi-accounts-total">—</strong>
+          <span class="kpi-sub" id="kpi-accounts-sub">本团队绑定成员</span>
+        </article>
+        <article class="panel kpi-card kpi-card-teal">
+          <span class="kpi-label">活跃 API Token</span>
+          <strong class="kpi-value" id="kpi-members-active">—</strong>
+          <span class="kpi-sub">有效且未吊销（总计 <span id="kpi-members-total">—</span>）</span>
+        </article>
+        <article class="panel kpi-card kpi-card-amber">
+          <span class="kpi-label">72h 内到期 Token</span>
+          <strong class="kpi-value" id="kpi-members-expiring">—</strong>
+          <span class="kpi-sub">建议提前轮换续期</span>
+        </article>
+        <article class="panel kpi-card kpi-card-muted">
+          <span class="kpi-label">已过期 / 吊销</span>
+          <strong class="kpi-value" id="kpi-members-inactive">—</strong>
+          <span class="kpi-sub">失效凭据审计留痕</span>
+        </article>
+      </div>
+
+      <!-- SECTION A: REAL USER ACCOUNTS -->
+      <section class="panel subview-panel members-table-panel accounts-section-panel">
+        <div class="subview-header">
+          <div>
+            <h3>团队成员账号</h3>
+            <p class="member-sub-meta">网页控制台登录账户 · 停用账号将同时自动吊销其会话与名下全部 API Token</p>
+          </div>
+          <span class="count-pill" id="accounts-count-pill">0 人</span>
+        </div>
+
+        <p class="notice" id="accounts-permission-notice" role="status" hidden></p>
+
+        <div class="records members-records" id="accounts-table-wrap" hidden>
+          <table>
+            <caption class="visually-hidden">当前团队成员账号清单</caption>
+            <thead>
+              <tr>
+                <th scope="col">成员 / 登录账号</th>
+                <th scope="col">团队角色</th>
+                <th scope="col">账号状态</th>
+                <th scope="col">名下活跃 Token</th>
+                <th scope="col">最近登录</th>
+                <th scope="col">管理操作</th>
+              </tr>
+            </thead>
+            <tbody id="accounts-tbody"></tbody>
+          </table>
+        </div>
+        <div class="empty-state" id="accounts-empty">
+          <p id="accounts-empty-text">以维护者身份登录后可查看和添加团队成员账号。</p>
+        </div>
+      </section>
+
+      <!-- SECTION B: API TOKENS FOR SKILL / MCP / NPU -->
+      <section class="panel subview-panel members-table-panel">
+        <div class="subview-header">
+          <div>
+            <h3>API Token（Skill / MCP / NPU 容器专用）</h3>
+            <p class="member-sub-meta">供命令行与 AI Agent 无交互访问；每把 Token 均绑定创建人并可随时单独吊销或轮换</p>
+          </div>
+          <button class="button button-ghost button-sm" id="member-issue-btn" type="button" disabled>+ 签发团队 API Token</button>
+        </div>
+
+        <div class="members-toolbar">
+          <div class="filter-bar" id="member-status-pills" role="group" aria-label="按 Token 状态筛选">
+            <button type="button" class="filter-pill" data-member-status="" aria-pressed="true" disabled>全部</button>
+            <button type="button" class="filter-pill" data-member-status="active" aria-pressed="false" disabled>活跃</button>
+            <button type="button" class="filter-pill" data-member-status="expiring_soon" aria-pressed="false" disabled>即将过期</button>
+            <button type="button" class="filter-pill" data-member-status="expired" aria-pressed="false" disabled>已过期</button>
+            <button type="button" class="filter-pill" data-member-status="revoked" aria-pressed="false" disabled>已吊销</button>
+          </div>
+          <div class="search-field member-search-field">
+            <span class="search-icon" aria-hidden="true"></span>
+            <input id="member-search-input" type="search" placeholder="按备注、归属人、UUID 或权限筛选..." autocomplete="off" disabled>
+          </div>
+        </div>
+
+        <p class="notice" id="members-permission-notice" role="status" hidden></p>
+
+        <div class="records members-records" id="members-table-wrap" hidden>
+          <table>
+            <caption class="visually-hidden">当前团队 API Token 凭据清单</caption>
+            <thead>
+              <tr>
+                <th scope="col">Token 备注 / 归属人</th>
+                <th scope="col">状态</th>
+                <th scope="col">权限范围</th>
+                <th scope="col">贡献与活跃</th>
+                <th scope="col">有效期</th>
+                <th scope="col">管理操作</th>
+              </tr>
+            </thead>
+            <tbody id="members-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="empty-state" id="members-empty">
+          <p id="members-empty-text">接入团队维护者凭据后查看和管理团队 API Token。</p>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ADD / EDIT USER ACCOUNT DIALOG -->
+  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
+    <div class="dialog-head">
+      <span class="eyebrow" id="account-dialog-eyebrow">TEAM ACCOUNT</span>
+      <h2 id="account-dialog-title">添加成员账号</h2>
+    </div>
+    <p class="dialog-description" id="account-dialog-desc">创建团队内部成员登录账号（用户名或邮箱均可），账号关闭公开注册，仅维护者可添加。</p>
+
+    <form id="account-form">
+      <input type="hidden" id="account-edit-id" value="">
+
+      <div class="two-col-fields">
+        <div id="account-username-group">
+          <label class="field-label" for="account-username-input">登录账号（用户名或邮箱）</label>
+          <input id="account-username-input" type="text" maxlength="80" placeholder="例如：zhangsan 或 zhang@lab.cn" required autocomplete="off">
+        </div>
+        <div>
+          <label class="field-label" for="account-display-input">成员显示名</label>
+          <input id="account-display-input" type="text" maxlength="80" placeholder="例如：张三" required autocomplete="off">
+        </div>
+      </div>
+
+      <label class="field-label" for="account-role-select">团队角色</label>
+      <select id="account-role-select" class="select-input">
+        <option value="contributor">算子研发（contributor — 读写知识、传证据、领复验）</option>
+        <option value="reader">只读成员（reader — 检索与浏览知识库）</option>
+        <option value="maintainer">团队维护者（maintainer — 成员管理、核验证据与发布）</option>
+      </select>
+
+      <div id="account-password-group">
+        <label class="field-label" for="account-password-input" id="account-password-label">初始密码（至少 8 位）</label>
+        <div class="days-row">
+          <input id="account-password-input" class="input-grow" type="text" maxlength="128" placeholder="至少 8 位密码（编辑时留空表示不修改）" autocomplete="new-password">
+          <button type="button" class="copy-chip" id="account-gen-password-btn">随机生成</button>
+        </div>
+      </div>
+
+      <p id="account-form-error" class="dialog-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button button-ghost" data-close="account-dialog">取消</button>
+        <button type="submit" class="button button-glow" id="account-form-submit">创建账号</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- CURRENT USER PROFILE / SWITCH WORKSPACE / PASSWORD / LOGOUT DIALOG -->
+  <dialog id="user-account-dialog" aria-labelledby="user-account-title">
+    <div class="dialog-head">
+      <span class="eyebrow">MY ACCOUNT</span>
+      <h2 id="user-account-title">个人账户</h2>
+    </div>
+    <p class="dialog-description" id="user-account-summary"></p>
+
+    <div class="connected-list-box" id="user-workspaces-box">
+      <div class="connected-list-head">
+        <span>我的团队空间（点击切换）</span>
+      </div>
+      <ul class="connected-list" id="user-workspaces-list"></ul>
+    </div>
+
+    <form id="change-password-form" class="change-pw-form">
+      <span class="field-label">修改登录密码</span>
+      <div class="two-col-fields change-pw-fields">
+        <input id="cp-current" type="password" maxlength="128" placeholder="当前密码" required autocomplete="current-password">
+        <input id="cp-new" type="password" minlength="8" maxlength="128" placeholder="新密码（至少 8 位）" required autocomplete="new-password">
+      </div>
+      <p id="cp-error" class="dialog-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button button-ghost" id="logout-button">退出登录</button>
+        <button type="submit" class="button button-glow" id="cp-submit">更新密码</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ISSUE / EDIT MEMBER DIALOG -->
+  <dialog id="member-dialog" aria-labelledby="member-dialog-title">
+    <div class="dialog-head">
+      <span class="eyebrow" id="member-dialog-eyebrow">MEMBER CREDENTIAL</span>
+      <h2 id="member-dialog-title">签发新成员 Token</h2>
+    </div>
+    <p class="dialog-description" id="member-dialog-desc">为团队成员或 NPU 节点分配最小必要权限。明文 Token 仅在签发完成后展示一次。</p>
+
+    <form id="member-form">
+      <input type="hidden" id="member-edit-id" value="">
+
+      <label class="field-label" for="member-label-input">成员 / 节点备注名</label>
+      <input id="member-label-input" type="text" maxlength="80" placeholder="例如：张三 · npu5 / 复验守护节点" required autocomplete="off">
+
+      <div class="preset-block">
+        <span class="field-label">快捷角色预设</span>
+        <div class="role-presets" id="member-role-presets">
+          <button type="button" class="preset-chip" data-preset="reader">只读成员</button>
+          <button type="button" class="preset-chip" data-preset="contributor">算子研发</button>
+          <button type="button" class="preset-chip" data-preset="verifier">NPU 复验节点</button>
+          <button type="button" class="preset-chip" data-preset="maintainer">团队维护者</button>
+        </div>
+      </div>
+
+      <fieldset class="scope-fieldset">
+        <legend class="field-label">权限范围（Scopes）</legend>
+        <div class="scope-checkbox-grid" id="member-scopes-grid">
+          <label class="scope-option"><input type="checkbox" value="knowledge:read" checked><span><strong>knowledge:read</strong><em>检索与同步快照</em></span></label>
+          <label class="scope-option"><input type="checkbox" value="proposals:write"><span><strong>proposals:write</strong><em>提交候选与四问批次</em></span></label>
+          <label class="scope-option"><input type="checkbox" value="evidence:write"><span><strong>evidence:write</strong><em>上传 msprof 实测证据</em></span></label>
+          <label class="scope-option"><input type="checkbox" value="verification:claim"><span><strong>verification:claim</strong><em>认领与提交复验任务</em></span></label>
+          <label class="scope-option scope-option-warn"><input type="checkbox" value="maintainer:write"><span><strong>maintainer:write</strong><em>审批证据、成员管理与回滚</em></span></label>
+        </div>
+      </fieldset>
+
+      <div id="member-days-group">
+        <label class="field-label" for="member-days-input">有效天数（1–30 天）</label>
+        <div class="days-row">
+          <input id="member-days-input" type="number" min="1" max="30" value="30" required>
+          <button type="button" class="copy-chip" data-days="7">7 天</button>
+          <button type="button" class="copy-chip" data-days="14">14 天</button>
+          <button type="button" class="copy-chip" data-days="30">30 天</button>
+        </div>
+      </div>
+
+      <p id="member-form-error" class="dialog-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button button-ghost" data-close="member-dialog">取消</button>
+        <button type="submit" class="button button-glow" id="member-form-submit">立即签发</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ONE-TIME TOKEN REVEAL DIALOG -->
+  <dialog id="token-reveal-dialog" aria-labelledby="token-reveal-title">
+    <div class="dialog-head">
+      <span class="eyebrow">ONE-TIME CREDENTIAL</span>
+      <h2 id="token-reveal-title">成员凭据已签发</h2>
+    </div>
+    <p class="dialog-description token-warning-banner">服务端仅保存 SHA-256 摘要，此明文 Token <strong>关闭弹窗后无法再次查看</strong>，请立即复制并发送给对应成员。</p>
+
+    <div class="token-meta-strip" id="token-reveal-meta"></div>
+
+    <div class="token-secret-box">
+      <code id="token-reveal-value"></code>
+      <button type="button" class="button button-glow button-sm" id="token-reveal-copy">复制 Token</button>
+    </div>
+
+    <div class="snippet-block">
+      <div class="snippet-head">
+        <span>一键环境接入命令（本地终端 / NPU 容器）</span>
+        <button type="button" class="copy-chip" id="token-snippet-env-copy">复制</button>
+      </div>
+      <pre class="snippet-code" id="token-snippet-env"></pre>
+    </div>
+
+    <div class="dialog-actions">
+      <button type="button" class="button button-glow" data-close="token-reveal-dialog">我已保存，关闭</button>
+    </div>
+  </dialog>
+
+  <!-- GLOBAL ADMIN CREATE SPACE DIALOG -->
+  <dialog id="admin-space-dialog" aria-labelledby="admin-space-title">
+    <div class="dialog-head">
+      <span class="eyebrow">GLOBAL ADMIN · BOOTSTRAP SPACE</span>
+      <h2 id="admin-space-title">新建团队私有空间</h2>
+    </div>
+    <p class="dialog-description">使用服务端配置的 <code>APEX_GLOBAL_ADMIN_TOKEN</code> 创建新私有空间与团队，并直接签发首个团队维护者 Token。</p>
+
+    <form id="admin-space-form">
+      <label class="field-label" for="admin-token-input">全局管理员 Token（APEX_GLOBAL_ADMIN_TOKEN）</label>
+      <input id="admin-token-input" type="password" maxlength="200" placeholder="输入服务端配置的全局管理员凭据" required autocomplete="off" spellcheck="false">
+      <div class="two-col-fields">
+        <div>
+          <label class="field-label" for="admin-space-slug">空间标识（space_slug）</label>
+          <input id="admin-space-slug" type="text" maxlength="80" placeholder="例如：ascend-team-b" required autocomplete="off">
+        </div>
+        <div>
+          <label class="field-label" for="admin-team-slug">团队标识（team_slug）</label>
+          <input id="admin-team-slug" type="text" maxlength="80" placeholder="例如：team-b" required autocomplete="off">
+        </div>
+      </div>
+      <div class="two-col-fields">
+        <div>
+          <label class="field-label" for="admin-leader-label">负责人备注</label>
+          <input id="admin-leader-label" type="text" maxlength="80" value="团队负责人" required autocomplete="off">
+        </div>
+        <div>
+          <label class="field-label" for="admin-token-days">有效天数（1–30）</label>
+          <input id="admin-token-days" type="number" min="1" max="30" value="30" required>
+        </div>
+      </div>
+      <p id="admin-space-error" class="dialog-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button button-ghost" data-close="admin-space-dialog">取消</button>
+        <button type="submit" class="button button-glow" id="admin-space-submit">创建空间并签发 Token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MULTI-TEAM CONNECT & MANAGER DIALOG -->
+  <dialog id="connect-dialog" aria-labelledby="connect-title">
+    <div class="dialog-head">
+      <span class="eyebrow">MULTI-TEAM WORKSPACES</span>
+      <h2 id="connect-title">接入与管理团队空间</h2>
+    </div>
+    <p class="dialog-description">可同时挂载多个团队的 <code>knowledge:read</code> Agent token。所有凭据仅存于当前页面内存。</p>
+
+    <div class="connected-list-box" id="connected-list-box" hidden>
+      <div class="connected-list-head">
+        <span>已接入团队</span>
+        <button type="button" class="link-danger" id="disconnect-all-btn">全部断开</button>
+      </div>
+      <ul class="connected-list" id="connected-teams-list"></ul>
+    </div>
+
+    <form id="connect-form">
+      <label class="field-label" for="team-alias">团队备注名（可选）</label>
+      <input id="team-alias" type="text" maxlength="40" placeholder="例如：FlashAttn 组 / MoE 算子组（留空使用系统团队名）" autocomplete="off">
+      <label class="field-label" for="agent-token">Agent Token</label>
+      <input id="agent-token" type="password" maxlength="128" placeholder="粘贴 apx_... Bearer token" required autocomplete="off" spellcheck="false" aria-describedby="connect-error" autofocus>
+      <p id="connect-error" class="dialog-error" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button button-ghost" data-close="connect-dialog">关闭</button>
+        <button type="submit" class="button button-glow" id="connect-submit">接入并同步</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- SLIDE-OVER DETAIL DRAWER -->
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="detail-drawer" id="detail-drawer" aria-labelledby="drawer-title" aria-hidden="true">
+    <div class="drawer-header">
+      <div>
+        <span class="eyebrow" id="drawer-eyebrow">INSPECTOR</span>
+        <h2 id="drawer-title">候选详情</h2>
+      </div>
+      <div class="drawer-header-actions">
+        <button class="icon-button icon-button-sm" id="drawer-prev" type="button" title="上一条 (↑)" aria-label="上一条" hidden>↑</button>
+        <button class="icon-button icon-button-sm" id="drawer-next" type="button" title="下一条 (↓)" aria-label="下一条" hidden>↓</button>
+        <button class="icon-button icon-button-sm" id="drawer-close" type="button" title="关闭 (Esc)" aria-label="关闭抽屉">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- TOAST -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

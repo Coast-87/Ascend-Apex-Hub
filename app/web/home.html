@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Ascend Apex Hub · 昇腾算子团队知识协同中枢</title>
+  <link rel="stylesheet" href="/manage/assets/portal.css?v=3">
+  <script type="module" src="/manage/assets/home.js?v=3"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb ambient-orb-teal"></div>
+    <div class="ambient-orb ambient-orb-indigo"></div>
+  </div>
+
+  <header class="portal-header">
+    <div class="portal-shell portal-header-inner">
+      <a class="brand" href="/">
+        <span class="apex-mark" aria-hidden="true"></span>
+        <span>Ascend Apex</span>
+        <span class="brand-badge">Hub</span>
+      </a>
+      <div class="header-actions">
+        <span class="status-pill" id="home-health" data-state="neutral">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="home-health-text">服务检测中</span>
+        </span>
+        <button class="btn-icon" id="theme-toggle" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+        <a class="btn btn-primary btn-sm" id="nav-auth-btn" href="/login">登录</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="portal-shell home-main">
+    <section class="hero-split">
+      <div class="hero-copy">
+        <div class="hero-chip">
+          <span class="hero-chip-dot" aria-hidden="true"></span>
+          <span>Ascend 910B · CANN 9.1.0 私有协同</span>
+        </div>
+
+        <h1>把每一次实测，沉淀为团队共享的硬件铁律</h1>
+        <p class="hero-lead">集中管理昇腾算子优化经验、Ed25519 签名知识快照与成员 API 凭据。网页端审阅与授权，NPU 容器和本地 Skill 秒级同步召回。</p>
+
+        <div class="hero-cta" id="cta-guest">
+          <a class="btn btn-primary" href="/login">
+            <span>登录工作台</span>
+            <svg class="btn-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 8h9M8.5 3.5L13 8l-4.5 4.5"/>
+            </svg>
+          </a>
+        </div>
+
+        <div class="hero-cta" id="cta-authed" hidden>
+          <a class="btn btn-primary" href="/manage">
+            <span>进入工作台</span>
+            <svg class="btn-arrow" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 8h9M8.5 3.5L13 8l-4.5 4.5"/>
+            </svg>
+          </a>
+          <a class="btn btn-secondary" href="/manage#members">管理成员与凭据</a>
+        </div>
+
+        <p class="home-session-note" id="home-session-note" hidden></p>
+
+        <div class="hero-facts">
+          <div>
+            <span class="hero-fact-val">Ed25519 签名</span>
+            <span class="hero-fact-label">不可变版本与一键回滚</span>
+          </div>
+          <div>
+            <span class="hero-fact-val">PostgreSQL RLS</span>
+            <span class="hero-fact-label">团队空间强隔离</span>
+          </div>
+          <div>
+            <span class="hero-fact-val">双轨身份鉴权</span>
+            <span class="hero-fact-label">网页账号 + 绑定 Token</span>
+          </div>
+        </div>
+      </div>
+
+      <aside class="product-plate" aria-label="系统能力实时预览">
+        <div class="plate-chrome">
+          <div class="plate-dots" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <div class="plate-tabs" role="tablist" aria-label="预览模式切换">
+            <button class="plate-tab" type="button" role="tab" data-plate-tab="skill" aria-selected="true">Skill 秒级召回</button>
+            <button class="plate-tab" type="button" role="tab" data-plate-tab="snapshot" aria-selected="false">签名发布快照</button>
+          </div>
+        </div>
+
+        <div class="plate-body" id="plate-panel-skill">
+          <div class="plate-cmd">
+            <span class="plate-prompt">$</span>kb_manager.py query-dir --op CTCLossV2 --use-hub
+            <span class="plate-ok-line">✓ ascend-apex-910b · Ed25519 verified · 3 条高相关约束</span>
+          </div>
+          <div class="plate-rules">
+            <div class="plate-rule">
+              <span class="rule-tag rule-ban">HARD BAN</span>
+              <span class="rule-text">PIPE_ALL 对 MTE 与 Scalar 间不生效，必须显式 SetFlag/WaitFlag</span>
+            </div>
+            <div class="plate-rule">
+              <span class="rule-tag rule-prot">PROTECTED</span>
+              <span class="rule-text">UB 前置 32B (-inf) 哨兵，消除状态维边界条件分支</span>
+            </div>
+            <div class="plate-rule">
+              <span class="rule-tag rule-adv">ADVICE</span>
+              <span class="rule-text">小 shape 启用 UB 输出缓存，时间步循环结束后一次性搬出</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="plate-body" id="plate-panel-snapshot" hidden>
+          <div class="plate-snap-grid">
+            <div class="plate-snap-box">
+              <span class="plate-snap-k">签名机制</span>
+              <span class="plate-snap-v">Ed25519</span>
+            </div>
+            <div class="plate-snap-box">
+              <span class="plate-snap-k">检索维度</span>
+              <span class="plate-snap-v">10D + 参数区间</span>
+            </div>
+          </div>
+          <div class="plate-snap-files">
+            <div class="plate-file-row">
+              <span>QUICKREF.md</span>
+              <span class="plate-file-tag">热路径速查索引</span>
+            </div>
+            <div class="plate-file-row">
+              <span>KNOWLEDGE-BASE.md</span>
+              <span class="plate-file-tag">全量结构化条目</span>
+            </div>
+            <div class="plate-file-row">
+              <span>manifest.json.sig</span>
+              <span class="plate-file-tag">可追溯与一键回滚</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="plate-footer">
+          <code id="plate-origin">...</code>
+          <span class="plate-live-badge" id="plate-health-label">● 检测中</span>
+        </div>
+      </aside>
+    </section>
+
+    <section class="pillars-section" aria-label="核心模块">
+      <div class="pillars-grid">
+        <article class="pillar-card">
+          <div class="pillar-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+              <path d="M8 7h8M8 11h6"/>
+            </svg>
+          </div>
+          <h2>团队知识库</h2>
+          <p>按芯片型号、算子名与参数区间精准检索实测结论，自动生成签名快照与 <code>QUICKREF.md</code> 供本地 Skill 直接读取。</p>
+        </article>
+
+        <article class="pillar-card">
+          <div class="pillar-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              <path d="m9 12 2 2 4-4"/>
+            </svg>
+          </div>
+          <h2>提案治理与复验</h2>
+          <p>新发现经提案审核与实测复验后再发布版本，支持按撤销序号追踪失效记录和一键回滚，杜绝脏结论污染。</p>
+        </article>
+
+        <article class="pillar-card">
+          <div class="pillar-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+          </div>
+          <h2>成员与凭据管控</h2>
+          <p>维护者统一分配内部登录账号与角色，成员按需签发 NPU / MCP 专用 API Token，停用账号即同步吊销名下全部凭据。</p>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer class="portal-footer">
+    <div class="portal-shell portal-footer-inner">
+      <span>当前服务节点：<code id="footer-origin">...</code></span>
+      <span>内部私有部署 · 仅限已开通账号的团队成员使用</span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>登录 · Ascend Apex Hub</title>
+  <link rel="stylesheet" href="/manage/assets/portal.css?v=3">
+  <script type="module" src="/manage/assets/login.js?v=3"></script>
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb ambient-orb-teal"></div>
+    <div class="ambient-orb ambient-orb-indigo"></div>
+  </div>
+  <div class="login-shell">
+    <aside class="login-showcase" aria-label="平台简介">
+      <div class="login-showcase-top">
+        <a class="brand" href="/">
+          <span class="apex-mark" aria-hidden="true"></span>
+          <span>Ascend Apex Hub</span>
+        </a>
+        <a class="back-link-light" href="/">← 返回首页</a>
+      </div>
+
+      <div class="showcase-body">
+        <h2>让每张 910B 跑出的经验，成为团队共用的加速底座。</h2>
+        <p>内部算子知识库、提案复验工作流与成员凭据治理一体化平台。</p>
+        <ul class="showcase-list">
+          <li>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>HttpOnly 加密会话登录，保护私有知识空间</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>登录后自动进入所属团队空间与对应角色权限</span>
+          </li>
+          <li>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>支持自助签发 NPU / Skill 专用 API Token 并随时吊销</span>
+          </li>
+        </ul>
+      </div>
+
+      <div class="showcase-footer">
+        <code id="login-origin">...</code>
+        <span>CANN 9.1.0 · Private Hub</span>
+      </div>
+    </aside>
+
+    <main class="login-pane">
+      <div class="login-pane-top">
+        <a class="mobile-back-link" href="/">← 返回首页</a>
+        <span></span>
+        <button class="btn-icon" id="theme-toggle" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="login-pane-center">
+        <section class="login-box" aria-labelledby="login-title">
+          <h1 id="login-title">登录工作台</h1>
+          <p class="login-sub">请输入团队管理员分配的账号与密码</p>
+
+          <p class="form-alert" id="login-error" role="alert" hidden></p>
+
+          <form id="login-form">
+            <div class="field">
+              <label for="login-username">账号</label>
+              <input id="login-username" type="text" maxlength="80" placeholder="用户名或邮箱，例如 coast" required autofocus autocomplete="username" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="login-password">密码</label>
+              <div class="input-wrap">
+                <input id="login-password" type="password" maxlength="128" placeholder="请输入密码" required autocomplete="current-password">
+                <button class="pw-toggle" id="pw-toggle" type="button" aria-label="显示密码" title="显示或隐藏密码">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <button class="btn btn-primary login-submit" id="login-submit" type="submit">登录工作台</button>
+          </form>
+
+          <details class="alt-auth" id="token-auth-details">
+            <summary>改用 API Token 临时接入</summary>
+            <form class="alt-auth-body" id="token-login-form">
+              <div class="field">
+                <label for="token-input">API Token</label>
+                <input id="token-input" type="password" placeholder="apx_..." required autocomplete="off" spellcheck="false">
+              </div>
+              <p class="form-alert" id="token-error" role="alert" hidden></p>
+              <button class="btn btn-secondary login-submit" id="token-submit" type="submit">验证并进入工作台</button>
+            </form>
+          </details>
+
+          <p class="login-footnote">本系统为内部封闭使用，如需开通账号请联系团队维护者。</p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

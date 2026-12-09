@@ -1,0 +1,474 @@
+import hmac
+import os
+import re
+import secrets
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.admin import _requeue, approve_family, verify_evidence
+from app.auth import (
+    SCOPES,
+    Principal,
+    bearer,
+    enforce_cookie_csrf,
+    require_scope,
+    resolve_session_cookie,
+    token_digest,
+)
+from app.db import get_session
+from app.errors import ApiError
+from app.models import Evidence, EvidenceVerification, Membership, Space
+from app.publisher.schemas import MAX_SEQUENCE
+from app.publisher.service import get_head, invalidate_revision, rollback_snapshot
+
+router = APIRouter(prefix="/api/v1", tags=["maintainer"])
+Database = Annotated[Session, Depends(get_session)]
+
+
+def require_maintainer(
+    session: Database,
+    principal: Annotated[Principal, Depends(require_scope("maintainer:write"))],
+) -> Principal:
+    membership = session.get(Membership, (principal.space_id, principal.team_id))
+    if membership is None or membership.role != "maintainer":
+        raise ApiError(
+            403, "FORBIDDEN", "Team membership does not hold the maintainer role"
+        )
+    return principal
+
+
+def require_global_admin(
+    request: Request,
+    session: Database,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> None:
+    identity = resolve_session_cookie(request, session)
+    if identity is not None and identity.is_global_admin:
+        enforce_cookie_csrf(request)
+        return
+    expected = os.environ.get("APEX_GLOBAL_ADMIN_TOKEN", "").strip()
+    if not expected:
+        raise ApiError(
+            503,
+            "GLOBAL_ADMIN_DISABLED",
+            "Sign in with a global admin account or configure APEX_GLOBAL_ADMIN_TOKEN",
+        )
+    supplied = credentials.credentials if credentials else ""
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise ApiError(401, "UNAUTHENTICATED", "Invalid global admin token")
+
+
+Maintainer = Annotated[Principal, Depends(require_maintainer)]
+
+
+class ReasonBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class AgentLabelBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="", max_length=80)
+
+
+class InvalidateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entry_id: UUID
+    revision: int = Field(gt=0, le=MAX_SEQUENCE)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class RollbackBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_seq: int = Field(gt=0, le=MAX_SEQUENCE)
+
+
+class MemberCreateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=80)
+    scopes: list[str] = Field(min_length=1, max_length=8)
+    days: int = Field(default=30, ge=1, le=30)
+
+    @field_validator("label")
+    @classmethod
+    def clean_label(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Member label cannot be empty")
+        return clean
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, value: list[str]) -> list[str]:
+        unique = sorted(set(value))
+        if not unique or not set(unique) <= SCOPES:
+            raise ValueError("Unsupported scope requested")
+        return unique
+
+
+class MemberUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=80)
+    scopes: list[str] | None = Field(default=None, min_length=1, max_length=8)
+
+    @field_validator("scopes")
+    @classmethod
+    def validate_scopes(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        unique = sorted(set(value))
+        if not unique or not set(unique) <= SCOPES:
+            raise ValueError("Unsupported scope requested")
+        return unique
+
+
+class MemberRotateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    days: int = Field(default=30, ge=1, le=30)
+
+
+class AdminCreateSpaceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    space_slug: str = Field(min_length=1, max_length=80)
+    team_slug: str = Field(min_length=1, max_length=80)
+    label: str = Field(default="团队负责人", min_length=1, max_length=80)
+    days: int = Field(default=30, ge=1, le=30)
+
+    @field_validator("space_slug", "team_slug")
+    @classmethod
+    def validate_slug(cls, value: str) -> str:
+        clean = value.strip()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", clean):
+            raise ValueError(
+                "Slug must use lowercase letters, digits, or hyphens (1–80 chars)"
+            )
+        return clean
+
+
+@router.get("/admin/overview")
+def global_overview(
+    session: Database,
+    _: Annotated[None, Depends(require_global_admin)],
+):
+    teams = session.execute(text("SELECT hub_global_overview()")).scalar_one()
+    return {"teams": teams or []}
+
+
+@router.post("/admin/spaces", status_code=201)
+def admin_create_space(
+    body: AdminCreateSpaceBody,
+    session: Database,
+    _: Annotated[None, Depends(require_global_admin)],
+):
+    raw_token = "apx_" + secrets.token_urlsafe(32)
+    scopes = sorted(SCOPES)
+    try:
+        created = session.execute(
+            text(
+                "SELECT hub_admin_create_space_with_token("
+                ":space_slug, :team_slug, :label, :token_hash, :scopes, :days)"
+            ),
+            {
+                "space_slug": body.space_slug,
+                "team_slug": body.team_slug,
+                "label": body.label.strip(),
+                "token_hash": token_digest(raw_token),
+                "scopes": scopes,
+                "days": body.days,
+            },
+        ).scalar_one()
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        raise ApiError(
+            409, "SPACE_ALREADY_EXISTS", "Space slug already exists"
+        ) from exc
+    return {**created, "token": raw_token}
+
+
+@router.get("/maintainer/members")
+def list_team_members(
+    session: Database,
+    principal: Maintainer,
+):
+    raw_items = session.execute(text("SELECT hub_list_team_members()")).scalar_one()
+    items = []
+    counts = {"total": 0, "active": 0, "expiring_soon": 0, "expired": 0, "revoked": 0}
+    for item in raw_items or []:
+        status = item.get("status", "active")
+        counts["total"] += 1
+        if status in counts:
+            counts[status] += 1
+        items.append(
+            {**item, "is_current": str(item.get("id")) == str(principal.agent_id)}
+        )
+    return {"items": items, "summary": counts, "current_agent_id": principal.agent_id}
+
+
+@router.post("/maintainer/members", status_code=201)
+def issue_team_member(
+    body: MemberCreateBody,
+    session: Database,
+    principal: Maintainer,
+):
+    raw_token = "apx_" + secrets.token_urlsafe(32)
+    created = session.execute(
+        text(
+            "SELECT hub_issue_team_member_v2(:label, :token_hash, :scopes, :days, :owner_id)"
+        ),
+        {
+            "label": body.label,
+            "token_hash": token_digest(raw_token),
+            "scopes": body.scopes,
+            "days": body.days,
+            "owner_id": principal.user_id,
+        },
+    ).scalar_one()
+    session.commit()
+    return {**created, "token": raw_token}
+
+
+@router.patch("/maintainer/members/{member_id}")
+def update_team_member(
+    member_id: UUID,
+    body: MemberUpdateBody,
+    session: Database,
+    principal: Maintainer,
+):
+    if (
+        member_id == principal.agent_id
+        and body.scopes is not None
+        and "maintainer:write" not in body.scopes
+    ):
+        raise ApiError(
+            409,
+            "SELF_LOCKOUT_PREVENTED",
+            "Cannot remove maintainer:write from your own active credential",
+        )
+    updated = session.execute(
+        text("SELECT hub_update_team_member(:member_id, :label, :scopes)"),
+        {"member_id": member_id, "label": body.label, "scopes": body.scopes},
+    ).scalar_one()
+    if not updated:
+        raise ApiError(404, "MEMBER_NOT_FOUND", "Member credential not found in team")
+    session.commit()
+    return updated
+
+
+@router.post("/maintainer/members/{member_id}/revoke")
+def revoke_team_member(
+    member_id: UUID,
+    session: Database,
+    principal: Maintainer,
+):
+    if member_id == principal.agent_id:
+        raise ApiError(
+            409,
+            "SELF_REVOKE_PREVENTED",
+            "Cannot revoke your own active credential from the dashboard",
+        )
+    revoked = session.execute(
+        text("SELECT hub_revoke_team_member(:member_id)"),
+        {"member_id": member_id},
+    ).scalar_one()
+    if not revoked:
+        raise ApiError(404, "MEMBER_NOT_FOUND", "Member credential not found in team")
+    session.commit()
+    return {"id": member_id, "revoked": True}
+
+
+@router.post("/maintainer/members/{member_id}/rotate")
+def rotate_team_member(
+    member_id: UUID,
+    body: MemberRotateBody,
+    session: Database,
+    principal: Maintainer,
+):
+    if member_id == principal.agent_id:
+        raise ApiError(
+            409,
+            "SELF_ROTATE_PREVENTED",
+            "Issue a new maintainer credential first before revoking your current one",
+        )
+    raw_token = "apx_" + secrets.token_urlsafe(32)
+    rotated = session.execute(
+        text("SELECT hub_rotate_team_member(:member_id, :token_hash, :days)"),
+        {
+            "member_id": member_id,
+            "token_hash": token_digest(raw_token),
+            "days": body.days,
+        },
+    ).scalar_one()
+    if not rotated:
+        raise ApiError(404, "MEMBER_NOT_FOUND", "Member credential not found in team")
+    session.commit()
+    return {**rotated, "token": raw_token}
+
+
+@router.patch("/maintainer/agents/{agent_id}/label")
+def update_agent_label(
+    agent_id: UUID,
+    body: AgentLabelBody,
+    session: Database,
+    principal: Maintainer,
+):
+    clean = body.label.strip() or None
+    updated = session.execute(
+        text("SELECT hub_set_agent_label(:agent_id, :label)"),
+        {"agent_id": agent_id, "label": clean},
+    ).scalar_one()
+    if not updated:
+        raise ApiError(404, "AGENT_NOT_FOUND", "Agent credential not found in team")
+    session.commit()
+    return {"agent_id": agent_id, "label": clean}
+
+
+@router.get("/maintainer/evidence")
+def list_evidence(
+    session: Database,
+    principal: Maintainer,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+):
+    rows = session.execute(
+        select(
+            Evidence.id.label("evidence_id"),
+            Evidence.actor_id.label("actor_id"),
+            Evidence.created_at.label("created_at"),
+            Evidence.payload["operator"].as_string().label("operator"),
+            Evidence.payload["source_type"].as_string().label("source_type"),
+            Evidence.payload["correctness_result"]
+            .as_string()
+            .label("correctness_result"),
+            Evidence.payload["soc"].as_string().label("soc"),
+            Evidence.payload["cann"].as_string().label("cann"),
+            EvidenceVerification.reason.label("verified_reason"),
+            EvidenceVerification.created_at.label("verified_at"),
+        )
+        .outerjoin(
+            EvidenceVerification,
+            (EvidenceVerification.space_id == Evidence.space_id)
+            & (EvidenceVerification.team_id == Evidence.team_id)
+            & (EvidenceVerification.evidence_id == Evidence.id),
+        )
+        .where(
+            Evidence.space_id == principal.space_id,
+            Evidence.team_id == principal.team_id,
+        )
+        .order_by(Evidence.created_at.desc(), Evidence.id.desc())
+        .limit(limit)
+    ).mappings()
+    items = [{**dict(row), "verified": row["verified_at"] is not None} for row in rows]
+    return {"items": items}
+
+
+@router.post("/maintainer/evidence/{evidence_id}/verify")
+def verify_evidence_endpoint(
+    evidence_id: UUID,
+    body: ReasonBody,
+    session: Database,
+    principal: Maintainer,
+):
+    try:
+        verify_evidence(session, evidence_id, body.reason.strip())
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise ApiError(409, "VERIFICATION_FAILED", str(exc)) from exc
+    return {"evidence_id": evidence_id, "verified": True}
+
+
+@router.post("/maintainer/proposals/{proposal_id}/requeue")
+def requeue_proposal_endpoint(
+    proposal_id: UUID,
+    session: Database,
+    principal: Maintainer,
+):
+    try:
+        result = _requeue(session, proposal_id)
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise ApiError(409, "REQUEUE_FAILED", str(exc)) from exc
+    return result
+
+
+@router.post("/maintainer/proposals/{proposal_id}/approve-family")
+def approve_family_endpoint(
+    proposal_id: UUID,
+    body: ReasonBody,
+    session: Database,
+    principal: Maintainer,
+):
+    try:
+        result = approve_family(
+            session,
+            proposal_id,
+            body.reason.strip(),
+            reviewer_team_id=principal.team_id,
+        )
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise ApiError(409, "FAMILY_APPROVAL_FAILED", str(exc)) from exc
+    return result
+
+
+@router.post("/maintainer/invalidations")
+def invalidate_endpoint(
+    body: InvalidateBody,
+    session: Database,
+    principal: Maintainer,
+):
+    try:
+        head = get_head(session, principal.space_id)
+        result = invalidate_revision(
+            session,
+            principal.space_id,
+            expected_head=head.head_seq,
+            entry_id=body.entry_id,
+            revision=body.revision,
+            reason=body.reason.strip(),
+        )
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise ApiError(409, "INVALIDATION_FAILED", str(exc)) from exc
+    return result.model_dump(mode="json")
+
+
+@router.post("/maintainer/rollback")
+def rollback_endpoint(
+    body: RollbackBody,
+    session: Database,
+    principal: Maintainer,
+):
+    try:
+        space = session.get(Space, principal.space_id)
+        head = get_head(session, principal.space_id)
+        result = rollback_snapshot(
+            session,
+            principal.space_id,
+            expected_head=head.head_seq,
+            target_seq=body.target_seq,
+            policy_version=space.policy_version,
+        )
+        session.commit()
+    except ValueError as exc:
+        session.rollback()
+        raise ApiError(409, "ROLLBACK_FAILED", str(exc)) from exc
+    return result.model_dump(mode="json")

@@ -1,0 +1,232 @@
+import hmac
+import secrets
+from dataclasses import dataclass
+from hashlib import scrypt, sha256
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from app.db import get_session
+from app.errors import ApiError
+from app.models import AgentCredential
+
+SCOPES = frozenset(
+    {
+        "knowledge:read",
+        "proposals:write",
+        "evidence:write",
+        "verification:claim",
+        "maintainer:write",
+    }
+)
+ROLE_SCOPES: dict[str, frozenset[str]] = {
+    "reader": frozenset({"knowledge:read"}),
+    "contributor": frozenset(
+        {"knowledge:read", "proposals:write", "evidence:write", "verification:claim"}
+    ),
+    "maintainer": SCOPES,
+}
+SESSION_COOKIE_NAME = "apex_session"
+_CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+bearer = HTTPBearer(auto_error=False)
+
+
+@dataclass(frozen=True)
+class Principal:
+    agent_id: UUID
+    space_id: UUID
+    team_id: UUID
+    scopes: frozenset[str]
+    user_id: UUID | None = None
+    username: str | None = None
+    display_name: str | None = None
+    is_global_admin: bool = False
+    auth_method: str = "token"
+
+
+@dataclass(frozen=True)
+class SessionIdentity:
+    session_id: UUID
+    user_id: UUID
+    username: str
+    display_name: str
+    is_global_admin: bool
+    active_space_id: UUID | None
+    active_team_id: UUID | None
+    active_role: str | None
+    workspaces: tuple[dict, ...]
+    raw_token_hash: str
+
+
+def token_digest(token: str) -> str:
+    return sha256(token.encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    n, r, p = 16384, 8, 1
+    derived = scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    return f"scrypt${n}${r}${p}${salt.hex()}${derived.hex()}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, n_s, r_s, p_s, salt_hex, dk_hex = encoded.split("$")
+        if scheme != "scrypt":
+            return False
+        derived = scrypt(
+            password.encode("utf-8"),
+            salt=bytes.fromhex(salt_hex),
+            n=int(n_s),
+            r=int(r_s),
+            p=int(p_s),
+            dklen=len(bytes.fromhex(dk_hex)),
+        )
+        return hmac.compare_digest(derived.hex(), dk_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def enforce_cookie_csrf(request: Request) -> None:
+    if request.method.upper() in _CSRF_METHODS:
+        if request.headers.get("X-Apex-Requested-With") != "web":
+            raise ApiError(
+                403,
+                "CSRF_HEADER_REQUIRED",
+                "Missing X-Apex-Requested-With header for cookie-authenticated write",
+            )
+
+
+def resolve_session_cookie(
+    request: Request, session: Session
+) -> SessionIdentity | None:
+    raw = request.cookies.get(SESSION_COOKIE_NAME, "")
+    if not raw.startswith("aps_") or not 40 <= len(raw) <= 128 or not raw.isascii():
+        return None
+    digest = token_digest(raw)
+    data = session.execute(
+        text("SELECT hub_auth_resolve_session(:digest)"), {"digest": digest}
+    ).scalar_one()
+    if not data:
+        return None
+    return SessionIdentity(
+        session_id=UUID(str(data["session_id"])),
+        user_id=UUID(str(data["user_id"])),
+        username=str(data["username"]),
+        display_name=str(data["display_name"]),
+        is_global_admin=bool(data.get("is_global_admin")),
+        active_space_id=(
+            UUID(str(data["active_space_id"])) if data.get("active_space_id") else None
+        ),
+        active_team_id=(
+            UUID(str(data["active_team_id"])) if data.get("active_team_id") else None
+        ),
+        active_role=str(data["active_role"]) if data.get("active_role") else None,
+        workspaces=tuple(data.get("workspaces") or []),
+        raw_token_hash=digest,
+    )
+
+
+def require_session_user(
+    request: Request,
+    session: Annotated[Session, Depends(get_session)],
+) -> SessionIdentity:
+    identity = resolve_session_cookie(request, session)
+    if identity is None:
+        raise ApiError(401, "UNAUTHENTICATED", "Sign in with an account session first")
+    enforce_cookie_csrf(request)
+    return identity
+
+
+def get_principal(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    session: Annotated[Session, Depends(get_session)],
+) -> Principal:
+    error = ApiError(401, "UNAUTHENTICATED", "A valid agent credential is required")
+    token = credentials.credentials if credentials else ""
+
+    if token:
+        if (
+            not token.startswith("apx_")
+            or not 40 <= len(token) <= 128
+            or not token.isascii()
+        ):
+            raise error
+        digest = token_digest(token)
+        session.execute(
+            text("SELECT set_config('apex.token_hash', :digest, true)"),
+            {"digest": digest},
+        )
+        credential = session.scalar(
+            select(AgentCredential).where(
+                AgentCredential.token_hash == digest,
+                AgentCredential.revoked_at.is_(None),
+                AgentCredential.expires_at > func.now(),
+            )
+        )
+        if credential is None:
+            raise error
+        session.execute(
+            text(
+                "SELECT set_config('apex.space_id', :space, true), "
+                "set_config('apex.team_id', :team, true)"
+            ),
+            {"space": str(credential.space_id), "team": str(credential.team_id)},
+        )
+        return Principal(
+            credential.id,
+            credential.space_id,
+            credential.team_id,
+            frozenset(credential.scopes),
+            auth_method="token",
+        )
+
+    identity = resolve_session_cookie(request, session)
+    if identity is None:
+        raise error
+    enforce_cookie_csrf(request)
+    if (
+        identity.active_space_id is None
+        or identity.active_team_id is None
+        or identity.active_role not in ROLE_SCOPES
+    ):
+        raise ApiError(
+            403,
+            "NO_WORKSPACE_ASSIGNED",
+            "This user account is not assigned to an active team workspace",
+        )
+    session.execute(
+        text(
+            "SELECT set_config('apex.space_id', :space, true), "
+            "set_config('apex.team_id', :team, true)"
+        ),
+        {
+            "space": str(identity.active_space_id),
+            "team": str(identity.active_team_id),
+        },
+    )
+    return Principal(
+        agent_id=identity.user_id,
+        space_id=identity.active_space_id,
+        team_id=identity.active_team_id,
+        scopes=ROLE_SCOPES[identity.active_role],
+        user_id=identity.user_id,
+        username=identity.username,
+        display_name=identity.display_name,
+        is_global_admin=identity.is_global_admin,
+        auth_method="session",
+    )
+
+
+def require_scope(scope: str):
+    def require(principal: Annotated[Principal, Depends(get_principal)]) -> Principal:
+        if scope not in principal.scopes:
+            raise ApiError(403, "FORBIDDEN", "The credential lacks the required scope")
+        return principal
+
+    return require

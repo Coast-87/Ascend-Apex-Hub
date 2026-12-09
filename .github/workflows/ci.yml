@@ -20,4 +20,5 @@ jobs:
       - run: uv run --locked ruff check
       - run: uv run --locked ruff format --check
       - run: uv run --locked alembic upgrade head --sql
+      - run: bash tests/integration.sh
       - run: bash tests/smoke.sh
