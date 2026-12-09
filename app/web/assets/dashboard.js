@@ -17,18 +17,19 @@ const states = {
 };
 
 const reasons = {
-  RECEIVED: '已收到，等待审批',
+  RECEIVED: '等待治理 Agent 自动审核',
   SHADOW_REVIEW: '规则已通过，等待发布',
-  VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED: '待核验实测证据',
-  INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED: 'L2 需要 2 题独立实测',
-  CONFLICTING_EFFECT: '与现有知识库结论冲突',
-  EVIDENCE_CONTRADICTS_CLAIM: '实测结果与结论相矛盾',
+  VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED: '自动核验未匹配证据（可手动强制放行）',
+  INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED: 'L2 需要 2 题独立实测（或手动放行）',
+  CONFLICTING_EFFECT: '与现有知识库结论冲突，待裁决',
+  EVIDENCE_CONTRADICTS_CLAIM: '实测结果与结论方向冲突',
   SCOPE_UNKNOWN: '适用条件不明确',
-  PROTECTED_ENTRY_MATCH: '涉及受保护铁律',
-  FAMILY_REVIEW_REQUIRED: '等待维护者批准算子族',
-  FAMILY_APPROVED: '维护者已批准并发布',
-  MAINTAINER_APPROVED: '维护者已批准并发布',
-  MAINTAINER_REJECTED: '维护者已拒绝',
+  PROTECTED_ENTRY_MATCH: '命中受保护铁律，需维护者手动确认',
+  FAMILY_REVIEW_REQUIRED: '算子族变更，需维护者手动审批',
+  FAMILY_APPROVED: '维护者已手动批准并发布',
+  MAINTAINER_APPROVED: '维护者已手动批准并发布',
+  MAINTAINER_MANUAL_OVERRIDE: '维护者已手动强制放行发布',
+  MAINTAINER_REJECTED: '维护者已手动拒绝',
 };
 
 const operations = {
@@ -173,13 +174,16 @@ async function request(path, { credential = '', signal, method = 'GET', body } =
   });
   if (!response.ok) {
     let detail = '';
+    let code = '';
     try {
       const payload = await response.json();
       detail = payload?.error?.message || payload?.detail || payload?.message || '';
+      code = payload?.code || '';
     } catch {}
     const error = new Error(detail || 'Hub request failed');
     error.status = response.status;
     error.detail = detail;
+    if (code) error.code = code;
     throw error;
   }
   return response.json();
@@ -1649,14 +1653,30 @@ function runRequeue(proposalId) {
   return runMaintainerAction(`/api/v1/maintainer/proposals/${proposalId}/requeue`, undefined, '已重新加入治理队列');
 }
 
-function runApproveProposal(proposalId) {
-  const reason = prompt('确认审批通过并发布到团队知识库？请填写简短审批备注：', '已核对实测数据，准予发布');
+async function runApproveProposal(proposalId) {
+  const reason = prompt('输入审批备注（确认后立即通过并发布；如遇规则拦截可选择手动强制放行）：', '维护者手动审核通过');
   if (!reason || !reason.trim()) return;
-  return runMaintainerAction(
-    `/api/v1/maintainer/proposals/${proposalId}/approve`,
-    { reason: reason.trim() },
-    res => (res?.published_release ? `已批准并发布至 Release #${res.published_release}` : '已审批通过并发布'),
-  );
+  const active = activeConn();
+  if (!active) return;
+  try {
+    const res = await request(`/api/v1/maintainer/proposals/${proposalId}/approve`, {
+      credential: active.token,
+      method: 'POST',
+      body: { reason: reason.trim(), force: false },
+    });
+    showToast(res?.published_release ? `已批准并发布至 Release #${res.published_release}` : '已审批通过并发布');
+    closeDrawer();
+    await refresh();
+  } catch (error) {
+    if (error.status === 409 && confirm(`${error.detail || '自动规则未放行该提案'}\n\n是否行使维护者手动权限，强制通过并发布到知识库？`)) {
+      return runMaintainerAction(
+        `/api/v1/maintainer/proposals/${proposalId}/approve`,
+        { reason: reason.trim(), force: true },
+        res => (res?.published_release ? `已手动强制发布至 Release #${res.published_release}` : '已手动强制发布'),
+      );
+    }
+    showToast(error.status === 403 ? '当前账号缺少维护者权限' : (error.detail || '审批失败'));
+  }
 }
 
 function runRejectProposal(proposalId) {

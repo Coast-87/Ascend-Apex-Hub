@@ -57,8 +57,7 @@ services:
 
   governor:
     <<: *hub
-    profiles: ["governance"]
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.worker", "--publish", "--auto-verify-evidence"]
     environment:
       PGHOST: postgres
       PGDATABASE: apex

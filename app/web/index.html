@@ -65,7 +65,7 @@
     <div class="view-panel" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
       <section class="ws-header">
         <div>
-          <h1 class="ws-greeting" id="ws-greeting">概览</h1>
+          <h1 class="ws-greeting" id="ws-greeting">运行概览</h1>
           <p class="ws-context" id="ws-context">正在同步当前团队空间...</p>
         </div>
         <div class="ws-header-actions">
@@ -147,18 +147,18 @@
       <div class="team-switcher-strip" id="overview-team-switcher" hidden aria-label="快速切换当前聚焦团队"></div>
 
       <section class="panel approval-guide-bar" aria-label="审批流程说明">
-        <div class="approval-step"><span class="step-num">1</span><span>成员或 Agent 提交提案与实测证据</span></div>
+        <div class="approval-step"><span class="step-num">1</span><span><strong>默认由 Agent 自动审核发布</strong>（后台常驻自动核验合规实测与冲突）</span></div>
         <span class="step-arrow" aria-hidden="true">→</span>
-        <div class="approval-step"><span class="step-num">2</span><span>管理员在下方直接点 <strong>「通过并发布」</strong> 或 <strong>「拒绝」</strong></span></div>
+        <div class="approval-step"><span class="step-num">2</span><span>仅冲突 / 算子族 / 存疑提案会留到下方待办</span></div>
         <span class="step-arrow" aria-hidden="true">→</span>
-        <div class="approval-step"><span class="step-num">3</span><span>系统自动核验证据并发布新版快照同步全队</span></div>
+        <div class="approval-step"><span class="step-num">3</span><span>维护者随时可手动 <strong>直接通过 / 拒绝 / 强制发布</strong></span></div>
       </section>
 
       <section class="panel approval-inbox-panel" id="approval-inbox-panel" aria-labelledby="approval-inbox-title">
         <div class="subview-header">
           <div>
-            <h2 id="approval-inbox-title">待办审批</h2>
-            <p class="panel-lead" id="approval-inbox-subtitle">所有需要你确认、核验或处理的提案都在这里，直接点击按钮即可完成审批并发布。</p>
+            <h2 id="approval-inbox-title">人工接管 / 待办审批</h2>
+            <p class="panel-lead" id="approval-inbox-subtitle">正常合规提案会由 Agent 自动审批入库；当自动审不过或需要你人工干预时，可直接在此手动放行或拒绝。</p>
           </div>
           <span class="count-pill" id="approval-inbox-count">0 项待办</span>
         </div>

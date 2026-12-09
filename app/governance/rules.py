@@ -55,8 +55,9 @@ class Observation:
 
 
 _PROTECTED = {"hard_ban", "protected_rule"}
-_ENVIRONMENT = {"soc", "arch", "cann", "operator", "dtype"}
+_ENVIRONMENT = {"soc", "arch", "cann", "operator"}
 _EXPERIMENT_STRINGS = _ENVIRONMENT | {
+    "dtype",
     "problem_id",
     "experiment_id",
     "workspace_id",
@@ -64,7 +65,6 @@ _EXPERIMENT_STRINGS = _ENVIRONMENT | {
     "device_fingerprint",
     "compiler",
     "case_signature",
-    "format",
     "build_vendor",
     "profiling_protocol",
     "measurement_unit",
@@ -123,25 +123,48 @@ def _observed_effect(record: dict, claim: dict) -> str | None:
         return "compatible"
     if not (record["warm"] is True and record["first3"] is True):
         return None
+    if direction not in {"lower_is_better", "higher_is_better"}:
+        return None
     metric = claim["metric"]
     known_units = _TIME_UNITS.get(metric.rsplit("_", 1)[-1])
     if known_units and record["measurement_unit"] not in known_units:
         return None
-    baseline = _measurements(record["baseline_metrics"].get(metric))
-    candidate = _measurements(record["candidate_metrics"].get(metric))
-    if (
-        not baseline
-        or len(baseline) != len(candidate)
-        or direction not in {"lower_is_better", "higher_is_better"}
-    ):
+
+    base_map = record.get("baseline_metrics") or {}
+    cand_map = record.get("candidate_metrics") or {}
+    baseline = _measurements(base_map.get(metric))
+    candidate = _measurements(cand_map.get(metric))
+    if baseline and len(baseline) == len(candidate):
+        # Raw repetitions must separate in the same direction. A verified aggregate
+        # can carry one summary value per arm for a complete experiment.
+        lower = max(candidate) < min(baseline)
+        higher = min(candidate) > max(baseline)
+        if not (lower or higher):
+            return None
+        improved = lower if direction == "lower_is_better" else higher
+        return "improvement" if improved else "regression"
+
+    # Support paired per-case metrics (e.g. case_a_warm / case_b_first3) when all
+    # shared cases move consistently in the same direction.
+    shared_keys = [k for k in base_map if k in cand_map]
+    if not shared_keys:
         return None
-    # Raw repetitions must separate in the same direction. A verified aggregate
-    # can carry one summary value per arm for a complete experiment.
-    lower = max(candidate) < min(baseline)
-    higher = min(candidate) > max(baseline)
-    if not (lower or higher):
+    pair_dirs: set[bool] = set()
+    for key in shared_keys:
+        b_vals = _measurements(base_map.get(key))
+        c_vals = _measurements(cand_map.get(key))
+        if not b_vals or len(b_vals) != len(c_vals):
+            return None
+        if max(c_vals) < min(b_vals):
+            pair_dirs.add(True)
+        elif min(c_vals) > max(b_vals):
+            pair_dirs.add(False)
+        else:
+            return None
+    if len(pair_dirs) != 1:
         return None
-    improved = lower if direction == "lower_is_better" else higher
+    lower = pair_dirs.pop()
+    improved = lower if direction == "lower_is_better" else not lower
     return "improvement" if improved else "regression"
 
 

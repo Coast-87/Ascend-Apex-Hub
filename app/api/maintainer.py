@@ -91,6 +91,13 @@ class ReasonBody(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class ApproveProposalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=1000)
+    force: bool = False
+
+
 class AgentLabelBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -448,11 +455,14 @@ def approve_family_endpoint(
 @router.post("/maintainer/proposals/{proposal_id}/approve")
 def approve_proposal_endpoint(
     proposal_id: UUID,
-    body: ReasonBody,
+    body: ApproveProposalBody,
     session: Database,
     principal: Maintainer,
 ):
-    from app.governance.rules import assess
+    from uuid import uuid4
+
+    from app.governance.rules import Action, Decision, assess, claim_fingerprint
+    from app.publisher.schemas import ReleaseEntry
     from app.worker import PUBLISHABLE, _authorized_evidence, _release_entry
 
     reason = body.reason.strip()
@@ -514,21 +524,54 @@ def approve_proposal_endpoint(
         _authorized_evidence(session, proposal),
         [entry.model_dump(mode="json") for entry in snapshot],
     )
+    manual_override = False
     if decision.action not in PUBLISHABLE:
-        session.commit()
-        code = decision.reason_codes[0] if decision.reason_codes else decision.action
-        human_msg = {
-            "VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED": "该提案尚未附带符合适用条件的实测证据，请先让提交者上传并关联证据后再发布。",
-            "INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED": "L2 跨题铁律需要至少 2 道不同题目的独立实测证据，请补充第二题实测或改为 L1。",
-            "CONFLICTING_EFFECT": "该提案与当前知识库已有规则结论冲突，请先在知识库撤销冲突旧条后再批准。",
-            "EVIDENCE_CONTRADICTS_CLAIM": "附带的实测证据结果与提案结论相矛盾，已拦截发布。",
-            "PROTECTED_ENTRY_MATCH": "该提案命中受保护铁律，禁止直接覆盖。",
-            "SCOPE_UNKNOWN": "该提案适用条件不明确，无法自动合入知识库。",
-        }.get(code, f"规则检查未放行（{code}）")
-        raise ApiError(409, "APPROVAL_BLOCKED", human_msg)
+        if not body.force:
+            session.commit()
+            code = (
+                decision.reason_codes[0] if decision.reason_codes else decision.action
+            )
+            human_msg = {
+                "VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED": "自动规则暂未放行：缺少可机审匹配的实测证据。你可以确认后强制放行。",
+                "INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED": "L2 跨题铁律要求 2 题独立实测；可手动强制放行发布。",
+                "CONFLICTING_EFFECT": "与知识库已有规则冲突；可先撤销旧条，或手动强制放行。",
+                "EVIDENCE_CONTRADICTS_CLAIM": "实测数据与提案结论方向相反；请谨慎核对后再决定是否强制放行。",
+                "PROTECTED_ENTRY_MATCH": "命中受保护铁律；需维护者手动确认才可覆盖。",
+                "SCOPE_UNKNOWN": "适用范围字段不完整；可手动强制放行。",
+            }.get(code, f"自动规则未放行（{code}）；可使用维护者手动强制放行。")
+            raise ApiError(409, "APPROVAL_BLOCKED", human_msg)
+        manual_override = True
+        claim = dict(proposal.payload.get("claim") or {})
+        scope = dict(proposal.payload.get("scope") or {})
+        if not claim or not scope:
+            session.rollback()
+            raise ApiError(422, "INVALID_CLAIM", "提案缺少 claim 或 scope，无法发布")
+        req_grade = proposal.payload.get("requested_grade", "L1")
+        grade = req_grade if req_grade in {"L1", "L2"} else "L1"
+        entry = ReleaseEntry(
+            entry_id=uuid4(),
+            revision=1,
+            payload={
+                "category": proposal.payload.get("category", "hardware-laws"),
+                "claim": claim,
+                "scope": scope,
+                "boundary": str(proposal.payload.get("boundary") or "").strip()
+                or f"由维护者手动批准发布（{reason}）。",
+                "source_claim_hash": claim_fingerprint(proposal.payload),
+                "evidence_fingerprints": [],
+            },
+            grade=grade,
+            evidence_ids=sorted(linked_evidence_ids),
+        )
+        decision = Decision(
+            Action.CREATE_ENTRY,
+            ("MAINTAINER_MANUAL_OVERRIDE",),
+            base_head_seq=head.head_seq,
+        )
+    else:
+        entry = _release_entry(session, proposal, decision, snapshot)
 
     try:
-        entry = _release_entry(session, proposal, decision, snapshot)
         actual = publish_entry(
             session,
             proposal.space_id,
@@ -555,7 +598,9 @@ def approve_proposal_endpoint(
             team_id=proposal.team_id,
             proposal_id=proposal.id,
             state="accepted",
-            reason_code="MAINTAINER_APPROVED",
+            reason_code="MAINTAINER_MANUAL_OVERRIDE"
+            if manual_override
+            else "MAINTAINER_APPROVED",
         )
     )
     session.add(
@@ -568,6 +613,7 @@ def approve_proposal_endpoint(
                 "reason": reason,
                 "published_release": actual.release_seq,
                 "verified_evidence_count": verified_count,
+                "manual_override": manual_override,
             },
         )
     )
@@ -577,6 +623,7 @@ def approve_proposal_endpoint(
         "status": "accepted",
         "published_release": actual.release_seq,
         "verified_evidence_count": verified_count,
+        "manual_override": manual_override,
     }
 
 
