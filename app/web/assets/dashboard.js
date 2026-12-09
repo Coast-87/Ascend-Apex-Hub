@@ -1,5 +1,5 @@
 import { redrawFlow, updateFlow } from './flow.js';
-import { initMemberManagement } from './members.js?v=14';
+import { initMemberManagement } from './members.js?v=15';
 
 const node = id => document.getElementById(id);
 const missing = '—';
@@ -8,25 +8,27 @@ const formatTime = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '
 const formatDate = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
 
 const states = {
-  pending: '待审',
-  reviewing: '审查中',
-  needs_evidence: '待补证',
-  disputed: '有争议',
-  accepted: '已接受',
+  pending: '待审批',
+  reviewing: '审核中',
+  needs_evidence: '待核验证据',
+  disputed: '有冲突',
+  accepted: '已通过',
   rejected: '已拒绝',
 };
 
 const reasons = {
-  RECEIVED: '已持久接收',
-  SHADOW_REVIEW: '已评估，等待发布',
-  VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED: '待补适用域实测',
-  INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED: '待独立跨题复验',
-  CONFLICTING_EFFECT: '同一适用域结论冲突',
-  EVIDENCE_CONTRADICTS_CLAIM: '实测与候选结论冲突',
+  RECEIVED: '已收到，等待审批',
+  SHADOW_REVIEW: '规则已通过，等待发布',
+  VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED: '待核验实测证据',
+  INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED: 'L2 需要 2 题独立实测',
+  CONFLICTING_EFFECT: '与现有知识库结论冲突',
+  EVIDENCE_CONTRADICTS_CLAIM: '实测结果与结论相矛盾',
   SCOPE_UNKNOWN: '适用条件不明确',
-  PROTECTED_ENTRY_MATCH: '涉及受保护规则',
-  FAMILY_REVIEW_REQUIRED: '等待维护者审批',
-  FAMILY_APPROVED: '维护者已批准',
+  PROTECTED_ENTRY_MATCH: '涉及受保护铁律',
+  FAMILY_REVIEW_REQUIRED: '等待维护者批准算子族',
+  FAMILY_APPROVED: '维护者已批准并发布',
+  MAINTAINER_APPROVED: '维护者已批准并发布',
+  MAINTAINER_REJECTED: '维护者已拒绝',
 };
 
 const operations = {
@@ -57,6 +59,8 @@ const auditActions = {
   'release.published': '发布了新版本快照',
   'revision.invalidated': '撤销了历史知识修订',
   'family.approved': '批准了算子族登记',
+  'proposal.approved': '审批通过并发布了提案',
+  'proposal.rejected': '拒绝了提案',
 };
 
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -71,6 +75,7 @@ let activeKey = null;
 let activityTeamFilter = 'all';
 let activeView = 'overview';
 let currentFilter = '';
+let connFilter = '';
 let currentItems = [];
 let selectedProposalId = null;
 let kbHits = [];
@@ -167,8 +172,14 @@ async function request(path, { credential = '', signal, method = 'GET', body } =
     redirect: 'error',
   });
   if (!response.ok) {
-    const error = new Error('Hub request failed');
+    let detail = '';
+    try {
+      const payload = await response.json();
+      detail = payload?.error?.message || payload?.detail || payload?.message || '';
+    } catch {}
+    const error = new Error(detail || 'Hub request failed');
     error.status = response.status;
+    error.detail = detail;
     throw error;
   }
   return response.json();
@@ -350,13 +361,24 @@ function showProposalDrawer(proposal) {
   if (active?.status?.can_maintain && proposal.status !== 'accepted') {
     const bar = document.createElement('div');
     bar.className = 'drawer-actions-bar';
-    if (proposal.operation === 'propose_family' && proposal.status !== 'rejected') {
+    if (proposal.status !== 'rejected') {
       const approveBtn = document.createElement('button');
       approveBtn.type = 'button';
       approveBtn.className = 'button button-glow button-sm';
-      approveBtn.textContent = '批准算子族';
-      approveBtn.addEventListener('click', () => runApproveFamily(proposal.proposal_id));
+      approveBtn.textContent = proposal.operation === 'propose_family' ? '批准算子族' : '通过并发布';
+      approveBtn.addEventListener('click', () => (
+        proposal.operation === 'propose_family'
+          ? runApproveFamily(proposal.proposal_id)
+          : runApproveProposal(proposal.proposal_id)
+      ));
       bar.append(approveBtn);
+
+      const rejectBtn = document.createElement('button');
+      rejectBtn.type = 'button';
+      rejectBtn.className = 'button button-danger-ghost button-sm';
+      rejectBtn.textContent = '拒绝';
+      rejectBtn.addEventListener('click', () => runRejectProposal(proposal.proposal_id));
+      bar.append(rejectBtn);
     }
     if (proposal.status !== 'pending' && proposal.status !== 'reviewing') {
       const requeueBtn = document.createElement('button');
@@ -445,6 +467,244 @@ function renderRecords(items, filter) {
   put('candidate-count', filter ? `${teamPrefix}最近 ${items.length} 条 · ${states[filter]}` : `${teamPrefix}最近 ${items.length} 条治理候选`);
 }
 
+function formatAgo(iso) {
+  if (!iso) return '从未连接';
+  const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (sec < 30) return '刚刚';
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时前`;
+  return dateText(iso);
+}
+
+function approvalGuideFor(proposal) {
+  if (proposal.operation === 'propose_family') {
+    return '新增 / 更新算子族模板，点「批准算子族」立即生效并生成新版本。';
+  }
+  if (proposal.status === 'needs_evidence') {
+    return '关联的实测证据尚未人工核验。点「通过并发布」会自动核验证据并直接合入知识库。';
+  }
+  if (proposal.status === 'disputed') {
+    return '与现有知识条目存在冲突，建议先去知识库撤销冲突旧条后再通过，或直接拒绝。';
+  }
+  return '新提交的知识提案，确认内容无误后点「通过并发布」即可生效。';
+}
+
+function renderApprovalInbox(records = []) {
+  const listEl = node('approval-inbox-list');
+  const emptyEl = node('approval-inbox-empty');
+  const countEl = node('approval-inbox-count');
+  const tabBadge = node('proposals-tab-badge');
+  if (!listEl || !emptyEl) return;
+
+  const active = activeConn();
+  const canMaintain = Boolean(active?.status?.can_maintain);
+  const actionable = (records || []).filter(item => !['accepted', 'rejected'].includes(item.status));
+
+  if (countEl) countEl.textContent = `${actionable.length} 项待办`;
+  if (tabBadge) {
+    tabBadge.hidden = actionable.length === 0;
+    tabBadge.textContent = String(actionable.length);
+  }
+
+  if (!actionable.length) {
+    listEl.replaceChildren();
+    listEl.hidden = true;
+    emptyEl.hidden = false;
+    return;
+  }
+
+  emptyEl.hidden = true;
+  listEl.hidden = false;
+  listEl.replaceChildren(...actionable.map(item => {
+    const card = document.createElement('article');
+    card.className = 'approval-card';
+
+    const top = document.createElement('div');
+    top.className = 'approval-card-top';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'approval-card-title-wrap';
+    const title = document.createElement('h3');
+    title.className = 'approval-card-title';
+    title.textContent = item.title || operations[item.operation] || '知识提案';
+    const pills = document.createElement('div');
+    pills.className = 'approval-card-pills';
+    const stBadge = document.createElement('span');
+    stBadge.className = 'badge';
+    stBadge.dataset.status = item.status;
+    stBadge.textContent = states[item.status] ?? item.status;
+    const opPill = document.createElement('span');
+    opPill.className = 'approval-op-pill';
+    opPill.textContent = operations[item.operation] ?? item.operation ?? '提案';
+    pills.append(stBadge, opPill);
+    titleWrap.append(title, pills);
+    top.append(titleWrap);
+
+    const guide = document.createElement('p');
+    guide.className = 'approval-card-guide';
+    guide.textContent = approvalGuideFor(item);
+
+    const footer = document.createElement('div');
+    footer.className = 'approval-card-footer';
+    const meta = document.createElement('span');
+    meta.className = 'approval-card-meta';
+    meta.textContent = [
+      `提交者：${actorLabel(item.actor_id)}`,
+      item.subject ? `对象：${item.subject}` : '',
+      dateText(item.created_at),
+    ].filter(Boolean).join(' · ');
+
+    const actions = document.createElement('div');
+    actions.className = 'approval-card-actions';
+    if (canMaintain) {
+      const approveBtn = document.createElement('button');
+      approveBtn.type = 'button';
+      approveBtn.className = 'button button-glow button-sm';
+      approveBtn.textContent = item.operation === 'propose_family' ? '批准算子族' : '通过并发布';
+      approveBtn.addEventListener('click', () => (
+        item.operation === 'propose_family'
+          ? runApproveFamily(item.proposal_id)
+          : runApproveProposal(item.proposal_id)
+      ));
+
+      const rejectBtn = document.createElement('button');
+      rejectBtn.type = 'button';
+      rejectBtn.className = 'button button-danger-ghost button-sm';
+      rejectBtn.textContent = '拒绝';
+      rejectBtn.addEventListener('click', () => runRejectProposal(item.proposal_id));
+
+      actions.append(approveBtn, rejectBtn);
+    }
+    const detailBtn = document.createElement('button');
+    detailBtn.type = 'button';
+    detailBtn.className = 'button button-ghost button-sm';
+    detailBtn.textContent = '详情';
+    detailBtn.addEventListener('click', () => showProposalDrawer(item));
+    actions.append(detailBtn);
+
+    footer.append(meta, actions);
+    card.append(top, guide, footer);
+    return card;
+  }));
+}
+
+function renderConnectionsPanel(conn) {
+  const listEl = node('ws-connections-list');
+  const emptyEl = node('ws-connections-empty');
+  const statOnline = node('ws-stat-online');
+  const statOnlineSub = node('ws-stat-online-sub');
+  const subtitle = node('conn-panel-subtitle');
+  if (!listEl || !emptyEl) return;
+
+  const data = conn?.connections;
+  const items = data?.items || [];
+  const summary = data?.summary || { total: 0, online: 0, recent: 0, web_online: 0, token_online: 0 };
+  const canMaintain = Boolean(conn?.status?.can_maintain);
+
+  if (statOnline) {
+    statOnline.textContent = `${summary.online} 个在线`;
+  }
+  if (statOnlineSub) {
+    statOnlineSub.textContent = `网页 ${summary.web_online} · Agent/Skill ${summary.token_online}（近期 ${summary.recent}）`;
+  }
+  if (subtitle) {
+    subtitle.textContent = `共 ${summary.total} 个有效凭据/会话 · 当前在线 ${summary.online} 个，近期活跃 ${summary.recent} 个（5 分钟内有交互记为在线）。`;
+  }
+
+  const filtered = items.filter(it => {
+    if (connFilter === 'online') return it.online_state === 'online' || it.online_state === 'recent';
+    if (connFilter === 'token') return it.kind === 'token';
+    if (connFilter === 'web') return it.kind === 'web';
+    return true;
+  });
+
+  if (!filtered.length) {
+    listEl.replaceChildren();
+    listEl.hidden = true;
+    emptyEl.hidden = false;
+    emptyEl.textContent = items.length
+      ? '当前筛选条件下没有匹配连接，试试点「全部」。'
+      : '暂无活跃连接记录。成员登录网页或用 Token 调用 API 后会立即显示在这里。';
+    return;
+  }
+
+  emptyEl.hidden = true;
+  listEl.hidden = false;
+  const stateLabels = { online: '在线', recent: '近期活跃', offline: '离线', never: '从未连接' };
+
+  listEl.replaceChildren(...filtered.map(it => {
+    const row = document.createElement('div');
+    row.className = `conn-row conn-state-${it.online_state || 'never'}`;
+
+    const left = document.createElement('div');
+    left.className = 'conn-row-left';
+
+    const statusBadge = document.createElement('span');
+    statusBadge.className = `conn-status-pill state-${it.online_state || 'never'}`;
+    const dot = document.createElement('span');
+    dot.className = `online-dot state-${it.online_state || 'never'}`;
+    statusBadge.append(dot, document.createTextNode(stateLabels[it.online_state] || '离线'));
+
+    const info = document.createElement('div');
+    info.className = 'conn-row-info';
+    const titleLine = document.createElement('div');
+    titleLine.className = 'conn-row-title-line';
+    const nameEl = document.createElement('strong');
+    nameEl.className = 'conn-row-name';
+    nameEl.textContent = it.label || (it.kind === 'web' ? it.owner_username : '未命名 Token');
+    const kindTag = document.createElement('span');
+    kindTag.className = `conn-kind-tag kind-${it.kind}`;
+    kindTag.textContent = it.kind === 'web' ? '网页登录' : 'API Token';
+    titleLine.append(nameEl, kindTag);
+    if (it.kind === 'token' && it.owner_name) {
+      const ownerTag = document.createElement('span');
+      ownerTag.className = 'conn-owner-tag';
+      ownerTag.textContent = `归属：${it.owner_name}`;
+      titleLine.append(ownerTag);
+    }
+    if (it.is_current) {
+      const meTag = document.createElement('span');
+      meTag.className = 'member-self-pill';
+      meTag.textContent = '当前设备';
+      titleLine.append(meTag);
+    }
+
+    const metaLine = document.createElement('div');
+    metaLine.className = 'conn-row-meta';
+    const parts = [
+      it.client_name || (it.kind === 'web' ? '网页控制台' : 'Skill / API'),
+      it.client_ip ? `IP: ${it.client_ip}` : '',
+      it.action_label ? `最近：${it.action_label}` : '',
+      it.kind === 'token' ? `累计调用 ${it.request_count ?? 0} 次` : '',
+    ].filter(Boolean);
+    metaLine.textContent = parts.join(' · ');
+
+    info.append(titleLine, metaLine);
+    left.append(statusBadge, info);
+
+    const right = document.createElement('div');
+    right.className = 'conn-row-right';
+    const timeEl = document.createElement('span');
+    timeEl.className = 'conn-row-time';
+    timeEl.textContent = formatAgo(it.last_seen_at);
+    right.append(timeEl);
+
+    if (canMaintain && it.kind === 'token' && !it.is_current) {
+      const revokeBtn = document.createElement('button');
+      revokeBtn.type = 'button';
+      revokeBtn.className = 'button button-danger-ghost button-xs';
+      revokeBtn.textContent = '断开吊销';
+      revokeBtn.addEventListener('click', () => {
+        if (!confirm(`确定吊销「${it.label}」？吊销后该设备会立即无法连接 Hub。`)) return;
+        runMaintainerAction(`/api/v1/maintainer/members/${it.id}/revoke`, undefined, `已吊销「${it.label}」`);
+      });
+      right.append(revokeBtn);
+    }
+
+    row.append(left, right);
+    return row;
+  }));
+}
+
 function renderWorkspaceHome(records = null) {
   const conn = activeConn();
   const sess = memberManager?.getSessionState?.();
@@ -454,14 +714,14 @@ function renderWorkspaceHome(records = null) {
 
   const greetingEl = node('ws-greeting');
   if (greetingEl) {
-    greetingEl.textContent = user ? `你好，${user.display_name || user.username}` : '工作台';
+    greetingEl.textContent = user ? `你好，${user.display_name || user.username}` : '概览';
   }
   const ctxEl = node('ws-context');
   if (ctxEl) {
     if (conn) {
       const roleMap = { reader: '只读成员', contributor: '算子研发', maintainer: '团队维护者' };
-      const roleStr = ws?.role ? ` · ${roleMap[ws.role] || ws.role}` : (conn.status?.can_maintain ? ' · 维护者凭据' : '');
-      ctxEl.textContent = `当前工作区：${conn.space_slug} / ${conn.team_slug}${roleStr}`;
+      const roleStr = ws?.role ? ` · ${roleMap[ws.role] || ws.role}` : (conn.status?.can_maintain ? ' · 维护者' : '');
+      ctxEl.textContent = `当前团队：${conn.space_slug} / ${conn.team_slug}${roleStr}`;
     } else {
       ctxEl.textContent = '正在加载工作区...';
     }
@@ -473,7 +733,9 @@ function renderWorkspaceHome(records = null) {
   const originEl = node('ws-origin-code');
   if (originEl) originEl.textContent = window.location.origin;
 
-  // Stat 1: Knowledge Release
+  renderConnectionsPanel(conn);
+
+  // Stat: Knowledge Release
   const relEl = node('ws-stat-release');
   const relSubEl = node('ws-stat-release-sub');
   if (relEl && conn?.status) {
@@ -481,38 +743,38 @@ function renderWorkspaceHome(records = null) {
     relEl.textContent = seq > 0 ? `Release #${seq}` : '暂无发布';
     if (relSubEl) {
       const count = conn.manifest?.entries?.length;
-      relSubEl.textContent = count != null ? `已发布 ${count} 条知识条目` : '点击浏览知识库';
+      relSubEl.textContent = count != null ? `已发布 ${count} 条知识` : '点击浏览知识库';
     }
   }
 
-  // Stat 2: Pending Proposals
+  // Stat: Pending Proposals
   const pendEl = node('ws-stat-pending');
   const pendSubEl = node('ws-stat-pending-sub');
   if (pendEl && conn?.status) {
     const counts = conn.flow?.proposals || conn.status.proposal_counts || {};
     const pendingTotal = (counts.pending || 0) + (counts.reviewing || 0) + (counts.needs_evidence || 0) + (counts.disputed || 0);
-    pendEl.textContent = String(pendingTotal);
+    pendEl.textContent = `${pendingTotal} 项`;
     if (pendSubEl) {
-      pendSubEl.textContent = pendingTotal > 0 ? '点击前往审核与处理' : '当前全部已处理';
+      pendSubEl.textContent = pendingTotal > 0 ? '点击进入审批中心处理' : '全部已处理完毕';
     }
   }
 
-  // Stat 3 & 4: Team accounts & active tokens
+  // Stat: Team accounts & active tokens (combined card)
   const accEl = node('ws-stat-accounts');
   const tokEl = node('ws-stat-tokens');
   if (accEl) {
     if (summary.accountsSummary) {
       accEl.textContent = `${summary.accountsSummary.active} 人`;
     } else {
-      accEl.textContent = conn?.status?.can_maintain ? '—' : '仅维护者可见';
+      accEl.textContent = conn?.status?.can_maintain ? '—' : '团队成员';
     }
   }
   if (tokEl) {
     if (summary.membersSummary) {
       const activeTokens = (summary.membersSummary.active || 0) + (summary.membersSummary.expiring_soon || 0);
-      tokEl.textContent = `${activeTokens} 把`;
+      tokEl.textContent = `活跃 API Token ${activeTokens} 把`;
     } else {
-      tokEl.textContent = conn?.status?.can_maintain ? '—' : '个人可签发';
+      tokEl.textContent = '点击管理账号与凭据';
     }
   }
 
@@ -1369,12 +1631,17 @@ async function runMaintainerAction(path, body, successText) {
   const active = activeConn();
   if (!active) return;
   try {
-    await request(path, { credential: active.token, method: 'POST', body });
-    showToast(successText);
+    const res = await request(path, { credential: active.token, method: 'POST', body });
+    const msg = typeof successText === 'function' ? successText(res) : successText;
+    showToast(msg);
     closeDrawer();
     await refresh();
   } catch (error) {
-    showToast(error.status === 403 ? '当前凭据缺少维护者权限' : '操作失败，请检查状态后重试');
+    if (error.status === 403) {
+      showToast('当前账号缺少维护者权限');
+    } else {
+      showToast(error.detail || '操作失败，请检查状态后重试');
+    }
   }
 }
 
@@ -1382,14 +1649,34 @@ function runRequeue(proposalId) {
   return runMaintainerAction(`/api/v1/maintainer/proposals/${proposalId}/requeue`, undefined, '已重新加入治理队列');
 }
 
+function runApproveProposal(proposalId) {
+  const reason = prompt('确认审批通过并发布到团队知识库？请填写简短审批备注：', '已核对实测数据，准予发布');
+  if (!reason || !reason.trim()) return;
+  return runMaintainerAction(
+    `/api/v1/maintainer/proposals/${proposalId}/approve`,
+    { reason: reason.trim() },
+    res => (res?.published_release ? `已批准并发布至 Release #${res.published_release}` : '已审批通过并发布'),
+  );
+}
+
+function runRejectProposal(proposalId) {
+  const reason = prompt('确认拒绝该提案？请输入拒绝原因：');
+  if (!reason || !reason.trim()) return;
+  return runMaintainerAction(
+    `/api/v1/maintainer/proposals/${proposalId}/reject`,
+    { reason: reason.trim() },
+    '已拒绝该提案',
+  );
+}
+
 function runApproveFamily(proposalId) {
-  const reason = prompt('输入批准该算子族的审批理由：');
+  const reason = prompt('输入批准该算子族的审批理由：', '已核对模板，准予登记');
   if (!reason || !reason.trim()) return;
   return runMaintainerAction(`/api/v1/maintainer/proposals/${proposalId}/approve-family`, { reason: reason.trim() }, '算子族已批准并发布新快照');
 }
 
 function runVerifyEvidence(evidenceId) {
-  const reason = prompt('输入核验通过理由（如实测日志与硬件环境已复核）：');
+  const reason = prompt('输入核验通过理由（如实测日志与硬件环境已复核）：', '实测日志与环境核验无误');
   if (!reason || !reason.trim()) return;
   return runMaintainerAction(`/api/v1/maintainer/evidence/${evidenceId}/verify`, { reason: reason.trim() }, '证据已核验通过');
 }
@@ -1410,21 +1697,74 @@ function runRollback() {
   return runMaintainerAction('/api/v1/maintainer/rollback', { target_seq: seq }, `已前进回滚至 #${seq} 快照`);
 }
 
+function renderEvidencePanel(evData) {
+  const panel = node('maintainer-evidence-panel');
+  const active = activeConn();
+  const canMaintain = Boolean(active?.status?.can_maintain);
+  if (!panel) return;
+  panel.hidden = !canMaintain;
+  if (!canMaintain || !evData) return;
+
+  const evItems = evData.items || [];
+  const pendingCount = evItems.filter(e => !e.verified).length;
+  put('evidence-count', pendingCount > 0 ? `${pendingCount} 条待核验 / 共 ${evItems.length} 条` : `共 ${evItems.length} 条（全部已核验）`);
+  node('evidence-list').replaceChildren(...evItems.map(ev => {
+    const card = document.createElement('div');
+    card.className = 'evidence-card';
+    const head = document.createElement('div');
+    head.className = 'evidence-card-head';
+    const title = document.createElement('span');
+    title.className = 'evidence-card-title';
+    title.textContent = ev.operator || ev.evidence_id.slice(0, 12);
+    const badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.dataset.status = ev.verified ? 'accepted' : 'needs_evidence';
+    badge.textContent = ev.verified ? '已核验' : '待核验';
+    head.append(title, badge);
+
+    const meta = document.createElement('div');
+    meta.className = 'evidence-card-meta';
+    meta.textContent = [ev.soc, ev.cann, ev.correctness_result, dateText(ev.created_at)].filter(Boolean).join(' · ');
+
+    card.append(head, meta);
+    if (!ev.verified) {
+      const verifyBtn = document.createElement('button');
+      verifyBtn.type = 'button';
+      verifyBtn.className = 'button button-glow button-sm';
+      verifyBtn.textContent = '核验通过';
+      verifyBtn.addEventListener('click', () => runVerifyEvidence(ev.evidence_id));
+      card.append(verifyBtn);
+    }
+    return card;
+  }));
+  node('evidence-empty').hidden = evItems.length > 0;
+}
+
+async function loadApprovalEvidence() {
+  const active = activeConn();
+  if (!active || !active.status?.can_maintain) {
+    const panel = node('maintainer-evidence-panel');
+    if (panel) panel.hidden = true;
+    return;
+  }
+  try {
+    const evData = await request('/api/v1/maintainer/evidence?limit=24', { credential: active.token });
+    renderEvidencePanel(evData);
+  } catch {}
+}
+
 async function loadFamiliesAndInvalidations() {
   const active = activeConn();
   if (!active) return;
   const headSeq = active.status?.head_seq || 0;
-  const canMaintain = Boolean(active.status?.can_maintain);
-  node('maintainer-evidence-panel').hidden = !canMaintain;
   subviewRequest?.abort();
   const controller = new AbortController();
   subviewRequest = controller;
   const opts = { credential: active.token, signal: controller.signal };
   try {
-    const [familiesData, invData, evData] = await Promise.all([
+    const [familiesData, invData] = await Promise.all([
       headSeq ? request(`/api/v1/families?release=${headSeq}`, opts) : Promise.resolve({ items: [] }),
       request('/api/v1/invalidations?after_epoch=0&limit=50', opts),
-      canMaintain ? request('/api/v1/maintainer/evidence?limit=24', opts) : Promise.resolve(null),
     ]);
     if (controller.signal.aborted) return;
 
@@ -1478,41 +1818,6 @@ async function loadFamiliesAndInvalidations() {
       return li;
     }));
     node('invalidations-empty').hidden = invItems.length > 0;
-
-    if (evData) {
-      const evItems = evData.items || [];
-      put('evidence-count', `${evItems.length} 条`);
-      node('evidence-list').replaceChildren(...evItems.map(ev => {
-        const card = document.createElement('div');
-        card.className = 'evidence-card';
-        const head = document.createElement('div');
-        head.className = 'evidence-card-head';
-        const title = document.createElement('span');
-        title.className = 'evidence-card-title';
-        title.textContent = ev.operator || ev.evidence_id.slice(0, 12);
-        const badge = document.createElement('span');
-        badge.className = 'badge';
-        badge.dataset.status = ev.verified ? 'accepted' : 'needs_evidence';
-        badge.textContent = ev.verified ? '已核验' : '待核验';
-        head.append(title, badge);
-
-        const meta = document.createElement('div');
-        meta.className = 'evidence-card-meta';
-        meta.textContent = [ev.soc, ev.cann, ev.correctness_result, dateText(ev.created_at)].filter(Boolean).join(' · ');
-
-        card.append(head, meta);
-        if (!ev.verified) {
-          const verifyBtn = document.createElement('button');
-          verifyBtn.type = 'button';
-          verifyBtn.className = 'button button-glow button-sm';
-          verifyBtn.textContent = '核验通过';
-          verifyBtn.addEventListener('click', () => runVerifyEvidence(ev.evidence_id));
-          card.append(verifyBtn);
-        }
-        return card;
-      }));
-      node('evidence-empty').hidden = evItems.length > 0;
-    }
   } catch (error) {
     if (!controller.signal.aborted && [401, 403].includes(error.status)) {
       removeConnection(active.key);
@@ -1529,15 +1834,17 @@ async function fetchOneTeam(conn, signal, includeRecords) {
     request('/api/v1/status', options),
     request('/api/v1/flow', options),
     request('/api/v1/activity', options),
+    request('/api/v1/connections', options).catch(() => null),
   ];
   if (includeRecords) requests.push(request(`/api/v1/proposals?${query}`, options));
-  const [status, flow, activity, records] = await Promise.all(requests);
+  const [status, flow, activity, liveConns, records] = await Promise.all(requests);
   const manifest = includeRecords && status.head_seq
     ? await request(`/api/v1/releases/${status.head_seq}/manifest`, options)
     : conn.manifest;
   conn.status = status;
   conn.flow = flow;
   conn.activity = activity;
+  conn.connections = liveConns;
   conn.manifest = manifest;
   conn.space_id = status.space_id;
   conn.space_slug = status.space_slug;
@@ -1592,7 +1899,10 @@ async function refreshPrivate() {
   if (current?.status) {
     renderStatus(current);
     renderRelease(current.status.head_seq, current.manifest);
-    if (activeRecords) renderRecords(activeRecords.items, currentFilter);
+    if (activeRecords) {
+      renderRecords(activeRecords.items, currentFilter);
+      if (!currentFilter) renderApprovalInbox(activeRecords.items);
+    }
     renderWorkspaceHome(activeRecords?.items || []);
     updateFlow({ status: current.status, flow: current.flow, manifest: current.manifest, stale: Boolean(current.stale) });
     lastUpdated = new Date();
@@ -1604,6 +1914,7 @@ async function refreshPrivate() {
   renderMultiTeamWall();
   renderWhoIsDoingWhat();
 
+  if (activeView === 'proposals' && current) loadApprovalEvidence();
   if (activeView === 'knowledge' && current) loadKnowledgeSearch();
   if (activeView === 'families' && current) loadFamiliesAndInvalidations();
   if (activeView === 'members' && current) memberManager?.loadMembers();
@@ -1638,7 +1949,10 @@ function switchView(viewName, { syncHash = true } = {}) {
       window.history.replaceState(null, '', `/manage${targetHash}`);
     }
   }
-  if (next === 'proposals') requestAnimationFrame(redrawFlow);
+  if (next === 'proposals') {
+    if (activeConn()) loadApprovalEvidence();
+    if (node('advanced-telemetry-fold')?.open) requestAnimationFrame(redrawFlow);
+  }
   if (next === 'teams') {
     renderMultiTeamWall();
     renderWhoIsDoingWhat();
@@ -1684,6 +1998,21 @@ node('teams-add-button')?.addEventListener('click', () => node('connect-dialog')
 for (const jumpBtn of document.querySelectorAll('[data-jump-view]')) {
   jumpBtn.addEventListener('click', () => switchView(jumpBtn.dataset.jumpView));
 }
+node('ws-jump-connections')?.addEventListener('click', () => {
+  node('ws-connections-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+});
+for (const pill of document.querySelectorAll('#conn-filter-pills .filter-pill')) {
+  pill.addEventListener('click', () => {
+    connFilter = pill.dataset.connFilter || '';
+    for (const other of document.querySelectorAll('#conn-filter-pills .filter-pill')) {
+      other.setAttribute('aria-pressed', String(other === pill));
+    }
+    renderConnectionsPanel(activeConn());
+  });
+}
+node('advanced-telemetry-fold')?.addEventListener('toggle', event => {
+  if (event.currentTarget.open) requestAnimationFrame(redrawFlow);
+});
 node('ws-add-account-btn')?.addEventListener('click', () => {
   switchView('members');
   memberManager?.openCreateAccountDialog?.();

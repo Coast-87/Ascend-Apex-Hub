@@ -504,14 +504,20 @@ export function initMemberManagement(ctx) {
       tdScopes.append(scList);
 
       const tdAct = document.createElement('td');
+      const onlineLabels = { online: '在线', recent: '近期活跃', offline: '离线', never: '从未连接' };
+      const onlineState = m.online_state || (m.last_used_at ? 'offline' : 'never');
       const actMain = document.createElement('div');
       actMain.className = 'member-activity-main';
-      actMain.textContent = `候选 ${m.proposals_count ?? 0} · 证据 ${m.evidence_count ?? 0}`;
+      const dot = document.createElement('span');
+      dot.className = `online-dot state-${onlineState}`;
+      actMain.append(dot, document.createTextNode(`${onlineLabels[onlineState] || '未知'} · 调用 ${m.request_count ?? 0} 次`));
       const actSub = document.createElement('div');
       actSub.className = 'member-sub-meta';
-      actSub.textContent = m.last_active_at
-        ? `活跃于 ${formatDate.format(new Date(m.last_active_at))}`
-        : `创建于 ${formatDate.format(new Date(m.created_at))}`;
+      const subParts = [];
+      if (m.last_client_ip) subParts.push(m.last_client_ip);
+      if (m.last_used_at) subParts.push(`最近连接 ${formatDate.format(new Date(m.last_used_at))}`);
+      else subParts.push(`创建于 ${formatDate.format(new Date(m.created_at))}`);
+      actSub.textContent = subParts.join(' · ');
       tdAct.append(actMain, actSub);
 
       const tdExp = document.createElement('td');

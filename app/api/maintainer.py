@@ -24,9 +24,26 @@ from app.auth import (
 )
 from app.db import get_session
 from app.errors import ApiError
-from app.models import Evidence, EvidenceVerification, Membership, Space
+from app.models import (
+    AuditEvent,
+    Evidence,
+    EvidenceVerification,
+    Job,
+    Membership,
+    Proposal,
+    ProposalEvent,
+    ProposalEvidence,
+    Space,
+)
 from app.publisher.schemas import MAX_SEQUENCE
-from app.publisher.service import get_head, invalidate_revision, rollback_snapshot
+from app.publisher.service import (
+    PublisherError,
+    get_head,
+    invalidate_revision,
+    load_snapshot,
+    publish_entry,
+    rollback_snapshot,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["maintainer"])
 Database = Annotated[Session, Depends(get_session)]
@@ -426,6 +443,191 @@ def approve_family_endpoint(
         session.rollback()
         raise ApiError(409, "FAMILY_APPROVAL_FAILED", str(exc)) from exc
     return result
+
+
+@router.post("/maintainer/proposals/{proposal_id}/approve")
+def approve_proposal_endpoint(
+    proposal_id: UUID,
+    body: ReasonBody,
+    session: Database,
+    principal: Maintainer,
+):
+    from app.governance.rules import assess
+    from app.worker import PUBLISHABLE, _authorized_evidence, _release_entry
+
+    reason = body.reason.strip()
+    proposal = session.get(Proposal, proposal_id, with_for_update=True)
+    if (
+        proposal is None
+        or proposal.space_id != principal.space_id
+        or proposal.team_id != principal.team_id
+    ):
+        raise ApiError(404, "PROPOSAL_NOT_FOUND", "未找到该提案")
+    if proposal.status == "accepted":
+        return {
+            "proposal_id": proposal.id,
+            "status": "accepted",
+            "published_release": proposal.published_release,
+            "replayed": True,
+        }
+    if proposal.payload.get("operation") == "propose_family":
+        try:
+            result = approve_family(
+                session,
+                proposal_id,
+                reason,
+                reviewer_team_id=principal.team_id,
+            )
+            session.commit()
+        except ValueError as exc:
+            session.rollback()
+            raise ApiError(409, "FAMILY_APPROVAL_FAILED", str(exc)) from exc
+        return {**result, "status": "accepted"}
+
+    linked_evidence_ids = list(
+        session.scalars(
+            select(ProposalEvidence.evidence_id).where(
+                ProposalEvidence.space_id == principal.space_id,
+                ProposalEvidence.team_id == principal.team_id,
+                ProposalEvidence.proposal_id == proposal.id,
+            )
+        )
+    )
+    verified_count = 0
+    for ev_id in linked_evidence_ids:
+        if session.get(EvidenceVerification, ev_id) is None:
+            verify_evidence(session, ev_id, reason)
+            verified_count += 1
+    session.flush()
+
+    head = get_head(session, proposal.space_id)
+    policy_version = session.scalar(
+        select(Space.policy_version).where(Space.id == proposal.space_id)
+    )
+    snapshot = (
+        load_snapshot(session, proposal.space_id, release_seq=head.head_seq)
+        if head.head_seq
+        else []
+    )
+    decision = assess(
+        {**proposal.payload, "base_head_seq": head.head_seq},
+        _authorized_evidence(session, proposal),
+        [entry.model_dump(mode="json") for entry in snapshot],
+    )
+    if decision.action not in PUBLISHABLE:
+        session.commit()
+        code = decision.reason_codes[0] if decision.reason_codes else decision.action
+        human_msg = {
+            "VERIFIED_IN_SCOPE_EVIDENCE_REQUIRED": "该提案尚未附带符合适用条件的实测证据，请先让提交者上传并关联证据后再发布。",
+            "INDEPENDENT_CROSS_PROBLEM_REPLICATION_REQUIRED": "L2 跨题铁律需要至少 2 道不同题目的独立实测证据，请补充第二题实测或改为 L1。",
+            "CONFLICTING_EFFECT": "该提案与当前知识库已有规则结论冲突，请先在知识库撤销冲突旧条后再批准。",
+            "EVIDENCE_CONTRADICTS_CLAIM": "附带的实测证据结果与提案结论相矛盾，已拦截发布。",
+            "PROTECTED_ENTRY_MATCH": "该提案命中受保护铁律，禁止直接覆盖。",
+            "SCOPE_UNKNOWN": "该提案适用条件不明确，无法自动合入知识库。",
+        }.get(code, f"规则检查未放行（{code}）")
+        raise ApiError(409, "APPROVAL_BLOCKED", human_msg)
+
+    try:
+        entry = _release_entry(session, proposal, decision, snapshot)
+        actual = publish_entry(
+            session,
+            proposal.space_id,
+            expected_head=head.head_seq,
+            expected_epoch=head.invalidation_epoch,
+            entry=entry,
+            policy_version=policy_version,
+        )
+    except (ValueError, PublisherError) as exc:
+        session.rollback()
+        raise ApiError(409, "PUBLISH_FAILED", str(exc)) from exc
+
+    job = session.scalar(
+        select(Job).where(Job.proposal_id == proposal.id).with_for_update()
+    )
+    if job is not None and job.status != "completed":
+        job.status = "completed"
+        job.last_error = None
+    proposal.status = "accepted"
+    proposal.published_release = actual.release_seq
+    session.add(
+        ProposalEvent(
+            space_id=proposal.space_id,
+            team_id=proposal.team_id,
+            proposal_id=proposal.id,
+            state="accepted",
+            reason_code="MAINTAINER_APPROVED",
+        )
+    )
+    session.add(
+        AuditEvent(
+            space_id=proposal.space_id,
+            team_id=proposal.team_id,
+            action="proposal.approved",
+            entity_id=proposal.id,
+            details={
+                "reason": reason,
+                "published_release": actual.release_seq,
+                "verified_evidence_count": verified_count,
+            },
+        )
+    )
+    session.commit()
+    return {
+        "proposal_id": proposal.id,
+        "status": "accepted",
+        "published_release": actual.release_seq,
+        "verified_evidence_count": verified_count,
+    }
+
+
+@router.post("/maintainer/proposals/{proposal_id}/reject")
+def reject_proposal_endpoint(
+    proposal_id: UUID,
+    body: ReasonBody,
+    session: Database,
+    principal: Maintainer,
+):
+    reason = body.reason.strip()
+    proposal = session.get(Proposal, proposal_id, with_for_update=True)
+    if (
+        proposal is None
+        or proposal.space_id != principal.space_id
+        or proposal.team_id != principal.team_id
+    ):
+        raise ApiError(404, "PROPOSAL_NOT_FOUND", "未找到该提案")
+    if proposal.status == "accepted":
+        raise ApiError(
+            409,
+            "ALREADY_ACCEPTED",
+            "该提案已发布生效，如需下架请前往知识库撤销对应条目",
+        )
+    job = session.scalar(
+        select(Job).where(Job.proposal_id == proposal.id).with_for_update()
+    )
+    if job is not None and job.status != "completed":
+        job.status = "completed"
+        job.last_error = None
+    proposal.status = "rejected"
+    session.add(
+        ProposalEvent(
+            space_id=proposal.space_id,
+            team_id=proposal.team_id,
+            proposal_id=proposal.id,
+            state="rejected",
+            reason_code="MAINTAINER_REJECTED",
+        )
+    )
+    session.add(
+        AuditEvent(
+            space_id=proposal.space_id,
+            team_id=proposal.team_id,
+            action="proposal.rejected",
+            entity_id=proposal.id,
+            details={"reason": reason},
+        )
+    )
+    session.commit()
+    return {"proposal_id": proposal.id, "status": "rejected"}
 
 
 @router.post("/maintainer/invalidations")

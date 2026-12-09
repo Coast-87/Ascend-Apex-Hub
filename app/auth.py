@@ -1,5 +1,6 @@
 import hmac
 import secrets
+import time
 from dataclasses import dataclass
 from hashlib import scrypt, sha256
 from typing import Annotated
@@ -33,6 +34,49 @@ ROLE_SCOPES: dict[str, frozenset[str]] = {
 SESSION_COOKIE_NAME = "apex_session"
 _CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 bearer = HTTPBearer(auto_error=False)
+_TOUCH_CACHE: dict[tuple[str, str], float] = {}
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded[:64]
+    if request.client and request.client.host:
+        return str(request.client.host)[:64]
+    return ""
+
+
+def _record_touch(
+    request: Request, kind: str, target_id: UUID, endpoint: str = ""
+) -> None:
+    now = time.monotonic()
+    key = (kind, str(target_id))
+    ttl = 3.0 if kind == "token" else 15.0
+    if now - _TOUCH_CACHE.get(key, 0.0) < ttl:
+        return
+    if len(_TOUCH_CACHE) > 2048:
+        _TOUCH_CACHE.clear()
+    _TOUCH_CACHE[key] = now
+    state = getattr(getattr(request, "app", None), "state", None)
+    db_engine = getattr(state, "database_engine", None)
+    if db_engine is None:
+        return
+    ip = _client_ip(request)
+    ua = (request.headers.get("user-agent") or "")[:200]
+    try:
+        with db_engine.begin() as conn:
+            if kind == "token":
+                conn.execute(
+                    text("SELECT hub_touch_agent_connection(:cid, :ip, :ua, :ep)"),
+                    {"cid": target_id, "ip": ip, "ua": ua, "ep": endpoint[:120]},
+                )
+            else:
+                conn.execute(
+                    text("SELECT hub_touch_session_connection(:sid, :ip, :ua)"),
+                    {"sid": target_id, "ip": ip, "ua": ua},
+                )
+    except Exception:
+        pass
 
 
 @dataclass(frozen=True)
@@ -171,6 +215,12 @@ def get_principal(
         )
         if credential is None:
             raise error
+        _record_touch(
+            request,
+            "token",
+            credential.id,
+            f"{request.method.upper()} {request.url.path}",
+        )
         session.execute(
             text(
                 "SELECT set_config('apex.space_id', :space, true), "
@@ -189,6 +239,7 @@ def get_principal(
     identity = resolve_session_cookie(request, session)
     if identity is None:
         raise error
+    _record_touch(request, "web", identity.session_id)
     enforce_cookie_csrf(request)
     if (
         identity.active_space_id is None
