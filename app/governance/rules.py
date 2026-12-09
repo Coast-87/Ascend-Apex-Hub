@@ -63,8 +63,6 @@ _EXPERIMENT_STRINGS = _ENVIRONMENT | {
     "workspace_id",
     "round_id",
     "device_fingerprint",
-    "compiler",
-    "case_signature",
     "build_vendor",
     "profiling_protocol",
     "measurement_unit",
@@ -196,10 +194,7 @@ def _observation(record: dict, claim: dict, scope: dict) -> Observation | None:
     repetitions = record.get("repetition_count")
     if type(repetitions) is not int or repetitions < 3:
         return None
-    if any(
-        record.get(field) is None
-        for field in ("build_flags", "warm", "first3", "shape")
-    ):
+    if any(record.get(field) is None for field in ("build_flags", "warm", "first3")):
         return None
     if any(
         not isinstance(record.get(field), dict)
