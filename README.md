@@ -19,6 +19,7 @@
   <a href="#-web-管理门户">Web 门户</a> •
   <a href="#-api-与治理流程">API 与治理</a> •
   <a href="#-mcp-与-skill-客户端联动">MCP &amp; Skill</a> •
+  <a href="docs/AI-INTEGRATION-GUIDE.md">AI 全流程接入教程</a> •
   <a href="#-开发验证与灾备">验证与灾备</a>
 </p>
 
@@ -143,7 +144,7 @@ docker compose run --rm --no-deps migrate \
 | **候选追踪** | `GET /api/v1/proposals` · `GET /api/v1/proposals/{id}` | 查询治理状态与处理原因 |
 | **冲突与晋升** | `POST /api/v1/conflicts` · `POST /api/v1/promotion-requests` | 申报跨题规则冲突或 `[L1] → [L2]` 晋升申请 |
 | **复验任务** | `/api/v1/verification-tasks`（列表 / `claim` / `results`） | 带租约领取独立复验任务并回传实测结论 |
-| **固定版本读取** | `GET /api/v1/releases` · `GET /api/v1/search` · `GET /api/v1/knowledge/{id}` | 按固定发布序号检索 10 维作用域知识与渲染文档 |
+| **固定版本读取** | `GET /api/v1/releases` · `POST /api/v1/search` · `GET /api/v1/knowledge/{id}` | 按固定发布序号检索 10 维作用域知识与渲染文档 |
 | **算子族注册表** | `POST /api/v1/families` · `GET /api/v1/families?release=<seq>` | 登记与读取版本冻结的算子族模板 |
 | **撤销事件流** | `GET /api/v1/invalidations?after_epoch=0` | 客户端防线 4 监听撤销序号推进 |
 
@@ -171,6 +172,8 @@ docker compose run --rm --no-deps migrate python -m app.worker --once --publish
 ---
 
 ## 🔗 MCP 与 Skill 客户端联动
+
+> 🤖 **给 AI Agent / 团队成员的端到端接入指南**：详见 [**docs/AI-INTEGRATION-GUIDE.md**](docs/AI-INTEGRATION-GUIDE.md)（含决策树、MCP 15 工具清单、严格校验的 REST/Outbox JSON 模板与错误码自动恢复策略）。
 
 ### 1. 启动本地 MCP stdio 服务
 
@@ -238,6 +241,7 @@ Ascend-Apex-Hub/
 ├── scripts/                         # backup.sh · restore.sh 逻辑备份与恢复脚本
 ├── tests/                           # 单元测试 · PostgreSQL 17 集成测试 · Compose 冒烟测试
 ├── docs/architecture.md             # 架构设计、数据边界与受控试运行清单
+├── docs/AI-INTEGRATION-GUIDE.md     # AI Agent 全流程接入指南（Skill / MCP / CLI / REST）
 └── docker-compose.yml / Dockerfile  # 本地一键编排（PostgreSQL 17 + Migrate + API + Worker）
 ```
 
