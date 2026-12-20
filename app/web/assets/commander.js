@@ -393,6 +393,7 @@ export function initCommanderModule(ctx) {
         events: [],
       };
     }
+    renderTopBar();
     renderCommandCenter();
     renderStream();
   }
@@ -780,7 +781,10 @@ export function initCommanderModule(ctx) {
       statusPill.className = `badge ${cc.available ? `badge-${statusVariant}` : 'badge-neutral'}`;
     }
     const focusEl = byId('cc-focus-op');
-    if (focusEl) focusEl.textContent = selectedOp || '全局 10 题';
+    if (focusEl) {
+      focusEl.hidden = Boolean(selectedOp);
+      focusEl.textContent = '全局 10 题';
+    }
     const decisionEl = byId('cc-current-decision');
     if (decisionEl) {
       const decision = selectedOp
@@ -830,10 +834,11 @@ export function initCommanderModule(ctx) {
 
     const lock = byId('cc-focus-lock');
     if (lock) lock.hidden = !hState.selectedOp;
+    const lockLabel = byId('cc-focus-lock-label');
+    if (lockLabel) lockLabel.textContent = hState.selectedOp ? `已锁定 ${hState.selectedOp}` : '已锁定单题';
 
     const infra = cc.teamInfra;
     const npuVal = byId('cc-infra-npu-val');
-    const npuBar = byId('cc-infra-npu-bar');
     const bladesBox = byId('cc-infra-blades');
     const judgeVal = byId('cc-infra-judge-val');
     const evalVal = byId('cc-infra-eval-val');
@@ -845,11 +850,6 @@ export function initCommanderModule(ctx) {
       const idle = Math.max(0, online - busy);
       const offline = Math.max(0, total - online);
       if (npuVal) npuVal.textContent = total > 0 ? `${idle} 空闲 · ${online}/${total} 在线` : '暂无节点';
-      if (npuBar) {
-        const pct = total > 0 ? Math.min(100, Math.round((online * 100) / total)) : 0;
-        npuBar.style.width = `${pct}%`;
-        npuBar.className = `cc-infra-fill ${busy > 0 && idle === 0 ? 'is-busy' : online > 0 ? 'is-ok' : ''}`;
-      }
       if (bladesBox) {
         const slots = Math.min(12, Math.max(total, 0));
         if (slots === 0) {
@@ -1116,9 +1116,6 @@ export function initCommanderModule(ctx) {
       const el = byId(id);
       if (el) el.hidden = !canWrite;
     }
-
-    const inspSettingsBtn = byId('btn-insp-open-settings');
-    if (inspSettingsBtn) inspSettingsBtn.textContent = isCap ? '配置' : '查看';
   }
 
   /* ================================
@@ -1129,8 +1126,6 @@ export function initCommanderModule(ctx) {
     const statusText = byId('harness-status-text');
     const modePill = byId('harness-mode-pill');
     const pendingEl = byId('harness-kpi-pending');
-    const activeEl = byId('harness-kpi-active');
-    const factsEl = byId('harness-kpi-facts');
 
     const activeProf =
       hState.profiles.find((p) => p.is_enabled && p.role_kind === 'commander') ||
@@ -1154,20 +1149,17 @@ export function initCommanderModule(ctx) {
       modePill.textContent = AUTO_MODE_ZH[activeProf?.auto_mode] || '分级自动';
     }
 
-    const pendingCount = hState.directives.filter((d) => d.status === 'pending_approval').length;
-    const activeCount = hState.directives.filter((d) => d.status === 'active').length;
-    const factsCount = (hState.probes.facts || []).length;
+    const pendingTasks = (hState.commandCenter.tasks || []).filter(
+      (t) => String(t.status || '').toLowerCase() === 'proposed' && String(t.approval_status || '').toLowerCase() === 'pending'
+    );
+    const mirroredIds = new Set(pendingTasks.map((t) => t.result?.legacy_directive_id).filter(Boolean));
+    const pendingDirs = hState.directives.filter((d) => d.status === 'pending_approval' && !mirroredIds.has(d.id));
+    const pendingCount = pendingTasks.length + pendingDirs.length;
 
     if (pendingEl) {
+      pendingEl.hidden = pendingCount === 0;
       pendingEl.textContent = `待审 ${pendingCount}`;
-      pendingEl.className = `badge mono num ${pendingCount > 0 ? 'badge-amber' : 'badge-neutral'}`;
-    }
-    if (activeEl) {
-      activeEl.textContent = `生效指令 ${activeCount}`;
-      activeEl.className = `badge mono num ${activeCount > 0 ? 'badge-emerald' : 'badge-neutral'}`;
-    }
-    if (factsEl) {
-      factsEl.textContent = `探针事实 ${factsCount}`;
+      pendingEl.className = 'badge badge-amber mono num';
     }
   }
 
@@ -1548,6 +1540,10 @@ export function initCommanderModule(ctx) {
       ...acts.map((a) => ({ kind: 'interaction', ts: a.created_at || '', item: a })),
     ].sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
 
+    const composerChips = byId('cc-composer-chips');
+    if (composerChips) {
+      composerChips.hidden = dialogueMessages.length === 0 || !isContributorOrAbove();
+    }
     if (dialogueMessages.length === 0) {
       const welcome = makeEl('div', 'cc-welcome-card');
       welcome.appendChild(makeEl('div', 'cc-welcome-title', filterOp ? `向 ${filterOp} 单题总指挥提问` : '向全局总指挥提问'));
@@ -2547,8 +2543,9 @@ export function initCommanderModule(ctx) {
     if (!byId('cc-create-task-modal')?.hidden) closeCreateTaskModal();
     if (!byId('cc-verify-task-modal')?.hidden) closeVerifyTaskModal();
   });
-  byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
-  byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
+  byId('btn-cc-jump-compute')?.addEventListener('click', () => {
+    byId('tab-btn-compute')?.click();
+  });
 
   byId('btn-cmd-scan-tickets')?.addEventListener('click', (e) => {
     e.preventDefault();

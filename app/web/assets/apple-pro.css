@@ -2467,6 +2467,7 @@ button:active:not(:disabled),
 }
 
 .cc-claude-op-select {
+  display: none;
   width: auto;
   max-width: 168px;
   border-radius: var(--radius-pill);
@@ -2474,6 +2475,34 @@ button:active:not(:disabled),
   padding: 4px 26px 4px 10px;
   background: var(--bg-subtle);
   border-color: var(--border);
+}
+
+.cc-dossier-op-field {
+  display: none;
+}
+
+.cc-dossier-top-row {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cc-infra-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cc-infra-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: #64d2ff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.cc-infra-link:hover {
+  text-decoration: underline;
 }
 
 .cc-claude-hint {
@@ -2935,6 +2964,12 @@ button:active:not(:disabled),
   }
   .cc-composer-v2 {
     margin: 0 10px 10px;
+  }
+  .cc-claude-op-select {
+    display: inline-block;
+  }
+  .cc-dossier-op-field {
+    display: flex;
   }
   .cc-chat-list .command-dialogue-row {
     max-width: 96%;

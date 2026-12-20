@@ -14,8 +14,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
-  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=10">
-  <script type="module" src="/manage/assets/platform.js?v=33"></script>
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=11">
+  <script type="module" src="/manage/assets/platform.js?v=34"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -813,9 +813,7 @@
             </div>
 
             <div class="harness-bar-actions">
-              <span class="badge badge-neutral mono num" id="harness-kpi-pending">待审 0</span>
-              <span class="badge badge-neutral mono num" id="harness-kpi-active">指令 0</span>
-              <span class="badge badge-neutral mono num" id="harness-kpi-facts">事实 0</span>
+              <span class="badge badge-amber mono num" id="harness-kpi-pending" hidden>待审 0</span>
               <button class="btn btn-primary btn-xs" id="btn-cc-open-create-task" type="button" hidden>+ 新建任务</button>
               <button class="btn btn-ghost btn-xs" id="btn-refresh-commander" type="button">刷新</button>
             </div>
@@ -847,10 +845,9 @@
                 <div class="cc-stage-head-actions">
                   <div class="command-center-lock-pill" id="cc-focus-lock" hidden>
                     <span class="dot dot-cobalt" aria-hidden="true"></span>
-                    <span>已锁定单题</span>
+                    <span class="mono" id="cc-focus-lock-label">已锁定单题</span>
                     <button class="btn btn-ghost btn-xs" id="cc-clear-focus" type="button">返回全局</button>
                   </div>
-                  <button class="btn btn-ghost btn-xs" id="btn-harness-open-settings" type="button">配置</button>
                 </div>
               </div>
 
@@ -906,7 +903,7 @@
                       </div>
                     </div>
                   </form>
-                  <div class="cc-composer-chips" role="group" aria-label="快捷提问">
+                  <div class="cc-composer-chips" id="cc-composer-chips" role="group" aria-label="快捷提问">
                     <button class="harness-qchip" type="button" data-qprompt="现在战队状况怎么样？NPU 算力与提测队列有没有堵住？">现在战队状况</button>
                     <button class="harness-qchip" type="button" data-qprompt="请诊断当前最值得投入的瓶颈题与下一步单变量实验建议。">诊断瓶颈</button>
                     <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换方向。">评估换方向</button>
@@ -943,10 +940,12 @@
                       <div class="cc-infra-block">
                         <div class="cc-infra-head">
                           <span>NPU 算力刀片阵列</span>
-                          <span class="mono num" id="cc-infra-npu-val">--</span>
+                          <div class="cc-infra-head-right">
+                            <span class="mono num" id="cc-infra-npu-val">--</span>
+                            <button class="cc-infra-link" id="btn-cc-jump-compute" type="button">算力详情 →</button>
+                          </div>
                         </div>
                         <div class="cc-infra-blades" id="cc-infra-blades" aria-label="NPU 节点状态阵列"></div>
-                        <div class="cc-infra-track"><div class="cc-infra-fill" id="cc-infra-npu-bar"></div></div>
                       </div>
                       <div class="cc-infra-pills">
                         <span class="cc-infra-pill"><span class="dot dot-emerald" aria-hidden="true"></span><span id="cc-infra-judge-val">Judge --</span></span>
@@ -983,7 +982,7 @@
 
                 <div class="command-center-mini-card cc-ops-matrix-card">
                   <div class="command-center-card-head">
-                    <h3 class="command-center-card-title">10 题战局总览 <span class="panel-subtitle">（点击卡片直接进入该题对话）</span></h3>
+                    <h3 class="command-center-card-title">算子作战入口 <span class="panel-subtitle">（点击卡片直接进入该题对话）</span></h3>
                     <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
                   </div>
                   <div class="command-center-op-grid cc-op-grid-wide" id="cc-op-grid">
@@ -1083,8 +1082,8 @@
                   <span class="badge badge-neutral" id="cmd-dossier-readonly-hint" hidden>只读视图</span>
                 </div>
                 <form class="cmd-stack-form harness-doc-form" id="cmd-dossier-form">
-                  <div class="cmd-row-2">
-                    <label class="cmd-mini-field"><span>目标题目</span><select class="form-select form-input-sm mono" id="cmd-dossier-op"></select></label>
+                  <div class="cmd-row-2 cc-dossier-top-row">
+                    <label class="cmd-mini-field cc-dossier-op-field"><span>目标题目</span><select class="form-select form-input-sm mono" id="cmd-dossier-op"></select></label>
                     <label class="cmd-mini-field"><span>昇腾 910B 瓶颈家族</span><select class="form-select form-input-sm" id="cmd-dossier-arch"></select></label>
                   </div>
                   <label class="cmd-mini-field"><span>本题硬约束（不可破坏的语义/同步红线）</span><textarea class="form-textarea" id="cmd-dossier-constraints" rows="3"></textarea></label>
@@ -1102,7 +1101,6 @@
                 <div class="harness-insp-section harness-insp-titanium harness-quota-banner">
                   <div class="harness-insp-head">
                     <span class="insp-tit-title">今日总指挥调用额度与上下文</span>
-                    <button class="btn btn-ghost btn-xs insp-tit-btn" id="btn-insp-open-settings" type="button" hidden>配置</button>
                   </div>
                   <div class="health-meter-row">
                     <div class="health-meter-head">
