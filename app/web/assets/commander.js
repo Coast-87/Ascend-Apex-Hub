@@ -756,13 +756,19 @@ export function initCommanderModule(ctx) {
     return { ...legacy, ...(found || {}), ...focusedState, ...(focusedSlug === slug ? focused : {}) };
   }
 
-  function ccOpStatus(record) {
+  function ccOpStatus(record, task = null) {
+    const benchMode = String(record.bench_mode || '').toUpperCase();
     const raw = String(record.status || record.state || record.phase || '').toLowerCase();
-    if (raw === 'running' || raw === 'active' || raw === 'executing') return 'running';
-    if (raw === 'blocked' || raw === 'halted') return 'blocked';
+    if (benchMode === 'HALT_FOR_HUMAN' || raw === 'blocked' || raw === 'halted') return 'blocked';
     if (raw === 'waiting' || raw === 'waiting_evidence') return 'waiting_evidence';
-    if (raw === 'paused') return 'cancelled';
-    return 'observing';
+    if (raw === 'paused') return 'paused';
+    if (task && task.status) return String(task.status).toLowerCase();
+    if (raw === 'running' || raw === 'active' || raw === 'executing'
+      || Number(record.active_task_count || 0) > 0
+      || Number(record.agent_count || 0) > 0) {
+      return 'running';
+    }
+    return 'idle';
   }
 
   function selectedCommandSnapshot() {
@@ -882,9 +888,13 @@ export function initCommanderModule(ctx) {
     } else {
       for (const slug of slugs) {
         const record = ccOpRecord(slug);
-        const status = ccOpStatus(record);
         const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !TERMINAL_TASK_STATUSES.has(String(item.status || '').toLowerCase()));
-        const [label, variant] = taskStatusMeta(status);
+        const status = ccOpStatus(record, task);
+        const [label, variant] = status === 'idle'
+          ? ['空闲', 'neutral']
+          : status === 'paused'
+            ? ['已暂停', 'neutral']
+            : taskStatusMeta(status);
         const scoreRaw = record.main_best_score ?? record.score ?? record.best_score;
         const scoreNum = scoreRaw != null && Number.isFinite(Number(scoreRaw)) ? Number(scoreRaw) : null;
         const roiNum = record.estimated_roi != null && Number.isFinite(Number(record.estimated_roi)) ? Number(record.estimated_roi) : null;
