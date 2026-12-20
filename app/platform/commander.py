@@ -44,6 +44,7 @@ from app.platform.models import (
     OpBucket,
     OpConfig,
     OpState,
+    ProbeFact,
     ProbeRecord,
     PromptTemplate,
     RuleEffectiveness,
@@ -156,13 +157,15 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
     {
         "category": "prompt",
         "template_key": "probe_distiller",
-        "title": "探针 · 结论提炼与去噪",
-        "description": "结合 h/v 节点噪声波动，将原始探针耗时与得分提炼为全队可复用的永久探针事实。",
+        "title": "探针 · X-Ray 权重归纳与方向锁定",
+        "description": "每有新探针回流即自动汇总 X-Ray 权重分布与去噪得分，持续更新 headroom_map、共享事实与下一发高价值权重探针建议。",
         "content_json": {
             "role_kind": "probe_analyst",
             "system_prompt": (
-                "你是 CANNJudge 探针情报分析师。根据可见点耗时、隐藏估算、节点噪声区间，提炼 1~3 条极简客观事实，"
-                "明确区分真实收益与平台波动。严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, directives}。"
+                "你是 CANNJudge 探针情报分析师。X-Ray 权重探针是锁定大桶隐藏点分布的核心手段，不要在仍有未知分支权重时要求停止或限制 X-Ray。\n"
+                "根据最新回流的 X-Ray 权重结果、可见点耗时、隐藏估算与节点噪声区间，自动更新 headroom_updates（权重/剩余空间图），"
+                "提炼 1~3 条极简客观事实写入 new_probe_facts，并给出下一发最有价值且不重复的唯一探针签名建议。\n"
+                "严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, new_probe_facts, headroom_updates, hypothesis_updates, directives}。"
             ),
         },
     },
@@ -2263,10 +2266,21 @@ def _compute_op_stall_metrics(
 
     latest_probe_ts = _as_utc(rows[0].created_at) if rows else None
     latest_xray_ts: datetime | None = None
+    latest_completed_probe_ts: datetime | None = None
+    latest_completed_probe_id: UUID | None = None
     recent_xray_60m = 0
+    recent_completed_60m = 0
     cutoff_60m = cur_now - timedelta(minutes=60)
     for r in completed:
+        if r.is_noise_only:
+            continue
         r_dt = _as_utc(r.created_at)
+        if r_dt is not None:
+            if latest_completed_probe_ts is None or r_dt > latest_completed_probe_ts:
+                latest_completed_probe_ts = r_dt
+                latest_completed_probe_id = r.id
+            if r_dt >= cutoff_60m:
+                recent_completed_60m += 1
         if is_xray_probe(r.probe_kind, r.target_signature) and r_dt is not None:
             if latest_xray_ts is None or r_dt > latest_xray_ts:
                 latest_xray_ts = r_dt
@@ -2302,6 +2316,10 @@ def _compute_op_stall_metrics(
         "total": len(rows),
         "completed": len(completed),
         "latest_xray_ts": latest_xray_ts,
+        "latest_completed_probe_ts": latest_completed_probe_ts,
+        "latest_completed_probe_id": str(latest_completed_probe_id)
+        if latest_completed_probe_id
+        else None,
         "reserved_count": reserved_count,
         "metric_basis": "est_hid" if use_est else "score",
         "best_sig": best_row.target_signature if best_row else None,
@@ -2318,6 +2336,7 @@ def _compute_op_stall_metrics(
         "consecutive_no_gain_probes": consecutive_no_gain,
         "minutes_since_best_probe": minutes_since_best,
         "recent_xray_60m": recent_xray_60m,
+        "recent_completed_60m": recent_completed_60m,
         "has_active_work": bool(active_leases) or recent_probe_active,
         "recent_probes": recent_probes,
     }
@@ -2705,6 +2724,153 @@ def _select_commander_profile(
     return profiles[0]
 
 
+def _maybe_open_probe_summary_ticket(
+    session: Session,
+    space_id: UUID,
+    st: OpState,
+    stall: dict[str, Any],
+    *,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """Independent auto-summary track: wake probe_analyst on every new non-noise completed probe.
+
+    X-Ray weight probes lock down hidden test distribution and optimization direction, so
+    they are never gated by unrelated pending_approval commander/supervisor tickets.
+    """
+    latest_xray_ts = _as_utc(stall.get("latest_xray_ts"))
+    latest_done_ts = _as_utc(stall.get("latest_completed_probe_ts"))
+    if latest_xray_ts is None and latest_done_ts is None:
+        return None
+
+    in_flight = session.scalar(
+        select(SupervisorTicket.id)
+        .where(
+            SupervisorTicket.space_id == space_id,
+            SupervisorTicket.op_slug == st.op_slug,
+            SupervisorTicket.trigger_kind == "PRE_MAIN_REVIEW",
+            SupervisorTicket.status.in_(("open", "running")),
+        )
+        .limit(1)
+    )
+    if in_flight is not None:
+        return None
+
+    role_prof = _select_commander_profile(
+        session, space_id, st.op_slug, st.archetype, preferred_role="probe_analyst"
+    )
+    rtcfg = {
+        **DEFAULT_TRIGGER_CONFIG,
+        **((role_prof.trigger_config_json if role_prof else None) or {}),
+    }
+    cooldown = timedelta(
+        minutes=_safe_int(rtcfg.get("cooldown_minutes"), 15, lo=1, hi=180)
+    )
+    recent_same = session.scalar(
+        select(SupervisorTicket.id)
+        .where(
+            SupervisorTicket.space_id == space_id,
+            SupervisorTicket.op_slug == st.op_slug,
+            SupervisorTicket.trigger_kind == "PRE_MAIN_REVIEW",
+            SupervisorTicket.created_at >= now - cooldown,
+        )
+        .limit(1)
+    )
+    if recent_same is not None:
+        return None
+
+    recent_failed = session.scalar(
+        select(SupervisorTicket.id)
+        .where(
+            SupervisorTicket.space_id == space_id,
+            SupervisorTicket.op_slug == st.op_slug,
+            SupervisorTicket.trigger_kind == "PRE_MAIN_REVIEW",
+            SupervisorTicket.status == "failed",
+            SupervisorTicket.updated_at >= now - timedelta(minutes=60),
+        )
+        .limit(1)
+    )
+    if recent_failed is not None:
+        return None
+
+    last_same = session.scalar(
+        select(SupervisorTicket)
+        .where(
+            SupervisorTicket.space_id == space_id,
+            SupervisorTicket.op_slug == st.op_slug,
+            SupervisorTicket.trigger_kind == "PRE_MAIN_REVIEW",
+            SupervisorTicket.status.in_(("resolved", "dismissed", "pending_approval")),
+        )
+        .order_by(SupervisorTicket.updated_at.desc())
+        .limit(1)
+    )
+    if last_same is None:
+        if (
+            int(stall.get("recent_xray_60m") or 0) < 1
+            and int(stall.get("recent_completed_60m") or 0) < 1
+        ):
+            return None
+    else:
+        last_ref = _as_utc(last_same.updated_at or last_same.created_at)
+        has_new_xray = (
+            latest_xray_ts is not None
+            and last_ref is not None
+            and latest_xray_ts > last_ref
+        )
+        has_new_probe = (
+            latest_done_ts is not None
+            and last_ref is not None
+            and latest_done_ts > last_ref
+        )
+        if not has_new_xray and not has_new_probe:
+            return None
+
+    recent_xray = int(stall.get("recent_xray_60m") or 0)
+    recent_done = int(stall.get("recent_completed_60m") or 0)
+    if recent_xray >= 1:
+        summary = (
+            f"{st.op_slug} 新增 {recent_xray} 条 X-Ray 权重探针，"
+            f"自动唤醒探针分析师更新权重与 Headroom 方向图"
+        )
+    else:
+        summary = (
+            f"{st.op_slug} 新增 {recent_done} 条有效探针回流，"
+            f"自动唤醒探针分析师提炼结论并更新共享事实"
+        )
+
+    brief = build_supervisor_brief(
+        session,
+        space_id,
+        st.op_slug,
+        context_config=role_prof.context_config_json if role_prof else None,
+    )
+    ticket = SupervisorTicket(
+        space_id=space_id,
+        op_slug=st.op_slug,
+        trigger_kind="PRE_MAIN_REVIEW",
+        severity="info",
+        status="open",
+        summary=summary[:400],
+        brief_snapshot_json=brief,
+    )
+    session.add(ticket)
+    session.flush()
+    emit_activity(
+        session,
+        space_id=space_id,
+        actor_name=ROLE_ACTOR_LABEL.get("probe_analyst", "探针分析师"),
+        kind="commander.ticket_opened",
+        severity="info",
+        summary=f"触发工单[PRE_MAIN_REVIEW]：{summary[:120]}",
+        payload={
+            "ticket_id": str(ticket.id),
+            "op_slug": st.op_slug,
+            "trigger_kind": "PRE_MAIN_REVIEW",
+            "target_role": "probe_analyst",
+        },
+    )
+    return _serialize_ticket(ticket)
+
+
 def scan_supervisor_tickets(session: Session, space_id: UUID) -> list[dict[str, Any]]:
     """0-LLM anomaly scan: reap stale running tickets and open role-routed breakthrough/supervisor/probe tickets."""
     ensure_builtin_templates(session, space_id)
@@ -2743,11 +2909,21 @@ def scan_supervisor_tickets(session: Session, space_id: UUID) -> list[dict[str, 
             text("SELECT pg_advisory_xact_lock(hashtextextended(:lk, 0))"),
             {"lk": f"sup_scan:{space_id}:{st.op_slug}"},
         )
+        prof = _select_commander_profile(session, space_id, st.op_slug, st.archetype)
+        stall = _compute_op_stall_metrics(session, space_id, st.op_slug, now=now)
+        # Dedicated non-blocking track: summarize every new non-noise probe / X-Ray weight update.
+        auto_probe_ticket = _maybe_open_probe_summary_ticket(
+            session, space_id, st, stall, now=now
+        )
+        if auto_probe_ticket is not None:
+            created.append(auto_probe_ticket)
+
         open_ticket = session.scalar(
             select(SupervisorTicket)
             .where(
                 SupervisorTicket.space_id == space_id,
                 SupervisorTicket.op_slug == st.op_slug,
+                SupervisorTicket.trigger_kind != "PRE_MAIN_REVIEW",
                 SupervisorTicket.status.in_(("open", "running", "pending_approval")),
             )
             .limit(1)
@@ -2755,12 +2931,10 @@ def scan_supervisor_tickets(session: Session, space_id: UUID) -> list[dict[str, 
         if open_ticket is not None:
             continue
 
-        prof = _select_commander_profile(session, space_id, st.op_slug, st.archetype)
         tcfg = {
             **DEFAULT_TRIGGER_CONFIG,
             **((prof.trigger_config_json if prof else None) or {}),
         }
-        stall = _compute_op_stall_metrics(session, space_id, st.op_slug, now=now)
         trigger_kind: str | None = None
         severity = "warn"
         summary = ""
@@ -2820,13 +2994,6 @@ def scan_supervisor_tickets(session: Session, space_id: UUID) -> list[dict[str, 
             trigger_kind = "STUCK_NO_GAIN"
             summary = (
                 f"{st.op_slug} 连续 {st.no_gain_streak} 次实验无正向收益，触发督察纠偏"
-            )
-        elif stall["recent_xray_60m"] >= 2:
-            trigger_kind = "PRE_MAIN_REVIEW"
-            severity = "info"
-            summary = (
-                f"{st.op_slug} 近 60 分钟新增 {stall['recent_xray_60m']} 条 X-Ray 探针，"
-                f"唤醒探针分析师重排 Headroom 优先级"
             )
         else:
             stale_lease = session.scalar(
@@ -3845,7 +4012,11 @@ def run_commander_for_ticket(
         )
     elif ticket.trigger_kind == "PRE_MAIN_REVIEW":
         addendum_lines.append(
-            "【探针分析师模式】请聚焦 probe_records_recent 的去噪 h/v、快慢节点差异与 X-Ray 分布，重新排定 Top-1 主攻桶与下一发唯一防重探针签名。"
+            "【探针分析师模式（X-Ray 权重优先）】X-Ray 权重探针是锁定大桶隐藏点分布的核心手段，不要在仍有未知分支权重时要求停止或限制 X-Ray。\n"
+            "请聚焦 probe_records_recent 的去噪 h/v、快慢节点差异与 X-Ray 分布："
+            "1) 将最新权重/剩余提分空间写入 headroom_updates；"
+            "2) 在 new_probe_facts 中提炼 1~3 条极简客观事实（自动沉淀进全队共享事实库）；"
+            "3) 给出下一发最有价值且不重复的唯一探针签名（优先覆盖未知或高权重分支）。"
         )
     elif ticket.trigger_kind in {"CONTEXT_BLOAT", "CORR_MISMATCH"}:
         addendum_lines.append(
@@ -3856,9 +4027,10 @@ def run_commander_for_ticket(
         "【工具与结构化输出要求】\n"
         "1. 你拥有 4 个只读工具：`list_snapshot_files`、`read_op_code_slice`、`diff_snapshots`、`query_probe_table`。"
         "在提出具体代码修改指令前，建议先调工具查验真实快照源码行号/函数名与探针明细，禁止凭空猜代码。\n"
-        "2. 严格输出 JSON：{bottleneck, diagnosis, new_dead_ends[], headroom_updates[], hypothesis_updates[], directives[]}。\n"
+        "2. 严格输出 JSON：{bottleneck, diagnosis, new_dead_ends[], new_probe_facts[], headroom_updates[], hypothesis_updates[], directives[]}。\n"
         "   - directives 每项支持：{kind, risk, title, body, criteria, target_path, mechanism_tags[], abort_rule}。\n"
         "   - BAN_HYPOTHESIS 务必填精准的 mechanism_tags（英文标识符或短语），服务端将据此硬拦截重复实验！\n"
+        "   - new_probe_facts 项（可选，最多 3 条）：极简客观探针/X-Ray 权重结论字符串，将自动沉淀进全队共享事实库。\n"
         "   - headroom_updates 项：{path, headroom_pts, wall_s, earned_pts, confidence, evidence_sig, status}。\n"
         "   - hypothesis_updates 项：{key, target_path, mechanism, status(proposed|testing|proven|falsified|frozen), delta_hv, evidence_ref}。"
     )
@@ -3884,6 +4056,7 @@ def run_commander_for_ticket(
     prof_auto_mode = prof.auto_mode
     ticket_op_slug = ticket.op_slug
     ticket_bucket_key = ticket.bucket_key
+    ticket_trigger_kind = ticket.trigger_kind
     db_bind = session.get_bind()
     prof.daily_calls_used += 1
     prof.updated_at = _utcnow()
@@ -4004,6 +4177,62 @@ def run_commander_for_ticket(
 
     for dead in parsed.get("new_dead_ends") or []:
         _append_dead_end(session, space_id, ticket_op_slug, str(dead))
+    raw_probe_facts = parsed.get("new_probe_facts")
+    if isinstance(raw_probe_facts, list) and raw_probe_facts:
+        latest_probe_row = session.scalar(
+            select(ProbeRecord)
+            .where(
+                ProbeRecord.space_id == space_id,
+                ProbeRecord.op_slug == ticket_op_slug,
+                ProbeRecord.status == "completed",
+                ProbeRecord.is_noise_only.is_(False),
+            )
+            .order_by(ProbeRecord.created_at.desc())
+            .limit(1)
+        )
+        analyst_actor = (
+            f"{ROLE_ACTOR_LABEL.get(prof_role_saved, '探针分析师')}({model[:24]})"
+        )
+        existing_fact_texts = set(
+            session.scalars(
+                select(ProbeFact.fact_text).where(
+                    ProbeFact.space_id == space_id,
+                    ProbeFact.op_slug == ticket_op_slug,
+                    ProbeFact.status.in_(("verified", "pinned")),
+                )
+            ).all()
+        )
+        for item in raw_probe_facts[:3]:
+            fact_txt = (
+                str(item.get("fact_text") or item.get("text") or "")
+                if isinstance(item, dict)
+                else str(item or "")
+            ).strip()[:600]
+            if not fact_txt or fact_txt in existing_fact_texts:
+                continue
+            existing_fact_texts.add(fact_txt)
+            session.add(
+                ProbeFact(
+                    space_id=space_id,
+                    op_slug=ticket_op_slug,
+                    probe_record_id=latest_probe_row.id
+                    if latest_probe_row is not None
+                    else None,
+                    target_signature=(
+                        latest_probe_row.target_signature
+                        if latest_probe_row is not None
+                        else ""
+                    ),
+                    category="xray_summary"
+                    if ticket_trigger_kind == "PRE_MAIN_REVIEW"
+                    else "analyst_summary",
+                    fact_text=fact_txt,
+                    confidence="medium",
+                    status="verified",
+                    created_by=analyst_actor,
+                )
+            )
+        session.flush()
     _merge_structured_memory(
         session,
         space_id,
@@ -4136,7 +4365,9 @@ def run_commander_for_ticket(
         source_role=prof_role_saved,
         source_agent_id="commander" if prof_role_saved == "commander" else "",
         op_slug=ticket_op_slug,
-        report_kind="commander_decision",
+        report_kind="probe_summary"
+        if ticket_trigger_kind == "PRE_MAIN_REVIEW"
+        else "commander_decision",
         summary=ticket_row.resolution_summary,
         agent_status="observing",
         facts=[
