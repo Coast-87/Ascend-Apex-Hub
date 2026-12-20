@@ -367,6 +367,8 @@ class EvalJob(Base):
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatch_token: Mapped[str | None] = mapped_column(String(64))
+    dispatch_attempt: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     created_at: Mapped[datetime] = created_timestamp()
 
 
@@ -423,6 +425,13 @@ class JudgeSubmission(Base):
             "target_kind",
             "queue_status",
             "created_at",
+        ),
+        Index(
+            "uq_judge_submissions_space_submission_id",
+            "space_id",
+            "submission_id",
+            unique=True,
+            postgresql_where=text("submission_id IS NOT NULL AND submission_id <> ''"),
         ),
     )
 
@@ -785,10 +794,18 @@ class ProbeRecord(Base):
             "target_signature",
             "status",
         ),
+        Index("ix_probe_records_space_run_time", "space_id", "run_id", "created_at"),
+        Index("ix_probe_records_space_judge", "space_id", "judge_submission_id"),
     )
 
     id: Mapped[UUID] = uuid_primary_key()
     space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    run_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("experiment_runs.id", ondelete="SET NULL")
+    )
+    judge_submission_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("judge_submissions.id", ondelete="SET NULL")
+    )
     op_slug: Mapped[str] = mapped_column(String(80))
     probe_kind: Mapped[str] = mapped_column(
         String(32), server_default=text("'hidden_score'")
@@ -806,6 +823,9 @@ class ProbeRecord(Base):
     raw_metrics_json: Mapped[dict[str, Any]] = mapped_column(
         JSONB, server_default=text("'{}'::jsonb")
     )
+    attempt_no: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    total_attempts: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    reported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     conclusion: Mapped[str] = mapped_column(String(600), server_default=text("''"))
     created_at: Mapped[datetime] = created_timestamp()
     updated_at: Mapped[datetime] = _updated_timestamp()

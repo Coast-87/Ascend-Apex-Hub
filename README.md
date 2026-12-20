@@ -194,7 +194,7 @@ python3 clients/apex_edge.py report-local \
 
 ## 🧪 数据库迁移与本地测试
 
-数据库采用 Alembic 顺序迁移 **`0001` ~ `0025`**：
+数据库采用 Alembic 顺序迁移 **`0001` ~ `0027`**：
 
 - `0001` ~ `0017`：多租户空间、幂等收件、不可变发布、RLS 角色拆分、账号会话与确定性治理底座。
 - `0018_team_invites`：团队邀请链接与 `SECURITY DEFINER` 预览/核销函数。
@@ -205,6 +205,8 @@ python3 clients/apex_edge.py report-local \
 - `0023_skill_hot_update`：`skill_releases`、`rule_effectiveness` 6 门禁热更新表。
 - `0024_member_removal`：成员移除、凭据撤销和关联资源清理。
 - `0025_commander_and_probes`：Commander 配置、督导工单、指令、探针记录和共享探针事实。
+- `0026_probe_result_correlation`：为探针记录补齐实验运行、Judge 提交、尝试次数和回报时间关联。
+- `0027_eval_dispatch_attempt`：为评测任务补齐派发令牌、派发次数，并按空间和提交 ID 防止 Judge 重复提交。
 
 ### 本地校验与全量集成测试
 
@@ -217,7 +219,7 @@ uv run --locked ruff check
 uv run --locked ruff format --check
 uv run --locked python -m pytest -q
 
-# 2. 完整 PostgreSQL 17 + Alembic 0001~0025 + RLS + Remote MCP 集成测试
+# 2. 完整 PostgreSQL 17 + Alembic 0001~0027 + RLS + Remote MCP 集成测试
 #    （自动拉起临时 postgres:17-alpine 容器、跑迁移、alembic check 与全套 pytest）
 bash tests/integration.sh
 
