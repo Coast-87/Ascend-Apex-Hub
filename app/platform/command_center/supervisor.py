@@ -14,16 +14,29 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.platform import command_center as cc
-from app.platform.models import CommandCenterReport, CommandCenterTask, OpState
+from app.platform.models import (
+    BucketLease,
+    CommandCenterReport,
+    CommandCenterTask,
+    EvalJob,
+    ExperimentRun,
+    JudgeSubmission,
+    OpState,
+    ProbeRecord,
+)
 
 logger = logging.getLogger(__name__)
 
 SUPERVISOR_ROLE = "supervisor"
 SUPERVISOR_COOLDOWN = timedelta(minutes=5)
+ACTIVE_PROBE_WINDOW = timedelta(minutes=60)
+ACTIVE_EVAL_STATUSES = ("queued", "running")
+ACTIVE_SUBMISSION_STATUSES = ("queued", "dispatched")
+CLAIMED_TASK_STATUSES = ("acknowledged", "running", "waiting_evidence")
 SUPERVISOR_PREFIX = "supervisor-"
 PROBE_AGENT_PREFIX = "probe-agent-"
 
@@ -42,6 +55,98 @@ def supervisor_agent_id(op_slug: str) -> str:
 
 def probe_agent_id(op_slug: str) -> str:
     return f"{PROBE_AGENT_PREFIX}{_clean(op_slug, 80)}"
+
+
+def active_op_exists_clause(
+    now: datetime,
+    *,
+    space_id_expr: Any = OpState.space_id,
+    op_slug_expr: Any = OpState.op_slug,
+    probe_window: timedelta = ACTIVE_PROBE_WINDOW,
+) -> Any:
+    """Return a SQLAlchemy EXISTS clause matching ops with live work."""
+    cutoff = now - probe_window
+    has_active_lease = exists(
+        select(1).where(
+            BucketLease.space_id == space_id_expr,
+            BucketLease.op_slug == op_slug_expr,
+            BucketLease.expires_at > now,
+        )
+    )
+    has_active_task = exists(
+        select(1).where(
+            CommandCenterTask.space_id == space_id_expr,
+            CommandCenterTask.op_slug == op_slug_expr,
+            CommandCenterTask.status.in_(tuple(cc.ACTIVE_TASK_STATUSES)),
+            or_(
+                ~CommandCenterTask.created_by.like(f"{SUPERVISOR_PREFIX}%"),
+                CommandCenterTask.status.in_(CLAIMED_TASK_STATUSES),
+            ),
+        )
+    )
+    has_active_eval = exists(
+        select(1)
+        .select_from(EvalJob)
+        .join(ExperimentRun, EvalJob.run_id == ExperimentRun.id)
+        .where(
+            ExperimentRun.space_id == space_id_expr,
+            ExperimentRun.op_slug == op_slug_expr,
+            EvalJob.status.in_(ACTIVE_EVAL_STATUSES),
+        )
+    )
+    has_active_submission = exists(
+        select(1).where(
+            JudgeSubmission.space_id == space_id_expr,
+            JudgeSubmission.op_slug == op_slug_expr,
+            JudgeSubmission.queue_status.in_(ACTIVE_SUBMISSION_STATUSES),
+        )
+    )
+    has_active_probe = exists(
+        select(1).where(
+            ProbeRecord.space_id == space_id_expr,
+            ProbeRecord.op_slug == op_slug_expr,
+            or_(
+                ProbeRecord.status == "running",
+                ProbeRecord.created_at >= cutoff,
+            ),
+        )
+    )
+    return or_(
+        has_active_lease,
+        has_active_task,
+        has_active_eval,
+        has_active_submission,
+        has_active_probe,
+    )
+
+
+def op_has_active_work(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    now: datetime | None = None,
+    probe_window: timedelta = ACTIVE_PROBE_WINDOW,
+) -> bool:
+    """Return True only when an op currently has live leases, tasks, jobs, or recent probes."""
+    clean_op = _clean(op_slug, 80)
+    if not clean_op:
+        return False
+    cur_now = now or _now()
+    if cur_now.tzinfo is None:
+        cur_now = cur_now.replace(tzinfo=UTC)
+    return bool(
+        session.scalar(
+            select(
+                active_op_exists_clause(
+                    cur_now,
+                    space_id_expr=space_id,
+                    op_slug_expr=clean_op,
+                    probe_window=probe_window,
+                )
+            )
+        )
+    )
 
 
 def _active_tasks(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
@@ -207,6 +312,8 @@ def run_supervisor_for_op(
     )
     if state is None:
         return None
+    if not force and not op_has_active_work(session, space_id, clean_op):
+        return None
     snapshot = cc.get_op_snapshot(session, space_id, clean_op)
     report = build_supervisor_report(snapshot)
     latest = session.scalar(
@@ -312,9 +419,11 @@ def process_one_supervisor_cycle(
         if target:
             state_stmt = state_stmt.where(OpState.op_slug == target)
         if not force:
-            due_at = _now() - SUPERVISOR_COOLDOWN
+            now = _now()
+            due_at = now - SUPERVISOR_COOLDOWN
             state_stmt = state_stmt.where(
-                latest_report_at.is_(None) | (latest_report_at <= due_at)
+                latest_report_at.is_(None) | (latest_report_at <= due_at),
+                active_op_exists_clause(now),
             )
         candidate = session.execute(
             state_stmt.order_by(
@@ -337,7 +446,10 @@ def process_one_supervisor_cycle(
 
 
 __all__ = [
+    "ACTIVE_PROBE_WINDOW",
+    "active_op_exists_clause",
     "build_supervisor_report",
+    "op_has_active_work",
     "process_one_supervisor_cycle",
     "probe_agent_id",
     "run_supervisor_for_op",

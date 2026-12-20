@@ -534,12 +534,21 @@ def test_command_center_supervisor_probe_round_trip(hub):
     from app.platform import command_center as cc
     from app.platform.command_center.dispatcher import dispatch_one_command_center_task
     from app.platform.command_center.supervisor import process_one_supervisor_cycle
-    from app.platform.models import OpState
+    from app.platform.models import OpState, ProbeRecord
 
     client, engine, [(space, _, auth), (_, _, other_auth)] = hub
     op = "synthetic-probe-op"
     with Session(engine) as db, db.begin():
         db.add(OpState(space_id=space, op_slug=op, no_gain_streak=3))
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=op,
+                probe_kind="hidden_score",
+                target_signature="recent_active_probe",
+                status="completed",
+            )
+        )
 
     assert process_one_supervisor_cycle(engine, space_id=space, op_slug=op)
     queued = client.get(
@@ -588,6 +597,170 @@ def test_command_center_supervisor_probe_round_trip(hub):
         ).json()["status"]
         == "queued"
     )
+
+
+def test_idle_op_is_skipped_by_supervisor_and_commander_scan(hub):
+    from app.platform import command_center as cc
+    from app.platform.command_center.supervisor import (
+        op_has_active_work,
+        process_one_supervisor_cycle,
+        run_supervisor_for_op,
+    )
+    from app.platform.commander import scan_supervisor_tickets
+    from app.platform.models import (
+        BucketLease,
+        EvalJob,
+        ExperimentRun,
+        JudgeSubmission,
+        OpBucket,
+        OpState,
+        ProbeRecord,
+        SupervisorTicket,
+    )
+
+    _, engine, [(space, _, _), _] = hub
+    now = datetime.now(UTC)
+    idle_op = "synthetic-idle-op"
+    active_op = "synthetic-active-op"
+    eval_op = "synthetic-eval-op"
+    sub_op = "synthetic-sub-op"
+    task_op = "synthetic-task-op"
+
+    with Session(engine) as db, db.begin():
+        db.add(
+            OpState(
+                space_id=space,
+                op_slug=idle_op,
+                no_gain_streak=4,
+                counterexample_streak=2,
+            )
+        )
+        expired_bucket = OpBucket(
+            space_id=space,
+            op_slug=idle_op,
+            bucket_key="b-expired",
+            label="expired bucket",
+        )
+        db.add(expired_bucket)
+        db.flush()
+        db.add(
+            BucketLease(
+                bucket_id=expired_bucket.id,
+                space_id=space,
+                op_slug=idle_op,
+                holder_agent_id="stale-agent",
+                expires_at=now - timedelta(minutes=5),
+            )
+        )
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=idle_op,
+                probe_kind="hidden_score",
+                target_signature="old_probe",
+                status="completed",
+                created_at=now - timedelta(minutes=90),
+            )
+        )
+        cc.create_task(
+            db,
+            space,
+            op_slug=idle_op,
+            task_kind="REQUEST_PROBE",
+            title="stale supervisor task",
+            status="queued",
+            created_by=f"supervisor-{idle_op}",
+        )
+        stale_ticket = SupervisorTicket(
+            space_id=space,
+            op_slug=idle_op,
+            trigger_kind="STUCK_NO_GAIN",
+            status="running",
+            summary="stale running ticket",
+            updated_at=now - timedelta(minutes=20),
+        )
+        db.add(stale_ticket)
+        db.flush()
+        stale_ticket_id = stale_ticket.id
+
+        # Active op via unexpired lease
+        db.add(
+            OpState(
+                space_id=space,
+                op_slug=active_op,
+                no_gain_streak=3,
+            )
+        )
+        live_bucket = OpBucket(
+            space_id=space,
+            op_slug=active_op,
+            bucket_key="b-live",
+            label="live bucket",
+        )
+        db.add(live_bucket)
+        db.flush()
+        db.add(
+            BucketLease(
+                bucket_id=live_bucket.id,
+                space_id=space,
+                op_slug=active_op,
+                holder_agent_id="live-agent",
+                expires_at=now + timedelta(minutes=20),
+            )
+        )
+
+        # Active op via queued EvalJob
+        run = ExperimentRun(space_id=space, op_slug=eval_op)
+        db.add(run)
+        db.flush()
+        db.add(EvalJob(space_id=space, run_id=run.id, status="queued"))
+
+        # Active op via queued JudgeSubmission
+        db.add(
+            JudgeSubmission(
+                space_id=space,
+                op_slug=sub_op,
+                action="probe",
+                target_kind="probe",
+                queue_status="queued",
+            )
+        )
+
+        # Active op via human/non-supervisor queued CommandCenterTask
+        cc.create_task(
+            db,
+            space,
+            op_slug=task_op,
+            task_kind="RUN_EXPERIMENT",
+            title="manual experiment",
+            status="queued",
+            created_by="human-captain",
+        )
+
+    assert not process_one_supervisor_cycle(engine, space_id=space, op_slug=idle_op)
+    with Session(engine) as db, db.begin():
+        assert not op_has_active_work(db, space, idle_op, now=now)
+        assert op_has_active_work(db, space, active_op, now=now)
+        assert op_has_active_work(db, space, eval_op, now=now)
+        assert op_has_active_work(db, space, sub_op, now=now)
+        assert op_has_active_work(db, space, task_op, now=now)
+
+        assert run_supervisor_for_op(db, space, idle_op, force=False) is None
+        opened = scan_supervisor_tickets(db, space)
+        opened_ops = {item["op_slug"] for item in opened}
+        assert idle_op not in opened_ops
+        assert active_op in opened_ops
+
+        reaped = db.get(SupervisorTicket, stale_ticket_id)
+        assert reaped is not None and reaped.status == "failed"
+
+        # Manual force=True override still works for an idle op.
+        forced = run_supervisor_for_op(
+            db, space, idle_op, force=True, create_follow_up=False
+        )
+        assert forced is not None and forced["op_slug"] == idle_op
+
+    assert process_one_supervisor_cycle(engine, space_id=space, op_slug=active_op)
 
 
 def test_configured_probe_runner_claims_runs_and_reports(hub, tmp_path):
