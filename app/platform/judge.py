@@ -725,6 +725,86 @@ def poll_judge_submission(
         }
 
 
+def _sync_probe_ledger(
+    session: Session,
+    sub: JudgeSubmission,
+    run: ExperimentRun | None,
+) -> None:
+    from app.platform import probes
+
+    raw_link = (run.pmu_summary_json or {}).get("_probe_link") if run else None
+    probe_link = raw_link if isinstance(raw_link, dict) else {}
+    linked_pid = None
+    if probe_link.get("probe_id"):
+        try:
+            linked_pid = UUID(str(probe_link["probe_id"]))
+        except ValueError:
+            pass
+    environment = probe_link.get("environment")
+    scope = {
+        "probe_id": linked_pid,
+        "target_signature": str(probe_link.get("target_signature") or "").strip()
+        or None,
+        "environment": environment if isinstance(environment, dict) else None,
+        "actor_name": (run.author_name if run and run.author_name else "探针端"),
+    }
+    if sub.total_attempts <= 1 or sub.run_id is None:
+        if sub.queue_status == "completed":
+            probes.record_probe_from_judge(
+                session,
+                sub.space_id,
+                op_slug=sub.op_slug,
+                submission_id=sub.submission_id,
+                score=sub.score,
+                vis_times=sub.vis_times_json,
+                est_hid=sub.est_hid,
+                hv=sub.hv,
+                status=sub.status or "UNKNOWN",
+                hypothesis=run.hypothesis if run else "",
+                run_id=sub.run_id,
+                **scope,
+            )
+        return
+
+    probes.record_judge_probe_sample(session, sub, **scope)
+    batch = list(
+        session.scalars(
+            select(JudgeSubmission).where(
+                JudgeSubmission.space_id == sub.space_id,
+                JudgeSubmission.run_id == sub.run_id,
+                JudgeSubmission.action == "probe",
+                JudgeSubmission.total_attempts == sub.total_attempts,
+                JudgeSubmission.queue_status.in_(("completed", "failed", "canceled")),
+            )
+        )
+    )
+    if len(batch) < sub.total_attempts:
+        return
+
+    scored = [row for row in batch if row.queue_status == "completed"]
+    passed = all((row.status or "").strip().lower() == "pass" for row in scored)
+    scores = [row.score for row in scored if row.score is not None]
+    est_hids = [row.est_hid for row in scored if row.est_hid is not None]
+    hvs = [row.hv for row in scored if row.hv is not None]
+    probes.record_probe_from_judge(
+        session,
+        sub.space_id,
+        op_slug=sub.op_slug,
+        submission_id=None,
+        score=statistics.median(scores) if scores else None,
+        vis_times=None,
+        est_hid=statistics.median(est_hids) if est_hids else None,
+        hv=statistics.median(hvs) if hvs else None,
+        status="Pass"
+        if passed and len(scores) == sub.total_attempts
+        else "BATCH_FAILED",
+        hypothesis=run.hypothesis if run else "",
+        run_id=sub.run_id,
+        total_attempts=sub.total_attempts,
+        **scope,
+    )
+
+
 def report_judge_submission(
     session: Session,
     space_id: UUID,
@@ -827,6 +907,9 @@ def report_judge_submission(
     )
     applied_rules = [str(r) for r in (run.applied_rule_ids_json or [])] if run else []
 
+    if sub.action == "probe":
+        _sync_probe_ledger(session, sub, run)
+
     if is_dispatch_error:
         if run is not None:
             run.fail_reason = (error_message or f"Local dispatch error ({sub.status})")[
@@ -895,37 +978,7 @@ def report_judge_submission(
             "rollback_locked": op_cfg.rollback_locked if op_cfg is not None else None,
         }
 
-    from app.platform import probes as probes_svc
     from app.platform import workflow as workflow_svc
-
-    if sub.action == "probe" and not is_dispatch_error:
-        probe_link = (
-            (run.pmu_summary_json or {}).get("_probe_link")
-            if (run is not None and isinstance(run.pmu_summary_json, dict))
-            else None
-        ) or {}
-        linked_pid: UUID | None = None
-        if probe_link.get("probe_id"):
-            try:
-                linked_pid = UUID(str(probe_link["probe_id"]))
-            except ValueError:
-                linked_pid = None
-        probes_svc.record_probe_from_judge(
-            session,
-            space_id,
-            op_slug=sub.op_slug,
-            submission_id=sub.submission_id,
-            score=sub.score,
-            vis_times=sub.vis_times_json,
-            est_hid=sub.est_hid,
-            hv=sub.hv,
-            status=sub.status or "UNKNOWN",
-            actor_name=(run.author_name if (run and run.author_name) else "探针端"),
-            hypothesis=(run.hypothesis if (run and run.hypothesis) else ""),
-            probe_id=linked_pid,
-            target_signature=str(probe_link.get("target_signature") or "").strip()
-            or None,
-        )
 
     if sub.action == "probe" and run is not None and op_state is not None:
         scores_log = list(run.probe_scores_json or [])

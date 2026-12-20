@@ -1,13 +1,13 @@
 """Unified Probe Ledger, Anti-Duplicate Reservation, Noise Tagging, and Shared Facts.
 
-No hard per-op probe count limit is enforced by default; instead, every probe is
-deduplicated by canonical `(op_slug, target_signature)`, in-flight probes are shared
-across teammates/agents, and all distilled facts are automatically injected into
-subsequent worker sessions and commander briefs so no probe is ever wasted.
+Reservations deduplicate probes by space, operator, kind, target and environment.
+In-flight probes and distilled facts are shared by teammates in the same space.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import re
@@ -15,12 +15,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
 from app.platform.events import emit_activity
-from app.platform.models import ProbeFact, ProbeRecord
+from app.platform.models import JudgeSubmission, ProbeFact, ProbeRecord
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,49 @@ def normalize_signature(probe_kind: str, target_signature: str) -> str:
     return cleaned
 
 
+def normalize_environment(environment: dict[str, Any] | None) -> str:
+    clean = _clean_environment(environment)
+    if not clean:
+        return ""
+    canonical = json.dumps(
+        clean,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _clean_environment(environment: dict[str, Any] | None) -> dict[str, Any]:
+    if not environment:
+        return {}
+    return {
+        str(key).strip(): value
+        for key, value in sorted(environment.items(), key=lambda item: str(item[0]))
+        if str(key).strip()
+    }
+
+
+def _record_environment(rec: ProbeRecord) -> str:
+    return str((rec.raw_metrics_json or {}).get("_scope_environment") or "")
+
+
+def _probe_environment_matches(environment_key: str):
+    return (
+        func.coalesce(ProbeRecord.raw_metrics_json["_scope_environment"].astext, "")
+        == environment_key
+    )
+
+
+def _reusable_probe_conditions():
+    return (
+        ProbeRecord.status == "completed",
+        ProbeRecord.is_noise_only.is_(False),
+        ~ProbeRecord.raw_metrics_json.has_key("_judge_sample"),
+    )
+
+
 def _serialize_record(rec: ProbeRecord) -> dict[str, Any]:
     return {
         "id": str(rec.id),
@@ -60,6 +103,12 @@ def _serialize_record(rec: ProbeRecord) -> dict[str, Any]:
         "author_name": rec.author_name,
         "status": rec.status,
         "submission_id": rec.submission_id,
+        "judge_submission_id": str(rec.judge_submission_id)
+        if rec.judge_submission_id
+        else None,
+        "run_id": str(rec.run_id) if rec.run_id else None,
+        "attempt_no": rec.attempt_no,
+        "total_attempts": rec.total_attempts,
         "score": rec.score,
         "vis_times": rec.vis_times_json,
         "est_hid": rec.est_hid,
@@ -165,6 +214,7 @@ def reserve_probe(
     directive_id: UUID | None = None,
     mechanism_tags: list[str] | None = None,
     override_ban: bool = False,
+    environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reserve a probe before submitting; intercepts duplicates, in-flight collisions, and banned hypotheses."""
     clean_op = (op_slug or "").strip()
@@ -174,6 +224,8 @@ def reserve_probe(
     if kind not in VALID_PROBE_KINDS:
         kind = "custom"
     sig = normalize_signature(kind, target_signature)
+    environment_key = normalize_environment(environment)
+    environment_payload = _clean_environment(environment)
     clean_tags = [
         str(t).strip().lower()[:40] for t in (mechanism_tags or []) if str(t).strip()
     ][:6]
@@ -233,22 +285,29 @@ def reserve_probe(
                 "directive_id 必须是本题生效中的 REQUEST_PROBE 指令",
             )
 
-    # Serialize concurrent reservations for the same (space, op, signature)
+    # Serialize reservations and expiration within the same scope.
     session.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-        {"lock_key": f"probe:{space_id}:{clean_op}:{sig}"},
+        {"lock_key": f"probe:{space_id}:{clean_op}:{kind}:{environment_key}:{sig}"},
     )
     cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    scope_conditions = (
+        ProbeRecord.space_id == space_id,
+        ProbeRecord.op_slug == clean_op,
+        ProbeRecord.probe_kind == kind,
+        ProbeRecord.target_signature == sig,
+        _probe_environment_matches(environment_key),
+    )
     # Expire stale in-flight reservations for this signature
     stale_recs = list(
         session.scalars(
-            select(ProbeRecord).where(
-                ProbeRecord.space_id == space_id,
-                ProbeRecord.op_slug == clean_op,
-                ProbeRecord.target_signature == sig,
+            select(ProbeRecord)
+            .where(
+                *scope_conditions,
                 ProbeRecord.status.in_(("reserved", "running")),
                 ProbeRecord.created_at < cutoff,
             )
+            .with_for_update()
         ).all()
     )
     for sr in stale_recs:
@@ -258,10 +317,19 @@ def reserve_probe(
         session.flush()
 
     if not force:
+        completed_rec = session.scalar(
+            select(ProbeRecord)
+            .where(*scope_conditions, *_reusable_probe_conditions())
+            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
+            .limit(1)
+        )
         existing_facts = list(
             session.scalars(
                 select(ProbeFact)
+                .join(ProbeRecord, ProbeFact.probe_record_id == ProbeRecord.id)
                 .where(
+                    *scope_conditions,
+                    *_reusable_probe_conditions(),
                     ProbeFact.space_id == space_id,
                     ProbeFact.op_slug == clean_op,
                     ProbeFact.target_signature == sig,
@@ -270,17 +338,6 @@ def reserve_probe(
                 .order_by(ProbeFact.created_at.desc())
                 .limit(10)
             ).all()
-        )
-        completed_rec = session.scalar(
-            select(ProbeRecord)
-            .where(
-                ProbeRecord.space_id == space_id,
-                ProbeRecord.op_slug == clean_op,
-                ProbeRecord.target_signature == sig,
-                ProbeRecord.status == "completed",
-            )
-            .order_by(ProbeRecord.created_at.desc())
-            .limit(1)
         )
         if existing_facts or completed_rec is not None:
             return {
@@ -296,13 +353,11 @@ def reserve_probe(
         in_flight = session.scalar(
             select(ProbeRecord)
             .where(
-                ProbeRecord.space_id == space_id,
-                ProbeRecord.op_slug == clean_op,
-                ProbeRecord.target_signature == sig,
+                *scope_conditions,
                 ProbeRecord.status.in_(("reserved", "running")),
                 ProbeRecord.created_at >= cutoff,
             )
-            .order_by(ProbeRecord.created_at.desc())
+            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(1)
         )
         if in_flight is not None:
@@ -329,7 +384,15 @@ def reserve_probe(
         hypothesis=(hypothesis or "").strip()[:400],
         author_name=(author_name or "Agent").strip()[:80],
         status="reserved",
-        raw_metrics_json={"_work_order": wo_meta} if wo_meta else {},
+        raw_metrics_json={
+            **({"_work_order": wo_meta} if wo_meta else {}),
+            **({"_scope_environment": environment_key} if environment_key else {}),
+            **(
+                {"_scope_environment_payload": environment_payload}
+                if environment_payload
+                else {}
+            ),
+        },
     )
     session.add(rec)
     session.flush()
@@ -362,6 +425,7 @@ def _detect_noise_only(
     op_slug: str,
     score: float | None,
     *,
+    environment_key: str,
     exclude_id: UUID | None = None,
 ) -> bool:
     """Compare score delta against historical node_noise spread (excluding current record)."""
@@ -373,6 +437,7 @@ def _detect_noise_only(
         ProbeRecord.status == "completed",
         ProbeRecord.probe_kind == "node_noise",
         ProbeRecord.score.is_not(None),
+        _probe_environment_matches(environment_key),
     )
     if exclude_id is not None:
         prev_stmt = prev_stmt.where(ProbeRecord.id != exclude_id)
@@ -390,8 +455,9 @@ def _detect_noise_only(
     recent_stmt = select(ProbeRecord).where(
         ProbeRecord.space_id == space_id,
         ProbeRecord.op_slug == op_slug,
-        ProbeRecord.status == "completed",
+        *_reusable_probe_conditions(),
         ProbeRecord.score.is_not(None),
+        _probe_environment_matches(environment_key),
     )
     if exclude_id is not None:
         recent_stmt = recent_stmt.where(ProbeRecord.id != exclude_id)
@@ -403,13 +469,34 @@ def _detect_noise_only(
     return abs(float(score) - float(recent.score)) <= spread
 
 
+def _close_command_center_probe_tasks(
+    session: Session,
+    space_id: UUID,
+    record: ProbeRecord,
+    *,
+    actor_name: str,
+) -> None:
+    """Feed one finalized probe back into every linked Command Center task.
+
+    A reservation can be shared by several tasks when the ledger reports an
+    in-flight or historical duplicate.  Each linked task receives the same
+    durable report and evidence references.  Probe failures become failed
+    tasks, while cancellations remain blocked for an explicit human decision.
+    Errors are isolated in savepoints so a reporting problem never erases the
+    probe result itself.
+    """
+    from app.platform.command_center.dispatcher import close_linked_probe_tasks
+
+    close_linked_probe_tasks(session, space_id, record, actor_name=actor_name)
+
+
 def complete_probe(
     session: Session,
     space_id: UUID,
     *,
     probe_id: UUID | None = None,
     op_slug: str | None = None,
-    probe_kind: str = "hidden_score",
+    probe_kind: str | None = None,
     target_signature: str | None = None,
     hypothesis: str = "",
     status: str = "completed",
@@ -424,6 +511,9 @@ def complete_probe(
     actor_name: str = "Agent",
     is_maintainer: bool = False,
     directive_id: UUID | None = None,
+    environment: dict[str, Any] | None = None,
+    run_id: UUID | None = None,
+    total_attempts: int | None = None,
 ) -> dict[str, Any]:
     """Record probe outcome and distill permanent shared facts into probe_facts."""
     st = (status or "completed").strip()
@@ -435,6 +525,7 @@ def complete_probe(
         raise ApiError(422, "INVALID_EST_HID", "est_hid 必须是有限数值")
 
     rec: ProbeRecord | None = None
+    environment_key = normalize_environment(environment)
     if probe_id is not None:
         rec = session.scalar(
             select(ProbeRecord)
@@ -445,13 +536,44 @@ def complete_probe(
             raise ApiError(404, "PROBE_NOT_FOUND", "探针记录不存在")
         if op_slug and rec.op_slug != (op_slug or "").strip():
             raise ApiError(409, "PROBE_OP_MISMATCH", "探针记录与传入 op_slug 不匹配")
+        supplied_kind = (probe_kind or "").strip()
+        if (
+            supplied_kind
+            and supplied_kind in VALID_PROBE_KINDS
+            and rec.probe_kind != supplied_kind
+        ):
+            raise ApiError(
+                409, "PROBE_KIND_MISMATCH", "探针记录与传入 probe_kind 不匹配"
+            )
+        supplied_signature = (target_signature or "").strip()
+        if (
+            supplied_signature
+            and normalize_signature(rec.probe_kind, supplied_signature)
+            != rec.target_signature
+        ):
+            raise ApiError(
+                409,
+                "PROBE_SIGNATURE_MISMATCH",
+                "探针记录与传入 target_signature 不匹配",
+            )
+        record_environment = _record_environment(rec)
+        if record_environment and not environment_key:
+            raise ApiError(
+                409,
+                "PROBE_ENVIRONMENT_REQUIRED",
+                "该探针已绑定执行环境，回报时必须提供相同 environment",
+            )
+        if environment_key and record_environment not in ("", environment_key):
+            raise ApiError(
+                409, "PROBE_ENVIRONMENT_MISMATCH", "探针记录与执行环境不匹配"
+            )
         if rec.status in {"completed", "failed", "cancelled"} and not is_maintainer:
             raise ApiError(409, "PROBE_ALREADY_FINALIZED", "该探针记录已终结，无法覆写")
     else:
         clean_op = (op_slug or "").strip()
         if not clean_op:
             raise ApiError(422, "INVALID_OP_SLUG", "缺少 op_slug")
-        kind = probe_kind if probe_kind in VALID_PROBE_KINDS else "custom"
+        kind = probe_kind if probe_kind in VALID_PROBE_KINDS else "hidden_score"
         sig = normalize_signature(
             kind,
             target_signature
@@ -462,10 +584,14 @@ def complete_probe(
             .where(
                 ProbeRecord.space_id == space_id,
                 ProbeRecord.op_slug == clean_op,
+                ProbeRecord.probe_kind == kind,
                 ProbeRecord.target_signature == sig,
                 ProbeRecord.status.in_(("reserved", "running")),
+                ProbeRecord.created_at
+                >= _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES),
+                _probe_environment_matches(environment_key),
             )
-            .order_by(ProbeRecord.created_at.desc())
+            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(1)
             .with_for_update()
         )
@@ -478,16 +604,40 @@ def complete_probe(
                 hypothesis=(hypothesis or "").strip()[:400],
                 author_name=(actor_name or "Agent").strip()[:80],
                 status="reserved",
+                raw_metrics_json={
+                    **(
+                        {"_scope_environment": environment_key}
+                        if environment_key
+                        else {}
+                    ),
+                    **(
+                        {"_scope_environment_payload": _clean_environment(environment)}
+                        if environment
+                        else {}
+                    ),
+                },
             )
             session.add(rec)
 
     # Detect noise BEFORE mutating status so autoflush never compares against itself
     noise_flag = (
-        _detect_noise_only(session, space_id, rec.op_slug, score, exclude_id=rec.id)
+        _detect_noise_only(
+            session,
+            space_id,
+            rec.op_slug,
+            score,
+            environment_key=_record_environment(rec) or environment_key,
+            exclude_id=rec.id,
+        )
         if score is not None
         else False
     )
+    previous_status = rec.status
     rec.status = st
+    if run_id is not None:
+        rec.run_id = run_id
+    if total_attempts is not None:
+        rec.total_attempts = total_attempts
     if submission_id is not None:
         rec.submission_id = str(submission_id).strip()[:80] or None
     if score is not None:
@@ -501,25 +651,36 @@ def complete_probe(
         rec.est_hid = float(est_hid)
     if node_noise_tag is not None:
         rec.node_noise_tag = str(node_noise_tag).strip()[:32] or None
-    if raw_metrics is not None:
+    if raw_metrics is not None or (environment_key and not _record_environment(rec)):
         merged = dict(rec.raw_metrics_json or {})
-        for mk, mv in raw_metrics.items():
+        for mk, mv in (raw_metrics or {}).items():
             if not str(mk).startswith("_"):
                 merged[mk] = mv
+        if environment_key and not _record_environment(rec):
+            merged["_scope_environment"] = environment_key
+            merged["_scope_environment_payload"] = _clean_environment(environment)
         rec.raw_metrics_json = merged
     if conclusion:
         rec.conclusion = conclusion.strip()[:600]
     rec.updated_at = _utcnow()
     session.flush()
 
+    if previous_status == "completed" and st in {"completed", "failed", "cancelled"}:
+        session.query(ProbeFact).filter(
+            ProbeFact.space_id == space_id,
+            ProbeFact.probe_record_id == rec.id,
+            ProbeFact.status == "verified",
+        ).update({ProbeFact.status: "deprecated"}, synchronize_session=False)
+
     created_facts: list[ProbeFact] = []
-    fact_inputs = list(facts or [])[:20]
-    if not fact_inputs and st == "completed" and rec.conclusion:
+    can_distill = st == "completed" and not rec.is_noise_only
+    fact_inputs = list(facts or [])[:20] if can_distill else []
+    if not fact_inputs and can_distill and rec.conclusion:
         fact_inputs.append(
             {
                 "category": rec.probe_kind,
                 "fact_text": rec.conclusion,
-                "confidence": "medium" if rec.is_noise_only else "high",
+                "confidence": "high",
             }
         )
     for item in fact_inputs:
@@ -658,6 +819,13 @@ def complete_probe(
                 d_row.criteria_json = c_json
         if verified_ids:
             session.flush()
+    if st in {"completed", "failed", "cancelled"}:
+        _close_command_center_probe_tasks(
+            session,
+            space_id,
+            rec,
+            actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
+        )
     return {
         "probe": _serialize_record(rec),
         "facts": [_serialize_fact(f) for f in created_facts],
@@ -687,6 +855,72 @@ def reap_expired_probes(session: Session, space_id: UUID) -> int:
     return len(stale)
 
 
+def record_judge_probe_sample(
+    session: Session,
+    sub: JudgeSubmission,
+    *,
+    probe_id: UUID | None,
+    target_signature: str | None,
+    environment: dict[str, Any] | None,
+    actor_name: str,
+) -> None:
+    """Keep a denoising attempt as evidence without finalizing its reservation."""
+    linked = (
+        session.scalar(
+            select(ProbeRecord).where(
+                ProbeRecord.space_id == sub.space_id,
+                ProbeRecord.op_slug == sub.op_slug,
+                ProbeRecord.id == probe_id,
+            )
+        )
+        if probe_id is not None
+        else None
+    )
+    scope = {
+        key: value
+        for key, value in ((linked.raw_metrics_json or {}) if linked else {}).items()
+        if key in {"_scope_environment", "_scope_environment_payload"}
+    }
+    if environment:
+        scope["_scope_environment"] = normalize_environment(environment)
+        scope["_scope_environment_payload"] = _clean_environment(environment)
+    kind = linked.probe_kind if linked is not None else "hidden_score"
+    signature = (
+        linked.target_signature
+        if linked is not None
+        else normalize_signature(kind, target_signature or f"judge_probe:{sub.run_id}")
+    )
+    passed = (sub.status or "").strip().lower() == "pass"
+    session.add(
+        ProbeRecord(
+            space_id=sub.space_id,
+            run_id=sub.run_id,
+            judge_submission_id=sub.id,
+            op_slug=sub.op_slug,
+            probe_kind=kind,
+            target_signature=signature,
+            author_name=actor_name[:80],
+            status="completed" if passed else "failed",
+            submission_id=sub.submission_id,
+            score=sub.score,
+            vis_times_json=sub.vis_times_json,
+            est_hid=sub.est_hid,
+            raw_metrics_json={
+                **scope,
+                "_judge_sample": True,
+                "reservation_id": str(linked.id) if linked is not None else None,
+                "hv": sub.hv,
+                "judge_status": sub.status,
+                "error_message": sub.error_message,
+            },
+            attempt_no=sub.attempt_no,
+            total_attempts=sub.total_attempts,
+            reported_at=sub.reported_at,
+        )
+    )
+    session.flush()
+
+
 def record_probe_from_judge(
     session: Session,
     space_id: UUID,
@@ -702,35 +936,67 @@ def record_probe_from_judge(
     hypothesis: str = "",
     probe_id: UUID | None = None,
     target_signature: str | None = None,
-) -> None:
+    environment: dict[str, Any] | None = None,
+    run_id: UUID | None = None,
+    total_attempts: int | None = None,
+) -> dict[str, Any]:
     """Auto-sync completed probe judge submissions into the unified probe ledger (savepoint-isolated)."""
     try:
         with session.begin_nested():
-            resolved_probe_id = probe_id
             resolved_sig = (target_signature or "").strip()
-            if resolved_probe_id is None and not resolved_sig:
-                # Match an active reserved probe for same op & author (within 45m) so reservations close cleanly
-                cutoff = _utcnow() - timedelta(minutes=45)
-                cand = session.scalar(
-                    select(ProbeRecord)
-                    .where(
-                        ProbeRecord.space_id == space_id,
-                        ProbeRecord.op_slug == op_slug,
-                        ProbeRecord.status.in_(("reserved", "running")),
-                        ProbeRecord.created_at >= cutoff,
-                        ProbeRecord.author_name == (actor_name or "")[:80],
-                    )
-                    .order_by(ProbeRecord.created_at.desc())
-                    .limit(1)
+            linked_record_query = select(ProbeRecord).where(
+                ProbeRecord.space_id == space_id, ProbeRecord.op_slug == op_slug
+            )
+            if probe_id is not None:
+                linked_record_query = linked_record_query.where(
+                    ProbeRecord.id == probe_id
                 )
-                if cand is not None:
-                    resolved_probe_id = cand.id
-                    resolved_sig = cand.target_signature
+            else:
+                cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+                author = (actor_name or "")[:80]
+                linked_record_query = linked_record_query.where(
+                    ProbeRecord.probe_kind == "hidden_score",
+                    ProbeRecord.status.in_(("reserved", "running")),
+                    ProbeRecord.created_at >= cutoff,
+                    _probe_environment_matches(normalize_environment(environment)),
+                )
+                if resolved_sig:
+                    linked_record_query = linked_record_query.where(
+                        ProbeRecord.target_signature
+                        == normalize_signature("hidden_score", resolved_sig)
+                    )
+                else:
+                    linked_record_query = linked_record_query.where(
+                        ProbeRecord.author_name == author
+                    )
+                linked_record_query = linked_record_query.order_by(
+                    (ProbeRecord.author_name == author).desc(),
+                    ProbeRecord.created_at.desc(),
+                    ProbeRecord.id.desc(),
+                ).limit(1)
+            linked_record = session.scalar(linked_record_query.with_for_update())
+            if probe_id is not None and linked_record is None:
+                raise ApiError(404, "PROBE_NOT_FOUND", "本题的探针记录不存在")
+            if linked_record is not None and linked_record.status not in {
+                "reserved",
+                "running",
+            }:
+                return {"probe": _serialize_record(linked_record), "facts": []}
+
             sig = (
                 resolved_sig
-                or f"judge_probe:{submission_id or _utcnow().strftime('%Y%m%d%H%M%S')}"
+                or f"judge_probe:{submission_id or run_id or _utcnow().isoformat()}"
             )
+            stored_environment = environment
+            if linked_record is not None and stored_environment is None:
+                payload = (linked_record.raw_metrics_json or {}).get(
+                    "_scope_environment_payload"
+                )
+                if isinstance(payload, dict):
+                    stored_environment = payload
             conclusion_parts: list[str] = []
+            if total_attempts is not None:
+                conclusion_parts.append(f"{total_attempts} 次探针采样汇总")
             if score is not None:
                 conclusion_parts.append(f"探针得分 {score:.2f}")
             if est_hid is not None:
@@ -740,13 +1006,13 @@ def record_probe_from_judge(
             if hypothesis:
                 conclusion_parts.append(f"假设：{hypothesis[:180]}")
             passed = (status or "").strip().lower() == "pass"
-            complete_probe(
+            result = complete_probe(
                 session,
                 space_id,
-                probe_id=resolved_probe_id,
+                probe_id=linked_record.id if linked_record is not None else None,
                 op_slug=op_slug,
-                probe_kind="hidden_score",
-                target_signature=sig,
+                probe_kind=None if linked_record is not None else "hidden_score",
+                target_signature=None if linked_record is not None else sig,
                 hypothesis=hypothesis,
                 status="completed" if passed else "failed",
                 submission_id=submission_id,
@@ -757,10 +1023,22 @@ def record_probe_from_judge(
                 conclusion=" · ".join(conclusion_parts),
                 actor_name=actor_name,
                 is_maintainer=True,
+                environment=stored_environment,
+                run_id=run_id,
+                total_attempts=total_attempts,
             )
-    except Exception:
+            return result
+    except ApiError:
         logger.exception("Failed to sync judge probe submission into probe ledger")
-        return
+        raise
+    except Exception as exc:
+        logger.exception("Failed to sync judge probe submission into probe ledger")
+        raise ApiError(
+            502,
+            "PROBE_JUDGE_SYNC_FAILED",
+            "Judge 探针结果回流失败，请稍后重试",
+            retryable=True,
+        ) from exc
 
 
 def create_probe_fact(
@@ -854,23 +1132,40 @@ def get_op_probe_context(
                 ProbeFact.space_id == space_id,
                 ProbeFact.op_slug == op_slug,
                 ProbeFact.status.in_(("pinned", "verified")),
+                (
+                    ProbeFact.probe_record_id.is_(None)
+                    | ProbeFact.probe_record_id.in_(
+                        select(ProbeRecord.id).where(
+                            ProbeRecord.space_id == space_id,
+                            ProbeRecord.op_slug == op_slug,
+                            *_reusable_probe_conditions(),
+                        )
+                    )
+                ),
             )
             .order_by(ProbeFact.status.asc(), ProbeFact.created_at.desc())
             .limit(max_facts)
         ).all()
     )
-    recent_records = list(
+    cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    active_records = list(
         session.scalars(
             select(ProbeRecord)
             .where(
                 ProbeRecord.space_id == space_id,
                 ProbeRecord.op_slug == op_slug,
+                ProbeRecord.status.in_(("reserved", "running")),
+                ProbeRecord.created_at >= cutoff,
             )
-            .order_by(ProbeRecord.created_at.desc())
+            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(10)
         ).all()
     )
-    cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    probe_count = session.scalar(
+        select(func.count())
+        .select_from(ProbeRecord)
+        .where(ProbeRecord.space_id == space_id, ProbeRecord.op_slug == op_slug)
+    )
     in_flight = [
         {
             "id": str(r.id),
@@ -878,13 +1173,10 @@ def get_op_probe_context(
             "author_name": r.author_name,
             "status": r.status,
         }
-        for r in recent_records
-        if r.status in {"reserved", "running"}
-        and r.created_at is not None
-        and r.created_at >= cutoff
+        for r in active_records
     ]
     return {
-        "probe_count": len(recent_records),
+        "probe_count": probe_count or 0,
         "in_flight_probes": in_flight,
         "probe_facts": [
             {

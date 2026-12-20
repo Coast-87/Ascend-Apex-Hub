@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from app.platform.models import ActivityEvent
@@ -95,6 +96,31 @@ class EventBroker:
 
 event_broker = EventBroker()
 
+_PENDING_ACTIVITY_EVENTS = "_pending_activity_events"
+
+
+@event.listens_for(Session, "after_commit")
+def _publish_committed_activity(session: Session) -> None:
+    pending = session.info.get(_PENDING_ACTIVITY_EVENTS, {})
+    nested = session.get_nested_transaction()
+    transaction = nested or session.get_transaction()
+    events = pending.pop(transaction, [])
+    if nested is not None:
+        if events:
+            pending.setdefault(nested.parent, []).extend(events)
+        return
+    for space_id, payload in events:
+        event_broker.publish_sync(space_id, payload)
+
+
+@event.listens_for(Session, "after_transaction_end")
+def _discard_uncommitted_activity(session: Session, transaction: Any) -> None:
+    pending = session.info.get(_PENDING_ACTIVITY_EVENTS)
+    if pending is not None:
+        pending.pop(transaction, None)
+        if not pending:
+            session.info.pop(_PENDING_ACTIVITY_EVENTS, None)
+
 
 def serialize_activity(row: ActivityEvent) -> dict[str, Any]:
     """Serialize an ``ActivityEvent`` ORM row into a JSON-safe dictionary."""
@@ -135,5 +161,7 @@ def emit_activity(
     )
     session.add(row)
     session.flush()
-    event_broker.publish_sync(space_id, serialize_activity(row))
+    tx = session.get_nested_transaction() or session.get_transaction()
+    pending = session.info.setdefault(_PENDING_ACTIVITY_EVENTS, {})
+    pending.setdefault(tx, []).append((space_id, serialize_activity(row)))
     return row

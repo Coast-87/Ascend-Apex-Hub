@@ -202,6 +202,33 @@ export function initCommanderModule(ctx) {
     editingTemplateId: null,
     editingTemplateKey: null,
     composerBusy: false,
+    commandCenterRefreshTimer: null,
+    commandCenterRefreshInFlight: false,
+    commandCenterRefreshPending: false,
+    commanderDirectivesDirty: false,
+    commandCenterRequestSeq: 0,
+    commandThreadsLoading: null,
+    commandThreadPending: new Map(),
+    commandThreadRequestSeq: 0,
+    commandFocusRevision: 0,
+    commandThreads: [],
+    activeThreadId: null,
+    activeThread: null,
+    dialoguePollTimer: null,
+    dialoguePollMessageId: null,
+    commandCenterEventSource: null,
+    commandCenterSseRetryTimer: null,
+    commandCenter: {
+      available: false,
+      status: 'observing',
+      focusOp: '',
+      currentDecision: '',
+      opSnapshot: null,
+      ops: [],
+      agents: [],
+      tasks: [],
+      events: [],
+    },
   };
 
   async function withBusyButton(btn, fn) {
@@ -232,6 +259,534 @@ export function initCommanderModule(ctx) {
     return hState.selectedOp || '03-ctclossv2';
   }
 
+  const COMMAND_CENTER_STATUS_ZH = {
+    idle: ['待命', 'neutral'],
+    observing: ['观察中', 'cobalt'],
+    evaluating: ['判断中', 'cobalt'],
+    planning: ['规划中', 'amber'],
+    issuing_command: ['下发指令', 'amber'],
+    waiting_user: ['等待你确认', 'amber'],
+    blocked: ['已阻塞', 'crimson'],
+    degraded: ['降级运行', 'amber'],
+    offline: ['离线', 'crimson'],
+  };
+
+  const AGENT_STATUS_ZH = {
+    idle: ['空闲', 'neutral'],
+    observing: ['观察中', 'cobalt'],
+    summarizing: ['汇总中', 'cobalt'],
+    analyzing: ['分析中', 'cobalt'],
+    planning: ['规划中', 'amber'],
+    running: ['执行中', 'emerald'],
+    waiting_probe: ['等待探针', 'amber'],
+    waiting_eval: ['等待评测', 'amber'],
+    waiting_evidence: ['等待证据', 'amber'],
+    blocked: ['已阻塞', 'crimson'],
+    reporting: ['回报中', 'cobalt'],
+    offline: ['离线', 'crimson'],
+    stale: ['心跳超时', 'crimson'],
+  };
+
+  const TASK_STATUS_ZH = {
+    proposed: ['待确认', 'neutral'],
+    queued: ['排队中', 'neutral'],
+    acknowledged: ['已接受', 'cobalt'],
+    running: ['执行中', 'emerald'],
+    waiting_evidence: ['等待证据', 'amber'],
+    verifying: ['验收中', 'cobalt'],
+    verified: ['已验证', 'emerald'],
+    failed: ['失败', 'crimson'],
+    blocked: ['阻塞', 'crimson'],
+    superseded: ['已替代', 'neutral'],
+    expired: ['已过期', 'neutral'],
+    cancelled: ['已取消', 'neutral'],
+  };
+
+  function normalizeCommandCenterPayload(raw) {
+    const root = raw?.data && typeof raw.data === 'object' ? raw.data : (raw || {});
+    const stateBox = root.state || root.commander || root.global_state || {};
+    const listOr = (keys) => {
+      for (const key of keys) {
+        if (Array.isArray(root[key])) return root[key];
+        if (Array.isArray(stateBox[key])) return stateBox[key];
+      }
+      return [];
+    };
+    const commanderBox = root.commander && typeof root.commander === 'object' ? root.commander : {};
+    const status = String(root.status || commanderBox.status || stateBox.status || 'observing').toLowerCase();
+    const focusOp = String(
+      root.focus_op_slug || root.focusOp || stateBox.focus_op_slug || stateBox.focusOp || ''
+    ).trim();
+    const currentDecision = String(
+      root.current_decision || root.decision || commanderBox.current_decision || commanderBox.last_report || stateBox.current_decision || stateBox.decision || ''
+    ).trim();
+    return {
+      available: true,
+      status,
+      focusOp,
+      currentDecision,
+      opSnapshot: null,
+      ops: listOr(['ops', 'op_states', 'battle', 'battle_matrix']),
+      agents: listOr(['agents', 'agent_states', 'presence']),
+      tasks: listOr(['tasks', 'active_tasks', 'work_orders']),
+      events: listOr(['events', 'recent_events', 'timeline', 'recent_reports']),
+    };
+  }
+
+  async function loadCommandCenterState() {
+    const selectedOp = hState.selectedOp;
+    const seq = ++hState.commandCenterRequestSeq;
+    try {
+      const [raw, opSnapshot] = await Promise.all([
+        apiFetch('/api/v1/command-center/overview'),
+        selectedOp
+          ? apiFetch(`/api/v1/command-center/ops/${encodeURIComponent(selectedOp)}`).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      const normalized = normalizeCommandCenterPayload(raw);
+      if (selectedOp && opSnapshot?.op_slug === selectedOp) normalized.opSnapshot = opSnapshot;
+      // Older or partial endpoints may return only a summary. Fill missing slices
+      // through read-only endpoints without making the commander tab unusable.
+      const fallbackEndpoints = [
+        ['agents', '/api/v1/command-center/agents'],
+        ['tasks', '/api/v1/command-center/tasks'],
+        ['events', '/api/v1/command-center/events?limit=12'],
+      ];
+      const missing = fallbackEndpoints.filter(([field]) => normalized[field].length === 0);
+      const fallbackResults = await Promise.all(missing.map(async ([field, path]) => {
+        try {
+          const part = await apiFetch(path);
+          const source = part?.items || part?.[field] || part?.events || part?.tasks || part?.agents;
+          return [field, Array.isArray(source) ? source : []];
+        } catch (_err) {
+          // The command-center module is an additive feature. Keep legacy UI alive
+          // while its server endpoints are being rolled out.
+          return [field, []];
+        }
+      }));
+      for (const [field, source] of fallbackResults) normalized[field] = source;
+      if (seq !== hState.commandCenterRequestSeq) return;
+      hState.commandCenter = normalized;
+    } catch (_err) {
+      if (seq !== hState.commandCenterRequestSeq) return;
+      hState.commandCenter = {
+        ...hState.commandCenter,
+        available: false,
+        opSnapshot: null,
+        ops: [],
+        agents: [],
+        tasks: [],
+        events: [],
+      };
+    }
+    renderCommandCenter();
+    renderStream();
+  }
+
+  function stopCommandCenterSse() {
+    if (hState.commandCenterEventSource) {
+      hState.commandCenterEventSource.close();
+      hState.commandCenterEventSource = null;
+    }
+    if (hState.commandCenterSseRetryTimer) {
+      window.clearTimeout(hState.commandCenterSseRetryTimer);
+      hState.commandCenterSseRetryTimer = null;
+    }
+  }
+
+  function refreshCommandCenterFromEvent(event) {
+    if (state.activeTab !== 'commander') return;
+    if (event?.type === 'hello') hState.commanderDirectivesDirty = true;
+    if (event?.type === 'command_center') {
+      try {
+        if (JSON.parse(event.data)?.kind?.startsWith('commander.directive_')) {
+          hState.commanderDirectivesDirty = true;
+        }
+      } catch (_err) {}
+    }
+    if (hState.commandCenterRefreshInFlight) {
+      hState.commandCenterRefreshPending = true;
+      return;
+    }
+    hState.commandCenterRefreshInFlight = true;
+    const reloadDirectives = hState.commanderDirectivesDirty;
+    hState.commanderDirectivesDirty = false;
+    Promise.all([
+      loadCommandCenterState(),
+      hState.activeThreadId ? loadCommandThread().catch(() => null) : Promise.resolve(),
+      reloadDirectives
+        ? apiFetch('/api/v1/commander/directives').then((result) => {
+          if (Array.isArray(result?.items)) {
+            hState.directives = result.items;
+            renderStream();
+          }
+        }).catch(() => { hState.commanderDirectivesDirty = true; })
+        : Promise.resolve(),
+    ]).catch(() => {}).finally(() => {
+      hState.commandCenterRefreshInFlight = false;
+      if (hState.commandCenterRefreshPending) {
+        hState.commandCenterRefreshPending = false;
+        refreshCommandCenterFromEvent();
+      }
+    });
+  }
+
+  function startCommandCenterSse() {
+    if (typeof window.EventSource !== 'function' || hState.commandCenterEventSource) return;
+    const source = new window.EventSource('/api/v1/command-center/events/stream');
+    hState.commandCenterEventSource = source;
+    source.addEventListener('hello', refreshCommandCenterFromEvent);
+    source.addEventListener('command_center', refreshCommandCenterFromEvent);
+    source.onerror = () => {
+      if (source !== hState.commandCenterEventSource) return;
+      stopCommandCenterSse();
+      if (state.activeTab === 'commander') {
+        hState.commandCenterSseRetryTimer = window.setTimeout(() => {
+          hState.commandCenterSseRetryTimer = null;
+          startCommandCenterSse();
+        }, 3000);
+      }
+    };
+  }
+
+  function commandThreadKey(mode, focusOp) {
+    return `${mode || 'global'}:${focusOp || ''}`;
+  }
+
+  function activeDialogueFocus() {
+    return hState.selectedOp || '';
+  }
+
+  async function loadCommandThreads() {
+    if (!hState.commandThreadsLoading) {
+      hState.commandThreadsLoading = apiFetch('/api/v1/command-center/threads')
+        .then((result) => {
+          const known = new Map(hState.commandThreads.map((item) => [item.id, item]));
+          for (const item of result?.items || []) known.set(item.id, item);
+          hState.commandThreads = [...known.values()];
+        })
+        .finally(() => { hState.commandThreadsLoading = null; });
+    }
+    await hState.commandThreadsLoading;
+  }
+
+  async function findCommandThread(focusOp) {
+    const mode = focusOp ? 'focused_op' : 'global';
+    const key = commandThreadKey(mode, focusOp);
+    const find = () => hState.commandThreads.find(
+      (thread) => commandThreadKey(thread.mode, thread.focus_op_slug) === key
+    );
+    const existing = find();
+    if (existing) return existing;
+    if (!hState.commandThreadPending.has(key)) {
+      const pending = loadCommandThreads().then(async () => {
+        const found = find();
+        if (found || !isContributorOrAbove()) return found || null;
+        const created = await apiFetch('/api/v1/command-center/threads', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: focusOp ? `总指挥 · ${focusOp}` : '总指挥 · 全局会话',
+            mode,
+            focus_op_slug: focusOp || null,
+            scope_policy: focusOp ? 'STRICT_OP' : 'GLOBAL',
+          }),
+        });
+        hState.commandThreads = [created, ...hState.commandThreads];
+        return created;
+      }).finally(() => { hState.commandThreadPending.delete(key); });
+      hState.commandThreadPending.set(key, pending);
+    }
+    return hState.commandThreadPending.get(key);
+  }
+
+  async function ensureCommandThread(focusOp = activeDialogueFocus()) {
+    const revision = hState.commandFocusRevision;
+    const thread = await findCommandThread(focusOp);
+    if (thread && revision === hState.commandFocusRevision && focusOp === activeDialogueFocus()) {
+      hState.activeThreadId = thread.id;
+      return loadCommandThread(thread.id);
+    }
+    return thread;
+  }
+
+  async function loadCommandThread(threadId = hState.activeThreadId) {
+    if (!threadId) return null;
+    const isActive = threadId === hState.activeThreadId;
+    const seq = isActive ? ++hState.commandThreadRequestSeq : null;
+    const revision = hState.commandFocusRevision;
+    const thread = await apiFetch(
+      `/api/v1/command-center/threads/${encodeURIComponent(threadId)}`
+    );
+    if (seq !== null && seq === hState.commandThreadRequestSeq
+      && revision === hState.commandFocusRevision && thread.id === hState.activeThreadId
+      && (thread.focus_op_slug || '') === activeDialogueFocus()) {
+      hState.activeThread = thread;
+      renderStream();
+    }
+    return thread;
+  }
+
+  function stopDialoguePolling() {
+    if (hState.dialoguePollTimer) {
+      window.clearTimeout(hState.dialoguePollTimer);
+      hState.dialoguePollTimer = null;
+    }
+    hState.dialoguePollMessageId = null;
+  }
+
+  function startDialoguePolling(threadId, messageId) {
+    if (threadId !== hState.activeThreadId) return;
+    stopDialoguePolling();
+    hState.dialoguePollMessageId = messageId;
+    const poll = async () => {
+      if (hState.dialoguePollMessageId !== messageId || threadId !== hState.activeThreadId) return;
+      try {
+        const thread = await loadCommandThread(threadId);
+        if (hState.dialoguePollMessageId !== messageId || threadId !== hState.activeThreadId) return;
+        const message = (thread?.messages || []).find((item) => item.id === messageId);
+        if (!message || ['completed', 'cancelled'].includes(message.processing_status)
+          || (message.processing_status === 'failed' && !message.response?.retryable)) {
+          stopDialoguePolling();
+          return;
+        }
+      } catch (_err) {
+        // The next refresh can recover a transient read failure.
+      }
+      if (hState.dialoguePollMessageId === messageId && threadId === hState.activeThreadId) {
+        hState.dialoguePollTimer = window.setTimeout(poll, 1000);
+      }
+    };
+    poll();
+  }
+
+  function renderDialogueTask(task, messageId) {
+    const row = makeEl('div', 'command-dialogue-task');
+    const head = makeEl('div', 'command-dialogue-task-head');
+    head.appendChild(makeEl('strong', '', String(task.title || task.goal || '未命名任务').slice(0, 120)));
+    const taskStatus = String(task.status || task.execution_status || 'proposed').toLowerCase();
+    const approval = String(task.approval_status || '').toLowerCase();
+    let label = TASK_STATUS_ZH[taskStatus]?.[0] || '待处理';
+    let variant = TASK_STATUS_ZH[taskStatus]?.[1] || 'neutral';
+    if (taskStatus === 'proposed' && approval === 'pending') {
+      label = '等待维护者审批';
+      variant = 'amber';
+    }
+    head.appendChild(makeBadge(label, variant));
+    row.appendChild(head);
+    const risk = task.risk || task.risk_level;
+    const riskLabel = risk === 'high' ? '高风险' : risk === 'low' ? '低风险' : '';
+    const meta = [task.op_slug, task.task_kind, riskLabel, task.target_agent_id]
+      .filter(Boolean)
+      .join(' · ');
+    if (meta) row.appendChild(makeEl('div', 'command-dialogue-task-meta mono', meta));
+    if (task.goal) row.appendChild(makeEl('div', 'command-dialogue-task-body', String(task.goal).slice(0, 500)));
+    if (task.expected_signal) {
+      row.appendChild(makeEl('div', 'command-dialogue-task-meta', `验收信号：${String(task.expected_signal).slice(0, 260)}`));
+    }
+    const resultNote = task.result?.failure_reason || task.result?.summary;
+    if (resultNote) row.appendChild(makeEl('div', 'command-dialogue-task-meta', String(resultNote).slice(0, 260)));
+    if (taskStatus === 'proposed' && approval === 'pending' && task.id && state.isCaptain) {
+      const actions = makeEl('div', 'node-controls command-dialogue-task-actions');
+      const approve = makeEl('button', 'btn btn-emerald btn-xs', '批准执行');
+      approve.type = 'button';
+      approve.addEventListener('click', () => reviewCommandTask(task.id, true, approve));
+      const reject = makeEl('button', 'btn btn-danger btn-xs', '驳回');
+      reject.type = 'button';
+      reject.addEventListener('click', () => reviewCommandTask(task.id, false, reject));
+      actions.append(approve, reject);
+      row.appendChild(actions);
+    }
+    row.dataset.messageId = messageId || '';
+    return row;
+  }
+
+  async function reviewCommandTask(taskId, approved, button) {
+    if (!state.isCaptain) return;
+    await withBusyButton(button, async () => {
+      try {
+        await apiFetch(`/api/v1/command-center/tasks/${encodeURIComponent(taskId)}/approval`, {
+          method: 'POST',
+          body: JSON.stringify({ approved, reason: approved ? '用户在总指挥窗口批准' : '用户在总指挥窗口驳回' }),
+        });
+        showToast(approved ? '任务已批准并进入执行队列' : '任务已驳回', 'success');
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`任务审批失败：${err.message}`, 'error');
+      }
+    });
+  }
+
+  function ccStatusMeta(status) {
+    return COMMAND_CENTER_STATUS_ZH[String(status || '').toLowerCase()] || ['观察中', 'cobalt'];
+  }
+
+  function agentStatusMeta(status) {
+    return AGENT_STATUS_ZH[String(status || '').toLowerCase()] || ['工作中', 'cobalt'];
+  }
+
+  function taskStatusMeta(status) {
+    return TASK_STATUS_ZH[String(status || '').toLowerCase()] || ['处理中', 'cobalt'];
+  }
+
+  function ccOpRecord(slug) {
+    const found = (hState.commandCenter.ops || []).find(
+      (item) => String(item.op_slug || item.opSlug || item.slug || '') === slug
+    );
+    const focused = hState.commandCenter.opSnapshot;
+    const focusedSlug = String(focused?.op_slug || focused?.opSlug || focused?.slug || '');
+    const focusedState = focusedSlug === slug && focused?.state && typeof focused.state === 'object'
+      ? focused.state
+      : {};
+    const legacy = (state.ops || []).find((item) => String(item.op_slug || '') === slug) || {};
+    return { ...legacy, ...(found || {}), ...focusedState, ...(focusedSlug === slug ? focused : {}) };
+  }
+
+  function ccOpStatus(record) {
+    const raw = String(record.status || record.state || record.phase || '').toLowerCase();
+    if (raw === 'running' || raw === 'active' || raw === 'executing') return 'running';
+    if (raw === 'blocked' || raw === 'halted') return 'blocked';
+    if (raw === 'waiting' || raw === 'waiting_evidence') return 'waiting_evidence';
+    if (raw === 'paused') return 'cancelled';
+    return 'observing';
+  }
+
+  function selectedCommandSnapshot() {
+    const snapshot = hState.commandCenter.opSnapshot;
+    return hState.selectedOp && snapshot?.op_slug === hState.selectedOp ? snapshot : null;
+  }
+
+  function renderCommandCenter() {
+    const cc = hState.commandCenter || {};
+    const selectedOp = hState.selectedOp;
+    const snapshot = selectedCommandSnapshot();
+    const [statusLabel, statusVariant] = ccStatusMeta(cc.status);
+    const statusPill = byId('cc-status-pill');
+    if (statusPill) {
+      statusPill.textContent = cc.available ? statusLabel : '状态接口未接入';
+      statusPill.className = `badge ${cc.available ? `badge-${statusVariant}` : 'badge-neutral'}`;
+    }
+    const focusEl = byId('cc-focus-op');
+    if (focusEl) focusEl.textContent = selectedOp || '全局 10 题';
+    const decisionEl = byId('cc-current-decision');
+    if (decisionEl) {
+      const decision = selectedOp
+        ? snapshot?.current_decision || snapshot?.reports?.[0]?.summary || '本题暂无决策或报告'
+        : cc.currentDecision || '当前没有新的战略决策';
+      decisionEl.textContent = cc.available ? decision : '等待总指挥状态接口';
+    }
+
+    const inFocus = (item) => !selectedOp || String(item.op_slug || item.opSlug || '') === selectedOp;
+    const focusedAgents = (snapshot?.agents || cc.agents || []).filter(inFocus);
+    const focusedTasks = (snapshot?.tasks || cc.tasks || []).filter(inFocus);
+    const focusedEvents = (snapshot?.events || cc.events || []).filter(inFocus);
+    const activeAgents = focusedAgents.filter((agent) => !['idle', 'offline', 'stale'].includes(String(agent.status || '').toLowerCase()));
+    const activeTasks = focusedTasks.filter((task) => !['verified', 'failed', 'cancelled', 'expired', 'superseded'].includes(String(task.status || '').toLowerCase()));
+    const agentCountEl = byId('cc-agent-count');
+    const taskCountEl = byId('cc-task-count');
+    if (agentCountEl) agentCountEl.textContent = String(activeAgents.length);
+    if (taskCountEl) taskCountEl.textContent = String(activeTasks.length);
+    const agentSummary = byId('cc-agent-summary');
+    if (agentSummary) agentSummary.textContent = `${activeAgents.length} 个工作中 · ${focusedAgents.length} 个已登记`;
+    const taskSummary = byId('cc-battle-summary');
+    if (taskSummary) taskSummary.textContent = `${hState.selectedOp ? hState.selectedOp : `${getOpSlugs().length} 题`} · ${activeTasks.length} 个进行中`;
+    const eventSummary = byId('cc-event-summary');
+    if (eventSummary) eventSummary.textContent = `${focusedEvents.length} 条`;
+
+    const lock = byId('cc-focus-lock');
+    if (lock) lock.hidden = !hState.selectedOp;
+
+    const opGrid = byId('cc-op-grid');
+    clearChildren(opGrid);
+    const slugs = getOpSlugs();
+    if (!cc.available && slugs.length === 0) {
+      opGrid?.appendChild(makeEl('div', 'empty-state', '暂无题目状态'));
+    } else {
+      for (const slug of slugs) {
+        const record = ccOpRecord(slug);
+        const status = ccOpStatus(record);
+        const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !['verified', 'failed', 'cancelled'].includes(String(item.status || '').toLowerCase()));
+        const [label, variant] = taskStatusMeta(status);
+        const card = makeEl('button', `command-center-op-chip${hState.selectedOp === slug ? ' is-selected' : ''}`);
+        card.type = 'button';
+        card.title = `聚焦 ${slug}`;
+        card.appendChild(makeEl('span', 'command-center-op-chip-title mono', slug));
+        card.appendChild(makeBadge(label, variant));
+        const score = record.main_best_score ?? record.score ?? record.best_score;
+        const detail = task?.title || record.current_task || record.bottleneck || (score != null ? `得分 ${fmtNum(score, 2)}` : '等待状态');
+        card.appendChild(makeEl('span', 'command-center-op-chip-detail', String(detail).slice(0, 52)));
+        card.addEventListener('click', () => selectOp(slug));
+        opGrid?.appendChild(card);
+      }
+    }
+
+    const agentList = byId('cc-agent-list');
+    clearChildren(agentList);
+    if (focusedAgents.length === 0) {
+      agentList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无 Agent 状态' : '等待 Agent 状态接口'));
+    } else {
+      for (const agent of focusedAgents.slice(0, 8)) {
+        const status = String(agent.status || 'idle').toLowerCase();
+        const [label, variant] = agentStatusMeta(status);
+        const row = makeEl('div', 'command-center-agent-row');
+        const left = makeEl('div', 'command-center-agent-main');
+        left.appendChild(makeEl('span', `dot ${variant === 'emerald' ? 'dot-emerald' : variant === 'crimson' ? 'dot-crimson' : variant === 'amber' ? 'dot-amber' : 'dot-cobalt'}`));
+        left.appendChild(makeEl('strong', 'mono', String(agent.agent_id || agent.id || agent.name || 'Agent').slice(0, 34)));
+        left.appendChild(makeEl('span', 'command-center-agent-role', String(agent.role || agent.role_kind || (agent.op_slug ? '单题 Agent' : 'Agent'))));
+        row.appendChild(left);
+        const right = makeEl('div', 'command-center-agent-meta');
+        right.appendChild(makeBadge(label, variant));
+        const op = agent.op_slug || agent.opSlug;
+        if (op) right.appendChild(makeEl('span', 'mono panel-subtitle', String(op)));
+        row.appendChild(right);
+        const currentTask = focusedTasks.find((task) => task.id === agent.current_task_id);
+        if (currentTask) row.appendChild(makeEl('div', 'command-center-agent-note', `当前任务 ${currentTask.title}`));
+        if (agent.last_heartbeat_at) row.appendChild(makeEl('span', 'command-center-agent-note', `心跳 ${fmtRelativeAge(agent.last_heartbeat_at)}`));
+        const note = agent.blocked_reason || agent.last_report || agent.current_task || agent.progress_note;
+        if (note) row.appendChild(makeEl('div', 'command-center-agent-note', String(note).slice(0, 110)));
+        agentList?.appendChild(row);
+      }
+    }
+
+    const taskList = byId('cc-task-list');
+    clearChildren(taskList);
+    if (focusedTasks.length === 0) {
+      taskList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无任务状态' : '等待任务接口'));
+    } else {
+      for (const task of focusedTasks.slice(0, 6)) {
+        const status = String(task.status || 'proposed').toLowerCase();
+        const [label, variant] = taskStatusMeta(status);
+        const row = makeEl('div', 'command-center-task-row');
+        const head = makeEl('div', 'command-center-task-head');
+        head.appendChild(makeEl('strong', '', String(task.title || task.goal || '未命名任务').slice(0, 80)));
+        head.appendChild(makeBadge(label, variant));
+        row.appendChild(head);
+        const op = task.op_slug || task.opSlug;
+        const meta = [op, task.target_agent_id || task.owner_agent_id || task.target_agent, task.started_at || task.updated_at || task.created_at].filter(Boolean);
+        if (meta.length) row.appendChild(makeEl('div', 'command-center-task-meta mono', meta.join(' · ')));
+        const note = task.result?.failure_reason || task.result?.summary;
+        if (note) row.appendChild(makeEl('div', 'command-center-task-meta', String(note).slice(0, 160)));
+        taskList?.appendChild(row);
+      }
+    }
+
+    const eventList = byId('cc-event-list');
+    clearChildren(eventList);
+    if (focusedEvents.length === 0) {
+      eventList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无结构化事件' : '等待事件接口'));
+    } else {
+      for (const event of focusedEvents.slice(0, 8)) {
+        const row = makeEl('div', 'command-center-event-row');
+        row.appendChild(makeEl('span', 'command-center-event-dot'));
+        const body = makeEl('div', 'command-center-event-body');
+        body.appendChild(makeEl('strong', '', String(event.summary || event.title || event.kind || '状态更新').slice(0, 100)));
+        const meta = [event.op_slug || event.opSlug, event.actor_name || event.actor, event.created_at || event.at].filter(Boolean);
+        if (meta.length) body.appendChild(makeEl('span', 'command-center-event-meta mono', meta.join(' · ')));
+        row.appendChild(body);
+        eventList?.appendChild(row);
+      }
+    }
+  }
+
   function opArchetype(slug) {
     const cached = hState.dossierCache.get(slug);
     if (cached?.archetype) return cached.archetype;
@@ -240,10 +795,21 @@ export function initCommanderModule(ctx) {
     return DEFAULT_OP_ARCH[slug] || 'MEMORY_BOUND';
   }
 
-  function populateOpSelect(selectEl, preferred = '', fallback = '03-ctclossv2') {
+  function populateOpSelect(
+    selectEl,
+    preferred = '',
+    fallback = '03-ctclossv2',
+    includeGlobal = false
+  ) {
     if (!selectEl) return;
-    const prev = preferred || selectEl.value || fallback;
+    const prev = includeGlobal && preferred === '' ? '' : preferred || selectEl.value || fallback;
     clearChildren(selectEl);
+    if (includeGlobal) {
+      const all = document.createElement('option');
+      all.value = '';
+      all.textContent = '全局 10 题';
+      selectEl.appendChild(all);
+    }
     for (const slug of getOpSlugs()) {
       const opt = document.createElement('option');
       opt.value = slug;
@@ -252,6 +818,8 @@ export function initCommanderModule(ctx) {
     }
     if (prev && Array.from(selectEl.options).some((o) => o.value === prev)) {
       selectEl.value = prev;
+    } else if (includeGlobal && !preferred) {
+      selectEl.value = '';
     }
   }
 
@@ -263,13 +831,13 @@ export function initCommanderModule(ctx) {
     const callBtn = document.querySelector('[data-composer-mode="call"]');
     const dirBtn = document.querySelector('[data-composer-mode="directive"]');
     const factBtn = document.querySelector('[data-composer-mode="fact"]');
-    if (callBtn) callBtn.hidden = !isCap;
+    if (callBtn) callBtn.hidden = !canWrite;
     if (dirBtn) dirBtn.hidden = !isCap;
     if (factBtn) factBtn.hidden = !canWrite;
     const composer = byId('harness-composer');
     if (composer) composer.hidden = !canWrite;
-    if (!isCap && (hState.composerMode === 'call' || hState.composerMode === 'directive')) {
-      setComposerMode('fact');
+    if (!isCap && hState.composerMode === 'directive') {
+      setComposerMode('call');
     }
 
     const captainForms = [
@@ -437,17 +1005,29 @@ export function initCommanderModule(ctx) {
   }
 
   function selectOp(slug) {
+    if (slug !== hState.selectedOp) {
+      hState.commandFocusRevision += 1;
+      hState.activeThreadId = null;
+      hState.activeThread = null;
+      stopDialoguePolling();
+    }
     hState.selectedOp = slug;
     renderRail();
+    renderCommandCenter();
     renderStageHeader();
     renderStream();
     renderProbes();
     renderInspector();
     const targetOp = activeOpOrDefault();
-    if (byId('harness-composer-op')) byId('harness-composer-op').value = targetOp;
+    if (byId('harness-composer-op')) byId('harness-composer-op').value = slug;
     if (byId('cmd-probe-rec-op')) byId('cmd-probe-rec-op').value = targetOp;
     if (byId('cmd-dossier-op')) byId('cmd-dossier-op').value = targetOp;
     loadDossier(targetOp);
+    // Refresh the focused-op snapshot without blocking the existing workbench.
+    loadCommandCenterState();
+    ensureCommandThread(slug).catch((err) => {
+      if (slug === activeDialogueFocus()) showToast(`切换总指挥线程失败：${err.message}`, 'error');
+    });
   }
 
   function renderStageHeader() {
@@ -456,10 +1036,10 @@ export function initCommanderModule(ctx) {
     if (hState.selectedOp) {
       const arch = opArchetype(hState.selectedOp);
       if (titleEl) titleEl.textContent = hState.selectedOp;
-      if (subEl) subEl.textContent = ARCHETYPE_LABEL[arch] || arch;
+      if (subEl) subEl.textContent = `${ARCHETYPE_LABEL[arch] || arch} · 当前请求仅限本题`;
     } else {
       if (titleEl) titleEl.textContent = '全局指挥线程 · 10 题总览';
-      if (subEl) subEl.textContent = '从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案';
+      if (subEl) subEl.textContent = '从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案。全局模式允许比较题目，但不会自动改派你的任务';
     }
   }
 
@@ -510,16 +1090,16 @@ export function initCommanderModule(ctx) {
 
     if (textInput) {
       if (mode === 'call') {
-        textInput.placeholder = '输入给总指挥的补充聚焦问题（可留空直接按本题 2KB 客观战报诊断），⌘+Enter 发送...';
+        textInput.placeholder = '输入想问总指挥的问题，可用 ⌘+Enter 发送';
       } else if (mode === 'directive') {
-        textInput.placeholder = '具体要求 / 禁止改动的约束 / 证伪门槛（下发后立即注入全队 Agent MCP）...';
+        textInput.placeholder = '写明执行要求、约束和验收条件。需要审批的指令将先生成预览';
       } else {
         textInput.placeholder = '写下本发探针确认的客观事实（如：隐藏集含 T=512 N=64；同版波动 ±1.6 分），全队永久共享...';
       }
     }
     if (sendBtn) {
       sendBtn.textContent =
-        mode === 'call' ? '呼叫总指挥' : mode === 'directive' ? '下发强制指令' : '沉淀共享事实';
+        mode === 'call' ? '发送问题' : mode === 'directive' ? '提交指令请求' : '沉淀共享事实';
     }
   }
 
@@ -539,9 +1119,93 @@ export function initCommanderModule(ctx) {
       if (!filterOp) return true;
       return (a.op_slug || a.payload?.op_slug) === filterOp;
     });
+    const activeThread = hState.activeThread;
+    const dialogueMessages = Array.isArray(activeThread?.messages)
+      && activeThread.id === hState.activeThreadId
+      && (activeThread?.focus_op_slug || '') === filterOp
+      ? activeThread.messages
+      : [];
+    const currentTasks = new Map(
+      (selectedCommandSnapshot()?.tasks || hState.commandCenter.tasks || []).map((task) => [task.id, task])
+    );
+    const mirroredDirectiveIds = new Set();
+
+    // The human-facing commander thread is rendered before the legacy ticket
+    // stream so the latest question and its structured preview stay visible.
+    for (const message of dialogueMessages) {
+      const row = makeEl(
+        'div',
+        `harness-stream-row command-dialogue-row ${message.role === 'user' ? 'is-user' : 'is-assistant'}`
+      );
+      const head = makeEl('div', 'harness-row-head');
+      const left = makeEl('div', 'op-tags-row');
+      left.appendChild(makeBadge(message.role === 'user' ? '你' : '总指挥', message.role === 'user' ? 'neutral' : 'cobalt'));
+      if (message.focus_op_slug) left.appendChild(makeBadge(message.focus_op_slug, 'cobalt', true));
+      const stateKey = String(message.processing_status || 'completed').toLowerCase();
+      const stateMap = {
+        queued: ['排队中', 'amber'],
+        running: ['执行中', 'cobalt'],
+        completed: ['已完成', 'emerald'],
+        failed: ['失败', 'crimson'],
+        cancelled: ['已取消', 'neutral'],
+      };
+      const [msgLabel, msgVariant] = stateMap[stateKey] || ['处理中', 'neutral'];
+      left.appendChild(makeBadge(msgLabel, msgVariant));
+      head.appendChild(left);
+      head.appendChild(makeEl('span', 'panel-subtitle mono', fmtRelativeAge(message.created_at)));
+      row.appendChild(head);
+      row.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
+      if (message.error_message) {
+        row.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
+      }
+      const response = message.response && typeof message.response === 'object' ? message.response : {};
+      if (message.role === 'assistant' && response.decision) {
+        row.appendChild(makeEl('div', 'command-dialogue-decision', `当前判断：${String(response.decision).slice(0, 1200)}`));
+      }
+      const answer = message.role === 'assistant' ? response : {};
+      const previews = Array.isArray(answer.task_previews) ? answer.task_previews : [];
+      const taskItems = Array.isArray(answer.created_tasks) && answer.created_tasks.length
+        ? answer.created_tasks.map((task) => {
+          const live = currentTasks.get(task.id);
+          const preview = previews.find((item) =>
+            item.op_slug === task.op_slug && item.task_kind === task.task_kind && item.title === task.title
+          );
+          const isLiveNewer = live?.op_slug === task.op_slug
+            && Date.parse(live.updated_at || '') >= Date.parse(task.updated_at || '');
+          return { ...preview, ...task, ...(isLiveNewer ? live : {}) };
+        })
+        : previews;
+      if (taskItems.length) {
+        const previewBox = makeEl('div', 'command-dialogue-preview-box');
+        previewBox.appendChild(makeEl('div', 'command-dialogue-preview-title', '结构化任务预览'));
+        for (const task of taskItems) {
+          if (filterOp && task.op_slug !== filterOp) continue;
+          if (task.result?.legacy_directive_id) mirroredDirectiveIds.add(task.result.legacy_directive_id);
+          previewBox.appendChild(renderDialogueTask(task, message.id));
+        }
+        row.appendChild(previewBox);
+      }
+      const directives = Array.isArray(answer.directive_previews) ? answer.directive_previews : [];
+      if (directives.length) {
+        const directiveBox = makeEl('div', 'command-dialogue-preview-box');
+        directiveBox.appendChild(makeEl('div', 'command-dialogue-preview-title', '指令预览'));
+        for (const directive of directives) {
+          if (filterOp && directive.op_slug !== filterOp) continue;
+          const item = makeEl('div', 'command-dialogue-directive');
+          item.appendChild(makeEl('strong', '', String(directive.title || directive.kind || '指令').slice(0, 120)));
+          item.appendChild(makeEl('span', 'command-dialogue-task-meta', String(directive.body || '').slice(0, 500)));
+          directiveBox.appendChild(item);
+        }
+        row.appendChild(directiveBox);
+      }
+      for (const rejection of answer.rejected_items || []) {
+        row.appendChild(makeEl('div', 'command-dialogue-error', rejection.message || '预览未通过校验'));
+      }
+      streamBox?.appendChild(row);
+    }
 
     // 1. Pinned Inline Approval Gateways (pending_approval directives)
-    const pendingDirs = dirs.filter((d) => d.status === 'pending_approval');
+    const pendingDirs = dirs.filter((d) => d.status === 'pending_approval' && !mirroredDirectiveIds.has(d.id));
     if (gateBox) gateBox.hidden = pendingDirs.length === 0;
     for (const d of pendingDirs) {
       const gate = makeEl('div', 'harness-gate');
@@ -599,7 +1263,7 @@ export function initCommanderModule(ctx) {
       ...acts.map((a) => ({ kind: 'interaction', ts: a.created_at || '', item: a })),
     ].sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
 
-    if (events.length === 0) {
+    if (events.length === 0 && dialogueMessages.length === 0) {
       const emptyMsg = state.isCaptain
         ? filterOp
           ? `${filterOp} 当前暂无督察工单或指挥指令，可在下方指令框直接呼叫总指挥或下发强制指令。`
@@ -1403,7 +2067,9 @@ export function initCommanderModule(ctx) {
 
   async function loadCommanderTab({ refreshDossier = true } = {}) {
     applyRoleVisibility();
-    populateOpSelect(byId('harness-composer-op'), hState.selectedOp);
+    // Reconnect after a previous SSE failure while the tab was hidden.
+    startCommandCenterSse();
+    populateOpSelect(byId('harness-composer-op'), hState.selectedOp, '03-ctclossv2', true);
     populateOpSelect(byId('cmd-probe-rec-op'), hState.selectedOp);
     populateOpSelect(byId('cmd-dossier-op'), hState.selectedOp);
     const targetOp = hState.selectedOp || byId('cmd-dossier-op')?.value || activeOpOrDefault();
@@ -1423,6 +2089,14 @@ export function initCommanderModule(ctx) {
         apiFetch('/api/v1/commander/overview'),
         apiFetch('/api/v1/probes'),
       ]);
+      // Command-center status is additive. A missing endpoint must not prevent
+      // the legacy commander and probe ledger from loading.
+      await loadCommandCenterState();
+      try {
+        await ensureCommandThread();
+      } catch (_err) {
+        // A read-only user or an unapplied migration can still use the legacy stream.
+      }
       hState.providers = overview.providers || [];
       hState.profiles = overview.profiles || [];
       hState.templates = overview.templates || [];
@@ -1442,6 +2116,7 @@ export function initCommanderModule(ctx) {
       }
 
       renderTopBar();
+      renderCommandCenter();
       renderRail();
       renderStageHeader();
       renderStream();
@@ -1490,7 +2165,13 @@ export function initCommanderModule(ctx) {
     btn.addEventListener('click', () => setComposerMode(btn.dataset.composerMode));
   });
 
+  byId('harness-composer-op')?.addEventListener('change', (event) => {
+    const nextOp = event.target.value || '';
+    if (nextOp !== hState.selectedOp) selectOp(nextOp);
+  });
+
   byId('btn-refresh-commander')?.addEventListener('click', () => loadCommanderTab());
+  byId('cc-clear-focus')?.addEventListener('click', () => selectOp(''));
   byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
   byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
 
@@ -1510,20 +2191,32 @@ export function initCommanderModule(ctx) {
   // Bottom Codex Composer submit (+ Cmd/Ctrl+Enter shortcut)
   async function submitComposer() {
     if (hState.composerBusy || !isContributorOrAbove() || byId('harness-composer')?.hidden) return;
-    if (!state.isCaptain && hState.composerMode !== 'fact') return;
-    const op_slug = byId('harness-composer-op')?.value || activeOpOrDefault();
+    if (!state.isCaptain && hState.composerMode === 'directive') return;
+    const composerOp = byId('harness-composer-op')?.value || '';
+    const focusOp = hState.selectedOp || composerOp || '';
     const textVal = (byId('harness-comp-text')?.value || '').trim();
     const sendBtn = byId('harness-comp-send');
     hState.composerBusy = true;
     if (sendBtn) sendBtn.disabled = true;
     try {
       if (hState.composerMode === 'call') {
-        await apiFetch('/api/v1/commander/tickets/manual', {
+        const thread = await ensureCommandThread(focusOp);
+        const message = await apiFetch(
+          `/api/v1/command-center/threads/${encodeURIComponent(thread.id)}/messages`,
+          {
           method: 'POST',
-          body: JSON.stringify({ op_slug, note: textVal }),
-        });
+            body: JSON.stringify({
+              content: textVal || '请读取当前客观战报，给出本题下一步判断。',
+              intent: 'ask_status',
+              request_command: false,
+              focus_op_slug: focusOp || null,
+            }),
+          }
+        );
         if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
-        showToast(`总指挥已完成 ${op_slug} 诊断`, 'success');
+        showToast('问题已提交，总指挥正在处理', 'success');
+        await loadCommandThread(thread.id);
+        startDialoguePolling(thread.id, message.id);
       } else if (hState.composerMode === 'directive') {
         const title = (byId('harness-comp-title')?.value || '').trim();
         const directive_kind = byId('harness-comp-dir-kind')?.value || 'REDIRECT';
@@ -1531,13 +2224,29 @@ export function initCommanderModule(ctx) {
           showToast('请填写指令标题', 'warn');
           return;
         }
-        await apiFetch('/api/v1/commander/directives', {
+        const thread = await ensureCommandThread(focusOp);
+        const commandText = [
+          `人工指令类型：${directive_kind}`,
+          `指令标题：${title}`,
+          `指令要求：${textVal || '请根据当前题目战报给出可执行方案。'}`,
+        ].join('\n');
+        const message = await apiFetch(
+          `/api/v1/command-center/threads/${encodeURIComponent(thread.id)}/messages`,
+          {
           method: 'POST',
-          body: JSON.stringify({ op_slug, directive_kind, title, body: textVal, risk_level: 'low' }),
-        });
+            body: JSON.stringify({
+              content: commandText,
+              intent: 'preview_command',
+              request_command: true,
+              focus_op_slug: focusOp || null,
+            }),
+          }
+        );
         if (byId('harness-comp-title')) byId('harness-comp-title').value = '';
         if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
-        showToast(`已向 ${op_slug} 下发强制指令（立即注入全队 MCP）`, 'success');
+        showToast('指令已提交，等待总指挥生成预览', 'success');
+        await loadCommandThread(thread.id);
+        startDialoguePolling(thread.id, message.id);
       } else {
         const category = byId('harness-comp-fact-cat')?.value || 'hidden_score';
         const target_signature = (byId('harness-comp-fact-sig')?.value || '').trim();
@@ -1547,11 +2256,11 @@ export function initCommanderModule(ctx) {
         }
         await apiFetch('/api/v1/probes/facts', {
           method: 'POST',
-          body: JSON.stringify({ op_slug, category, target_signature, fact_text: textVal, status: 'verified' }),
+          body: JSON.stringify({ op_slug: focusOp || activeOpOrDefault(), category, target_signature, fact_text: textVal, status: 'verified' }),
         });
         if (byId('harness-comp-fact-sig')) byId('harness-comp-fact-sig').value = '';
         if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
-        showToast(`已沉淀 ${op_slug} 共享探针事实`, 'success');
+        showToast(`已沉淀 ${focusOp || activeOpOrDefault()} 共享探针事实`, 'success');
       }
       await loadCommanderTab({ refreshDossier: false });
     } catch (err) {
@@ -1884,5 +2593,12 @@ export function initCommanderModule(ctx) {
   });
 
   setComposerMode('call');
+  startCommandCenterSse();
+  // Keep the observability strip fresh even when no SSE event is emitted. This
+  // only reloads command-center state and leaves the slower legacy workbench
+  // queries untouched.
+  hState.commandCenterRefreshTimer = window.setInterval(() => {
+    refreshCommandCenterFromEvent();
+  }, 15000);
   return { loadCommanderTab };
 }

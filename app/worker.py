@@ -1,6 +1,7 @@
 import argparse
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from uuid import UUID, uuid4
 
@@ -403,6 +404,47 @@ def run_platform_maintenance(
     return summary
 
 
+def process_one_command_center_message(engine) -> bool:
+    """Consume one human commander dialogue message outside the API request path."""
+    from app.platform.command_center.executor import (
+        process_one_command_center_message as process,
+    )
+
+    return process(engine)
+
+
+def process_one_command_center_task(engine) -> bool:
+    """Dispatch one approved Command Center task outside the API request path."""
+    from app.platform.command_center.dispatcher import (
+        dispatch_one_command_center_task,
+    )
+
+    return dispatch_one_command_center_task(engine)
+
+
+def process_one_supervisor_cycle(engine) -> bool:
+    """Run one bounded per-op supervisor cycle outside governance maintenance."""
+    from app.platform.command_center.supervisor import (
+        process_one_supervisor_cycle as process,
+    )
+
+    return process(engine)
+
+
+def _run_commander_scan(engine) -> None:
+    """Run legacy anomaly decisions independently of the deterministic cycles."""
+    from app.platform import commander
+
+    with Session(engine) as session:
+        space_ids = list(session.scalars(select(Space.id)))
+    for space_id in space_ids:
+        try:
+            with Session(engine, expire_on_commit=False) as session:
+                commander.run_commander_maintenance(session, space_id)
+        except Exception:
+            logger.exception("Commander maintenance failed for space %s", space_id)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Process durable knowledge governance jobs"
@@ -424,13 +466,45 @@ def main() -> None:
     last_board_sync: float | None = None
     last_skill_evolve: float | None = None
     last_commander_scan: float | None = None
+    model_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="commander")
+    dialogue = None
+    scan = None
     try:
         while True:
-            processed = process_one(
-                engine,
-                publish=args.publish,
-                auto_verify_evidence=args.auto_verify_evidence,
-            )
+            try:
+                processed = process_one(
+                    engine,
+                    publish=args.publish,
+                    auto_verify_evidence=args.auto_verify_evidence,
+                )
+            except Exception:
+                logger.exception("Knowledge governance worker cycle failed")
+                processed = False
+            command_center_processed = False
+            try:
+                if args.once:
+                    command_center_processed = process_one_command_center_message(
+                        engine
+                    )
+                elif dialogue is None or dialogue.done():
+                    previous = dialogue
+                    dialogue = model_workers.submit(
+                        process_one_command_center_message, engine
+                    )
+                    if previous is not None:
+                        command_center_processed = previous.result()
+            except Exception:
+                logger.exception("Command-center worker cycle failed")
+            try:
+                command_center_task_processed = process_one_command_center_task(engine)
+            except Exception:
+                logger.exception("Command-center task dispatch cycle failed")
+                command_center_task_processed = False
+            try:
+                supervisor_processed = process_one_supervisor_cycle(engine)
+            except Exception:
+                logger.exception("Supervisor worker cycle failed")
+                supervisor_processed = False
             now = time.monotonic()
             should_sync_board = (
                 args.once
@@ -447,23 +521,43 @@ def main() -> None:
                 or last_commander_scan is None
                 or (now - last_commander_scan) >= COMMANDER_SCAN_INTERVAL_SEC
             )
+            if (
+                not args.once
+                and should_scan_commander
+                and (scan is None or scan.done())
+            ):
+                previous_scan = scan
+                scan = model_workers.submit(_run_commander_scan, engine)
+                last_commander_scan = now
+                if previous_scan is not None:
+                    try:
+                        previous_scan.result()
+                    except Exception:
+                        logger.exception("Commander scan failed")
             run_platform_maintenance(
                 engine,
                 sync_board=should_sync_board,
                 evolve_skills_flag=should_evolve_skills,
-                scan_commander=should_scan_commander,
+                scan_commander=args.once,
             )
+            if (
+                command_center_processed
+                or command_center_task_processed
+                or supervisor_processed
+            ):
+                # The worker loop reports this through normal logging and then
+                # immediately checks for another queued dialogue message.
+                processed = True
             if should_sync_board:
                 last_board_sync = now
             if should_evolve_skills:
                 last_skill_evolve = now
-            if should_scan_commander:
-                last_commander_scan = now
             if args.once:
                 return
             if not processed:
                 time.sleep(2)
     finally:
+        model_workers.shutdown(wait=True, cancel_futures=True)
         engine.dispose()
 
 

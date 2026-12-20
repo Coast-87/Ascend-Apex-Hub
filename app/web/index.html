@@ -812,6 +812,76 @@
             </div>
           </div>
 
+          <!-- Command Center observability strip. This is intentionally separate from
+               the historical ticket stream so operators can see live work state at a glance. -->
+          <section class="command-center-observability" aria-label="总指挥工作状态">
+            <div class="command-center-status-card">
+              <div class="command-center-card-head">
+                <div>
+                  <div class="command-center-eyebrow">COMMAND CENTER · LIVE</div>
+                  <h2 class="command-center-card-title">总指挥督战状态</h2>
+                </div>
+                <span class="badge badge-amber" id="cc-status-pill">加载中</span>
+              </div>
+              <div class="command-center-status-grid">
+                <div class="command-center-stat">
+                  <span class="command-center-stat-label">当前焦点</span>
+                  <strong class="mono" id="cc-focus-op">全局 10 题</strong>
+                </div>
+                <div class="command-center-stat">
+                  <span class="command-center-stat-label">当前决策</span>
+                  <strong id="cc-current-decision">正在读取战局</strong>
+                </div>
+                <div class="command-center-stat">
+                  <span class="command-center-stat-label">活跃 Agent</span>
+                  <strong class="mono num" id="cc-agent-count">0</strong>
+                </div>
+                <div class="command-center-stat">
+                  <span class="command-center-stat-label">进行中任务</span>
+                  <strong class="mono num" id="cc-task-count">0</strong>
+                </div>
+              </div>
+              <div class="command-center-lock-row" id="cc-focus-lock" hidden>
+                <span class="dot dot-cobalt" aria-hidden="true"></span>
+                <span>单题焦点已锁定，当前请求只允许在本题范围内执行</span>
+                <button class="btn btn-ghost btn-xs" id="cc-clear-focus" type="button">解除锁定</button>
+              </div>
+            </div>
+
+            <div class="command-center-mini-card">
+              <div class="command-center-card-head">
+                <h3 class="command-center-card-title">10 题战局状态</h3>
+                <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
+              </div>
+              <div class="command-center-op-grid" id="cc-op-grid">
+                <div class="empty-state">正在读取题目状态...</div>
+              </div>
+            </div>
+
+            <div class="command-center-mini-card">
+              <div class="command-center-card-head">
+                <h3 class="command-center-card-title">Agent 与任务</h3>
+                <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
+              </div>
+              <div class="command-center-agent-list" id="cc-agent-list">
+                <div class="empty-state">正在读取 Agent 状态...</div>
+              </div>
+              <div class="command-center-task-list" id="cc-task-list">
+                <div class="empty-state">暂无任务状态</div>
+              </div>
+            </div>
+
+            <div class="command-center-mini-card command-center-events-card">
+              <div class="command-center-card-head">
+                <h3 class="command-center-card-title">最近事件</h3>
+                <span class="panel-subtitle mono" id="cc-event-summary">0 条</span>
+              </div>
+              <div class="command-center-event-list" id="cc-event-list">
+                <div class="empty-state">暂无结构化事件</div>
+              </div>
+            </div>
+          </section>
+
           <!-- 3-Pane Workbench Grid -->
           <div class="harness-grid">
             <!-- Pane 1: Left Operator Thread Rail -->
@@ -849,7 +919,7 @@
                   <div class="harness-composer-bar">
                     <div class="harness-composer-modes" role="group" aria-label="发送模式">
                       <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">呼叫 AI 总指挥</button>
-                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">下发人工指令</button>
+                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">请求下发指令</button>
                       <button class="harness-mode-btn" data-composer-mode="fact" type="button">沉淀探针事实</button>
                     </div>
                     <select class="form-select form-input-sm mono harness-comp-op" id="harness-composer-op" aria-label="目标题目"></select>
@@ -867,7 +937,7 @@
                       <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
                       <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
                     </select>
-                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="人工指令标题（最高优先级，立即生效）">
+                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
                   </div>
 
                   <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
@@ -883,7 +953,7 @@
 
                   <div class="harness-composer-input-row">
                     <textarea class="form-textarea harness-comp-textarea" id="harness-comp-text" rows="2" placeholder="输入给总指挥的补充聚焦问题（⌘+Enter 发送）..."></textarea>
-                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">呼叫总指挥</button>
+                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">发送问题</button>
                   </div>
                 </form>
               </div>

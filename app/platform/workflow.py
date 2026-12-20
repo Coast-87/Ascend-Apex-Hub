@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
 import statistics
@@ -27,6 +29,7 @@ from app.platform.models import (
     OpConfig,
     OpSnapshot,
     OpState,
+    ProbeRecord,
     SkillRelease,
 )
 from app.platform.ranking import (
@@ -81,6 +84,63 @@ def _next_snapshot_rev(session: Session, space_id: UUID, op_slug: str) -> int:
         )
     )
     return 0 if max_rev is None else int(max_rev) + 1
+
+
+def _candidate_request_fingerprint(
+    *,
+    task_id: UUID,
+    base_rev: int,
+    diff_patch: str,
+    hypothesis: str,
+    strategy_tag: str,
+    tarball_bytes: bytes | None,
+    probe_id: UUID | None,
+    target_signature: str,
+    applied_rule_ids: list[str] | None = None,
+) -> str:
+    payload = {
+        "task_id": str(task_id),
+        "base_rev": int(base_rev),
+        "diff_patch": diff_patch,
+        "hypothesis": hypothesis,
+        "strategy_tag": strategy_tag,
+        "tarball_sha256": hashlib.sha256(tarball_bytes).hexdigest()
+        if tarball_bytes is not None
+        else None,
+        "probe_id": str(probe_id) if probe_id is not None else None,
+        "target_signature": target_signature,
+        "applied_rule_ids": applied_rule_ids or [],
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _replayed_candidate_response(
+    session: Session, run: ExperimentRun
+) -> dict[str, Any]:
+    snap = (
+        session.get(OpSnapshot, run.snapshot_id)
+        if run.snapshot_id is not None
+        else None
+    )
+    job = session.scalar(
+        select(EvalJob)
+        .where(EvalJob.space_id == run.space_id, EvalJob.run_id == run.id)
+        .order_by(EvalJob.created_at.asc())
+        .limit(1)
+    )
+    return {
+        "run_id": str(run.id),
+        "op_slug": run.op_slug,
+        "eval_job_id": str(job.id) if job is not None else None,
+        "snapshot_id": str(snap.id) if snap is not None else None,
+        "snapshot_rev": snap.rev if snap is not None else None,
+        "decision": run.decision,
+        "next_action": run.next_action,
+        "base_rev": run.base_rev,
+        "idempotent": True,
+    }
 
 
 def _load_skill_overlay_and_version(
@@ -1504,20 +1564,17 @@ def _halt_response(op_state: OpState) -> dict[str, Any]:
 def _select_unleased_open_bucket(
     session: Session, space_id: UUID, op_slug: str
 ) -> OpBucket | None:
-    leased_subq = select(BucketLease.bucket_id).where(
-        BucketLease.space_id == space_id,
-        BucketLease.op_slug == op_slug,
-    )
+    # Read and sort without holding every candidate row.  Lock one candidate at a
+    # time in priority order, then re-check its status and lease after the lock.
+    # This preserves the routing order while allowing concurrent claimers to fall
+    # through to another free bucket instead of returning a false empty result.
     candidates = list(
         session.scalars(
-            select(OpBucket)
-            .where(
+            select(OpBucket).where(
                 OpBucket.space_id == space_id,
                 OpBucket.op_slug == op_slug,
                 OpBucket.status == "OPEN",
-                ~OpBucket.id.in_(leased_subq),
             )
-            .with_for_update(skip_locked=True)
         ).all()
     )
     if not candidates:
@@ -1534,7 +1591,28 @@ def _select_unleased_open_bucket(
             b.bucket_key,
         )
     )
-    return candidates[0]
+    for candidate in candidates:
+        locked = session.scalar(
+            select(OpBucket)
+            .where(
+                OpBucket.space_id == space_id,
+                OpBucket.id == candidate.id,
+                OpBucket.status == "OPEN",
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if locked is None:
+            continue
+        lease = session.scalar(
+            select(BucketLease).where(
+                BucketLease.space_id == space_id,
+                BucketLease.bucket_id == locked.id,
+            )
+        )
+        if lease is not None and lease.expires_at > _utcnow():
+            continue
+        return locked
+    return None
 
 
 def claim_task(
@@ -2191,8 +2269,58 @@ def submit_candidate(
     applied_rule_ids: list[str] | None = None,
     probe_id: UUID | None = None,
     target_signature: str = "",
+    request_id: str | None = None,
+    experiment_key: str | None = None,
+    force_retest: bool = False,
 ) -> dict[str, Any]:
     """Validate diff, enforce CAS base_rev + strategy blacklist, persist snapshot, and queue EvalJob."""
+    clean_request_id = (request_id or "").strip()[:160]
+    input_fingerprint = _candidate_request_fingerprint(
+        task_id=task_id,
+        base_rev=base_rev,
+        diff_patch=diff_patch,
+        hypothesis=hypothesis,
+        strategy_tag=strategy_tag,
+        tarball_bytes=tarball_bytes,
+        probe_id=probe_id,
+        target_signature=target_signature,
+        applied_rule_ids=applied_rule_ids,
+    )
+    clean_experiment_key = (experiment_key or "").strip()[:160] or input_fingerprint
+    request_fingerprint = f"{input_fingerprint}:{clean_experiment_key}:{force_retest}"
+    request_meta_path = ExperimentRun.pmu_summary_json["_request"]
+    if clean_request_id:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"candidate-request:{space_id}:{clean_request_id}"},
+        )
+        prior = session.scalar(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                request_meta_path["requests"].has_key(clean_request_id),
+            )
+            .limit(1)
+        )
+        if prior is not None:
+            saved_fingerprint = prior.pmu_summary_json["_request"]["requests"][
+                clean_request_id
+            ]
+            if saved_fingerprint != request_fingerprint:
+                raise ApiError(
+                    409,
+                    "IDEMPOTENCY_KEY_REUSED",
+                    "request_id 已用于不同的候选内容",
+                )
+            return _replayed_candidate_response(session, prior)
+
+    request_meta: dict[str, Any] = {
+        "experiment_key": clean_experiment_key,
+        "input_fingerprint": input_fingerprint,
+    }
+    if clean_request_id:
+        request_meta["requests"] = {clean_request_id: request_fingerprint}
+
     ok, reason = validate_unified_diff(diff_patch)
     if not ok:
         raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
@@ -2302,6 +2430,7 @@ def submit_candidate(
             decision="needs_rebase",
             next_action="needs_rebase",
             fail_reason=f"Stale base_rev {base_rev} != current {op_state.base_rev}",
+            pmu_summary_json={"_request": request_meta},
         )
         session.add(stale_run)
         session.flush()
@@ -2348,6 +2477,87 @@ def submit_candidate(
                     ),
                 )
 
+    if not force_retest:
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {
+                "lock_key": (
+                    f"candidate-experiment:{space_id}:{bucket.id}:{clean_experiment_key}"
+                )
+            },
+        )
+        for prior in session.scalars(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.bucket_id == bucket.id,
+                ExperimentRun.base_rev == base_rev,
+                request_meta_path["experiment_key"].astext == clean_experiment_key,
+                request_meta_path["input_fingerprint"].astext == input_fingerprint,
+                or_(
+                    ExperimentRun.decision.in_(
+                        ("queued_eval", "running", "queued_probe", "queued_main")
+                    ),
+                    select(EvalJob.id)
+                    .where(
+                        EvalJob.space_id == space_id,
+                        EvalJob.run_id == ExperimentRun.id,
+                        EvalJob.status.in_(("queued", "running")),
+                    )
+                    .exists(),
+                ),
+            )
+            .order_by(ExperimentRun.created_at.desc())
+        ).all():
+            prior_meta = (prior.pmu_summary_json or {}).get("_request")
+            if (
+                isinstance(prior_meta, dict)
+                and prior_meta.get("experiment_key") == clean_experiment_key
+            ):
+                if clean_request_id:
+                    prior.pmu_summary_json = {
+                        **prior.pmu_summary_json,
+                        "_request": {
+                            **prior_meta,
+                            "requests": {
+                                **prior_meta.get("requests", {}),
+                                clean_request_id: request_fingerprint,
+                            },
+                        },
+                    }
+                response = _replayed_candidate_response(session, prior)
+                response["merged"] = True
+                response["message"] = "相同实验已在途，已合并到现有运行"
+                return response
+
+    probe_link: dict[str, Any] = {}
+    if probe_id is not None:
+        from app.platform.probes import normalize_signature
+
+        probe = session.scalar(
+            select(ProbeRecord).where(
+                ProbeRecord.space_id == space_id,
+                ProbeRecord.id == probe_id,
+                ProbeRecord.op_slug == bucket.op_slug,
+            )
+        )
+        if probe is None:
+            raise ApiError(404, "PROBE_NOT_FOUND", "该算子下找不到指定的探针预约")
+        if probe.status not in {"reserved", "running"}:
+            raise ApiError(409, "PROBE_ALREADY_FINALIZED", "探针预约已终结")
+        if (
+            target_signature.strip()
+            and normalize_signature(probe.probe_kind, target_signature)
+            != probe.target_signature
+        ):
+            raise ApiError(409, "PROBE_SIGNATURE_MISMATCH", "探针预约与目标签名不匹配")
+        probe_link = {
+            "probe_id": str(probe.id),
+            "target_signature": probe.target_signature,
+        }
+    elif target_signature.strip():
+        probe_link = {"target_signature": target_signature.strip()[:160]}
+
     next_rev = _next_snapshot_rev(session, space_id, bucket.op_slug)
     store = SnapshotStore()
     archive_path, archive_sha256 = store.save_snapshot(
@@ -2372,12 +2582,9 @@ def submit_candidate(
     session.add(snap)
     session.flush()
 
-    initial_pmu: dict[str, Any] = {}
-    if probe_id is not None or (target_signature or "").strip():
-        initial_pmu["_probe_link"] = {
-            "probe_id": str(probe_id) if probe_id is not None else None,
-            "target_signature": (target_signature or "").strip()[:160],
-        }
+    initial_pmu: dict[str, Any] = {"_request": request_meta}
+    if probe_link:
+        initial_pmu["_probe_link"] = probe_link
     run = ExperimentRun(
         space_id=space_id,
         op_slug=bucket.op_slug,
