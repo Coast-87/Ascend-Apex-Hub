@@ -101,7 +101,7 @@ flowchart LR
 }
 ```
 
-### 8 个粗粒度工作流工具（Tools）
+### 11 个粗粒度工作流工具（Tools）
 
 | 工具名 | 作用 |
 |---|---|
@@ -109,6 +109,9 @@ flowchart LR
 | `wf_claim_task` | 执行 Skill 版本握手，以行锁互斥认领 30 分钟分桶租约并下发动态 `skill_overlay` 与历史黑名单（`CALIBRATE_BENCH` 时自动拦截） |
 | `wf_heartbeat` | 续期分桶租约并检测 `base_rev` 是否推进（及时提示 `needs_rebase`） |
 | `wf_query_kb` | 检索战队最新已发布 Layer 1 共享知识库 |
+| `wf_query_probes` | 查询共享探针事实、近期探针记录和进行中的探针，避免重复探测 |
+| `wf_reserve_probe` | 预留探针并执行 BAN_HYPOTHESIS、重复事实复用和进行中合并门禁 |
+| `wf_record_probe_result` | 记录去噪后的探针结论与事实，并校验关联督导指令 |
 | `wf_submit_candidate` | 校验 Unified Diff、执行 CAS `base_rev` 检查与策略黑名单拦截，落盘不可变快照并入队 NPU `EvalJob` |
 | `wf_poll_run` | 轮询实验运行状态、三道硬门禁、探针中位数去噪结论与确定性 `next_action` |
 | `wf_report_calibration` | 上报校准后的本地基准测试规格与验证 $\rho \ge 0.50$，解锁 `CALIBRATE_BENCH` 状态 |
