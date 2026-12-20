@@ -14,8 +14,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
-  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=13">
-  <script type="module" src="/manage/assets/platform.js?v=37"></script>
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=14">
+  <script type="module" src="/manage/assets/platform.js?v=38"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -1016,15 +1016,61 @@
                 </div>
               </div>
 
-              <!-- View 3: Unified Probe Ledger -->
-              <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-probes" hidden>
-                <div class="harness-strip-bar">
-                  <span>全队探针防重共享：<strong>不设次数上限</strong>，相同目标签名自动复用历史结论或合并等待。</span>
+              <!-- View 3: Per-Op Probe Rules, Strategy & Ledger -->
+              <div class="harness-stage-pane harness-scroll-pane cc-probes-pane" id="harness-pane-probes" hidden>
+                <div class="harness-strip-bar cc-probes-strip">
+                  <span>按题严格隔离：<strong>规则、X-Ray 权重、噪声基线与共享事实绝不跨题混用</strong> · X-Ray 不设门禁，每条有效回流自动总结。</span>
                   <span class="mono num panel-subtitle" id="cmd-probes-summary">0 条</span>
                 </div>
 
-                <details class="harness-fold harness-fold-pad" id="cmd-probe-record-fold">
-                  <summary class="harness-fold-summary">+ 补录一条线下探针结果（自动提炼进共享事实）</summary>
+                <!-- Per-operator quick switcher pills -->
+                <div class="cc-probe-op-tabs" id="cmd-probe-op-tabs" role="tablist" aria-label="按题目切换探针视图"></div>
+
+                <!-- Single-op mode: dedicated Rules & Strategy + Facts + Filtered Records -->
+                <div class="cc-probe-single-view" id="cmd-probe-single-view" hidden>
+                  <div class="cc-probe-strategy-card" id="cmd-probe-strategy-card"></div>
+
+                  <div class="cc-probe-section-card">
+                    <div class="cc-probe-section-head">
+                      <span class="command-center-card-title">本题永久共享探针事实</span>
+                      <span class="panel-subtitle mono" id="cmd-probe-facts-count">0 条</span>
+                    </div>
+                    <div class="harness-stream-list" id="cmd-probe-facts-list"></div>
+                  </div>
+
+                  <div class="cc-probe-section-card">
+                    <div class="cc-probe-section-head">
+                      <span class="command-center-card-title">本题探针发射与回流明细</span>
+                      <div class="cc-probe-filter-pills" id="cmd-probe-kind-filters" role="group" aria-label="探针分类筛选">
+                        <button class="cc-probe-filter-btn is-active" data-probe-filter="all" type="button">全部</button>
+                        <button class="cc-probe-filter-btn" data-probe-filter="xray" type="button">X-Ray 权重</button>
+                        <button class="cc-probe-filter-btn" data-probe-filter="candidate" type="button">普通/候选</button>
+                        <button class="cc-probe-filter-btn" data-probe-filter="noise" type="button">纯噪声</button>
+                      </div>
+                    </div>
+                    <div class="table-wrap">
+                      <table class="data-table">
+                        <thead>
+                          <tr>
+                            <th>类型 / 轨道</th>
+                            <th>目标签名</th>
+                            <th>状态 / 去噪</th>
+                            <th>得分 / 隐藏</th>
+                            <th>结论 / 假设</th>
+                            <th>提交人 / 时间</th>
+                          </tr>
+                        </thead>
+                        <tbody id="cmd-probe-records-tbody"></tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Global mode: strictly grouped cards per operator -->
+                <div class="cc-probe-grouped-view" id="cmd-probe-grouped-view"></div>
+
+                <details class="harness-fold harness-fold-pad cc-probe-record-fold" id="cmd-probe-record-fold">
+                  <summary class="harness-fold-summary">+ 补录一条线下探针结果（写入所选题目，自动提炼并触发总结）</summary>
                   <form class="cmd-stack-form harness-fold-form" id="cmd-probe-record-form">
                     <div class="cmd-row-2">
                       <select class="form-select form-input-sm mono" id="cmd-probe-rec-op" aria-label="探针题目"></select>
@@ -1041,38 +1087,13 @@
                       <input class="form-input form-input-sm mono num" id="cmd-probe-rec-score" type="number" step="0.01" placeholder="探针得分（选填）">
                       <input class="form-input form-input-sm mono num" id="cmd-probe-rec-est" type="number" step="0.01" placeholder="隐藏估算（选填）">
                     </div>
-                    <input class="form-input form-input-sm" id="cmd-probe-rec-conclusion" type="text" placeholder="核心结论（填后自动提炼进永久共享事实）">
+                    <input class="form-input form-input-sm" id="cmd-probe-rec-conclusion" type="text" placeholder="核心结论（填后自动提炼进本题共享事实）">
                     <input class="form-input form-input-sm mono" id="cmd-probe-rec-env" type="text" placeholder='执行环境 JSON（选填，如 {"soc":"910B"}）'>
                     <div>
-                      <button class="btn btn-emerald btn-sm" type="submit">写入探针账本</button>
+                      <button class="btn btn-emerald btn-sm" type="submit">写入本题探针账本</button>
                     </div>
                   </form>
                 </details>
-
-                <div class="harness-section-head">
-                  <span>永久共享探针事实（自动注入所有 Agent 与总指挥）</span>
-                </div>
-                <div class="harness-stream-list" id="cmd-probe-facts-list"></div>
-
-                <div class="harness-section-head">
-                  <span>探针发射与回流明细</span>
-                </div>
-                <div class="table-wrap">
-                  <table class="data-table">
-                    <thead>
-                      <tr>
-                        <th>题目</th>
-                        <th>类型</th>
-                        <th>目标签名</th>
-                        <th>状态 / 去噪</th>
-                        <th>得分 / 隐藏</th>
-                        <th>结论 / 假设</th>
-                        <th>提交人 / 时间</th>
-                      </tr>
-                    </thead>
-                    <tbody id="cmd-probe-records-tbody"></tbody>
-                  </table>
-                </div>
               </div>
 
               <!-- Stage View 3: Per-Op Tactical Dossier -->

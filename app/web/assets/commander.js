@@ -49,7 +49,18 @@ const PROBE_KIND_ZH = {
   node_noise: '节点噪声校准',
   ab_verify: '平台 A/B 对照',
   custom: '自定义探针',
+  xray_summary: 'X-Ray 自动归纳',
+  analyst_summary: '分析师归纳',
+  pre_main_review: '主号前复核',
+  general: '通用事实',
 };
+
+function isXrayProbeRecord(probeKind, targetSig) {
+  const kind = String(probeKind || '').trim().toLowerCase();
+  if (kind === 'shape_bisect' || kind === 'node_noise') return true;
+  const sig = String(targetSig || '').trim().toLowerCase();
+  return sig.startsWith('xray_') || sig.startsWith('xray:') || sig.includes('_100ms');
+}
 
 const INTERACTION_KIND_ZH = {
   'lease.claimed': ['Agent 领桶', 'cobalt'],
@@ -203,6 +214,7 @@ export function initCommanderModule(ctx) {
     editingTemplateKey: null,
     composerBusy: false,
     gatesOpen: false,
+    probeKindFilter: 'all', // all | xray | candidate | noise
     commandCenterRefreshTimer: null,
     commandCenterRefreshInFlight: false,
     commandCenterRefreshPending: false,
@@ -1321,7 +1333,7 @@ export function initCommanderModule(ctx) {
       const pane = byId(`harness-pane-${k}`);
       if (pane) pane.hidden = k !== tab;
     }
-    const showRail = tab === 'stream' || tab === 'dossier';
+    const showRail = tab === 'stream' || tab === 'dossier' || tab === 'probes';
     const rail = byId('harness-rail');
     const grid = byId('harness-main-grid');
     if (rail) rail.hidden = !showRail;
@@ -1330,7 +1342,13 @@ export function initCommanderModule(ctx) {
     if (stageHead) stageHead.hidden = tab === 'ops' || tab === 'settings';
     if (tab === 'probes') {
       const subEl = byId('harness-stage-sub');
-      if (subEl) subEl.textContent = hState.selectedOp ? `当前筛选 ${hState.selectedOp} 的探针共享事实与发射记录` : '全队探针共享事实与发射记录（按当前筛选范围展示）';
+      if (subEl) {
+        subEl.textContent = hState.selectedOp
+          ? `${hState.selectedOp} 专属探针规则、X-Ray 权重策略与共享事实（与其他题目严格隔离）`
+          : '按题目分卡展示各自独立的探针规则、X-Ray 权重分布与共享事实';
+      }
+      renderProbes();
+      if (hState.selectedOp) loadDossier(hState.selectedOp);
     } else if (tab === 'stream' || tab === 'dossier') {
       renderStageHeader();
     }
@@ -1833,99 +1851,390 @@ export function initCommanderModule(ctx) {
   }
 
   /* ================================
-     Center Pane 2: Unified Probe Ledger
+     Center Pane 2: Per-Op Probe Rules, Strategy & Ledger
      ================================ */
-  function renderProbes() {
-    const factsBox = byId('cmd-probe-facts-list');
-    const tbody = byId('cmd-probe-records-tbody');
-    const sumEl = byId('cmd-probes-summary');
-    clearChildren(factsBox);
-    clearChildren(tbody);
+  function appendProbeFactRow(container, f, { showOpBadge = false } = {}) {
+    const row = makeEl('div', 'harness-stream-row cc-probe-fact-row');
+    const head = makeEl('div', 'harness-row-head');
+    const left = makeEl('div', 'op-tags-row');
+    const isXrayFact = f.category === 'xray_summary' || isXrayProbeRecord('', f.target_signature);
+    left.appendChild(makeSvgIcon(ICONS.probe, f.status === 'pinned' ? 'harness-svg-ok' : 'harness-svg'));
+    if (showOpBadge) left.appendChild(makeBadge(f.op_slug, 'cobalt', true));
+    left.appendChild(makeBadge(PROBE_KIND_ZH[f.category] || f.category, isXrayFact ? 'amber' : 'neutral'));
+    if (f.status === 'pinned') left.appendChild(makeBadge('置顶核心事实', 'emerald'));
+    if (f.target_signature) left.appendChild(makeBadge(f.target_signature, 'neutral', true));
+    head.appendChild(left);
+    head.appendChild(makeEl('span', 'panel-subtitle mono', `${f.created_by || '--'} · ${fmtRelativeAge(f.created_at)}`));
+    row.appendChild(head);
+    row.appendChild(makeEl('div', 'harness-row-body', f.fact_text));
 
-    const filterOp = hState.selectedOp;
-    const facts = (hState.probes.facts || []).filter((f) => !filterOp || f.op_slug === filterOp);
-    const records = (hState.probes.records || []).filter((r) => !filterOp || r.op_slug === filterOp);
-
-    if (sumEl) {
-      sumEl.textContent = `${facts.length} 条共享事实 · ${records.length} 条探针记录`;
+    if (isContributorOrAbove()) {
+      const actions = makeEl('div', 'node-controls');
+      if (state.isCaptain) {
+        const pinBtn = makeEl('button', 'btn btn-ghost btn-xs', f.status === 'pinned' ? '取消置顶' : '标星置顶');
+        pinBtn.type = 'button';
+        pinBtn.addEventListener('click', () =>
+          withBusyButton(pinBtn, async () => {
+            try {
+              await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ status: f.status === 'pinned' ? 'verified' : 'pinned' }),
+              });
+              await loadCommanderTab({ refreshDossier: false });
+            } catch (err) {
+              showToast(`更新失败：${err.message}`, 'error');
+            }
+          })
+        );
+        actions.appendChild(pinBtn);
+      }
+      if (state.isCaptain || f.status !== 'pinned') {
+        const depBtn = makeEl('button', 'btn btn-ghost btn-xs', '作废');
+        depBtn.type = 'button';
+        depBtn.addEventListener('click', () =>
+          withBusyButton(depBtn, async () => {
+            try {
+              await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ status: 'deprecated' }),
+              });
+              showToast('已作废该探针事实', 'success');
+              await loadCommanderTab({ refreshDossier: false });
+            } catch (err) {
+              showToast(`作废失败：${err.message}`, 'error');
+            }
+          })
+        );
+        actions.appendChild(depBtn);
+      }
+      if (actions.childNodes.length > 0) row.appendChild(actions);
     }
+    container?.appendChild(row);
+  }
 
-    if (facts.length === 0) {
-      factsBox?.appendChild(
-        makeEl('div', 'empty-state', '暂无探针共享事实。所有经 Judge 跑通的探针或手动沉淀的事实都会自动同步给全队 Agent。')
-      );
+  function renderProbeOpTabs(allSlugs, factsByOp, recordsByOp) {
+    const tabsEl = byId('cmd-probe-op-tabs');
+    if (!tabsEl) return;
+    clearChildren(tabsEl);
+
+    const totalCount = (hState.probes.records || []).length;
+    const allBtn = makeEl('button', `cc-probe-op-pill${!hState.selectedOp ? ' is-active' : ''}`);
+    allBtn.type = 'button';
+    allBtn.setAttribute('role', 'tab');
+    allBtn.setAttribute('aria-selected', String(!hState.selectedOp));
+    allBtn.append(makeEl('span', '', '全部题目分卡'), makeEl('span', 'cc-probe-op-cnt mono num', String(totalCount)));
+    allBtn.addEventListener('click', () => selectOp(''));
+    tabsEl.appendChild(allBtn);
+
+    const sorted = [...allSlugs].sort((a, b) => {
+      const ca = (recordsByOp.get(a)?.length || 0) * 10 + (factsByOp.get(a)?.length || 0);
+      const cb = (recordsByOp.get(b)?.length || 0) * 10 + (factsByOp.get(b)?.length || 0);
+      return cb - ca || a.localeCompare(b);
+    });
+    for (const slug of sorted) {
+      const recN = recordsByOp.get(slug)?.length || 0;
+      const factN = factsByOp.get(slug)?.length || 0;
+      const isSelected = hState.selectedOp === slug;
+      const pill = makeEl('button', `cc-probe-op-pill${isSelected ? ' is-active' : ''}${recN === 0 && factN === 0 ? ' is-empty' : ''}`);
+      pill.type = 'button';
+      pill.setAttribute('role', 'tab');
+      pill.setAttribute('aria-selected', String(isSelected));
+      pill.appendChild(makeEl('span', 'mono', slug));
+      if (recN > 0 || factN > 0) {
+        pill.appendChild(makeEl('span', 'cc-probe-op-cnt mono num', String(recN)));
+      }
+      pill.addEventListener('click', () => selectOp(slug));
+      tabsEl.appendChild(pill);
+    }
+  }
+
+  function renderProbeStrategyCard(opSlug, opFacts, opRecords) {
+    const card = byId('cmd-probe-strategy-card');
+    if (!card) return;
+    clearChildren(card);
+
+    const xrayCount = opRecords.filter((r) => isXrayProbeRecord(r.probe_kind, r.target_signature)).length;
+    const noiseCount = opRecords.filter((r) => Boolean(r.is_noise_only)).length;
+    const candCount = Math.max(0, opRecords.length - xrayCount);
+    const activeRules = (hState.directives || []).filter(
+      (d) => d.op_slug === opSlug && d.status === 'active'
+        && (d.directive_kind === 'BAN_HYPOTHESIS' || d.directive_kind === 'REQUEST_PROBE')
+    );
+    const banCount = activeRules.filter((d) => d.directive_kind === 'BAN_HYPOTHESIS').length;
+    const archShort = ARCHETYPE_SHORT[opArchetype(opSlug)] || 'MEM';
+    const dos = hState.dossierCache.get(opSlug)?.dossier || {};
+    const headroom = Array.isArray(dos.headroom_map) ? dos.headroom_map : [];
+    const hardConstraints = String(dos.hard_constraints || '').trim();
+
+    const head = makeEl('div', 'cc-probe-strat-head');
+    const titleWrap = makeEl('div', 'cc-probe-strat-title-wrap');
+    titleWrap.appendChild(makeEl('span', 'cc-probe-strat-op mono', opSlug));
+    titleWrap.appendChild(makeBadge(archShort, 'cobalt', true));
+    titleWrap.appendChild(makeBadge('规则独立隔离', 'neutral'));
+    titleWrap.appendChild(makeBadge('X-Ray 不设门禁', 'amber'));
+    titleWrap.appendChild(makeBadge('自动总结已开启', 'emerald'));
+    head.appendChild(titleWrap);
+
+    const backBtn = makeEl('button', 'btn btn-ghost btn-xs', '返回全部题目');
+    backBtn.type = 'button';
+    backBtn.addEventListener('click', () => selectOp(''));
+    head.appendChild(backBtn);
+    card.appendChild(head);
+
+    const stats = makeEl('div', 'cc-probe-strat-stats');
+    const statItems = [
+      ['X-Ray 权重探针', `${xrayCount}`, 'amber'],
+      ['普通 / 候选探针', `${candCount}`, 'cobalt'],
+      ['共享事实 / 归纳', `${opFacts.length}`, 'emerald'],
+      ['活跃禁令 / 噪声过滤', `${banCount} / ${noiseCount}`, banCount > 0 ? 'crimson' : 'neutral'],
+    ];
+    for (const [k, v, tone] of statItems) {
+      const box = makeEl('div', `cc-probe-stat-box is-${tone}`);
+      box.appendChild(makeEl('span', 'cc-probe-stat-label', k));
+      box.appendChild(makeEl('strong', 'mono num', v));
+      stats.appendChild(box);
+    }
+    card.appendChild(stats);
+
+    const policyGrid = makeEl('div', 'cc-probe-policy-grid');
+
+    // Left: per-op probe rules, bans, and hard constraints
+    const ruleCol = makeEl('div', 'cc-probe-policy-col');
+    ruleCol.appendChild(makeEl('div', 'cc-probe-col-title', '本题专属探针规则与禁令'));
+    if (hardConstraints) {
+      const hc = makeEl('div', 'cc-probe-constraint-note');
+      hc.appendChild(makeBadge('硬约束', 'cobalt'));
+      hc.appendChild(makeEl('span', '', hardConstraints.slice(0, 220)));
+      ruleCol.appendChild(hc);
+    }
+    if (activeRules.length === 0) {
+      ruleCol.appendChild(makeEl('div', 'harness-insp-empty', `${opSlug} 当前无生效中的探针禁令或专项探针指令；仅防重签名与本题噪声基线生效。`));
     } else {
-      for (const f of facts) {
-        const row = makeEl('div', 'harness-stream-row');
-        const head = makeEl('div', 'harness-row-head');
-        const left = makeEl('div', 'op-tags-row');
-        left.appendChild(makeSvgIcon(ICONS.probe, f.status === 'pinned' ? 'harness-svg-ok' : 'harness-svg'));
-        if (!filterOp) left.appendChild(makeBadge(f.op_slug, 'cobalt', true));
-        left.appendChild(makeBadge(PROBE_KIND_ZH[f.category] || f.category, 'neutral'));
-        if (f.status === 'pinned') left.appendChild(makeBadge('置顶核心事实', 'emerald'));
-        if (f.target_signature) left.appendChild(makeBadge(f.target_signature, 'neutral', true));
-        head.appendChild(left);
-        head.appendChild(makeEl('span', 'panel-subtitle mono', `${f.created_by || '--'} · ${fmtRelativeAge(f.created_at)}`));
-        row.appendChild(head);
-        row.appendChild(makeEl('div', 'harness-row-body', f.fact_text));
-
-        if (isContributorOrAbove()) {
-          const actions = makeEl('div', 'node-controls');
-          if (state.isCaptain) {
-            const pinBtn = makeEl('button', 'btn btn-ghost btn-xs', f.status === 'pinned' ? '取消置顶' : '标星置顶');
-            pinBtn.type = 'button';
-            pinBtn.addEventListener('click', () =>
-              withBusyButton(pinBtn, async () => {
-                try {
-                  await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
-                    method: 'PATCH',
-                    body: JSON.stringify({ status: f.status === 'pinned' ? 'verified' : 'pinned' }),
-                  });
-                  await loadCommanderTab({ refreshDossier: false });
-                } catch (err) {
-                  showToast(`更新失败：${err.message}`, 'error');
-                }
-              })
-            );
-            actions.appendChild(pinBtn);
-          }
-          if (state.isCaptain || f.status !== 'pinned') {
-            const depBtn = makeEl('button', 'btn btn-ghost btn-xs', '作废');
-            depBtn.type = 'button';
-            depBtn.addEventListener('click', () =>
-              withBusyButton(depBtn, async () => {
-                try {
-                  await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
-                    method: 'PATCH',
-                    body: JSON.stringify({ status: 'deprecated' }),
-                  });
-                  showToast('已作废该探针事实', 'success');
-                  await loadCommanderTab({ refreshDossier: false });
-                } catch (err) {
-                  showToast(`作废失败：${err.message}`, 'error');
-                }
-              })
-            );
-            actions.appendChild(depBtn);
-          }
-          if (actions.childNodes.length > 0) row.appendChild(actions);
+      for (const d of activeRules.slice(0, 6)) {
+        const line = makeEl('div', 'cc-probe-rule-row');
+        const isBan = d.directive_kind === 'BAN_HYPOTHESIS';
+        line.appendChild(makeBadge(isBan ? '禁令' : '探针', isBan ? 'crimson' : 'amber'));
+        const txt = makeEl('div', 'cc-probe-rule-text');
+        txt.appendChild(makeEl('strong', '', d.title));
+        const tags = d.criteria?.work_order?.mechanism_tags || [];
+        if (tags.length > 0) {
+          txt.appendChild(makeEl('span', 'panel-subtitle mono', `标签：${tags.join(', ')}`));
         }
-        factsBox?.appendChild(row);
+        line.appendChild(txt);
+        ruleCol.appendChild(line);
       }
     }
+    policyGrid.appendChild(ruleCol);
 
-    if (records.length === 0) {
+    // Right: per-op X-Ray weight / headroom map
+    const wtCol = makeEl('div', 'cc-probe-policy-col');
+    wtCol.appendChild(makeEl('div', 'cc-probe-col-title', '本题 X-Ray 权重 / Headroom 方向图'));
+    if (headroom.length === 0) {
+      wtCol.appendChild(makeEl('div', 'harness-insp-empty', '暂无自动归纳的权重条目。下一条有效 X-Ray 探针回流后，探针分析师会自动更新本题权重图。'));
+    } else {
+      for (const h of headroom.slice(0, 6)) {
+        const row = makeEl('div', 'cc-probe-headroom-row');
+        const top = makeEl('div', 'cc-probe-headroom-top');
+        top.appendChild(makeEl('span', 'mono', h.path || '--'));
+        const ptsTxt = h.headroom_pts != null ? `空间 ${fmtNum(h.headroom_pts, 1)} pts` : (h.earned_pts != null ? `已得 ${fmtNum(h.earned_pts, 1)} pts` : '--');
+        top.appendChild(makeEl('span', 'cc-probe-headroom-pts mono num', ptsTxt));
+        row.appendChild(top);
+        const metaParts = [];
+        if (h.status) metaParts.push(h.status);
+        if (h.confidence) metaParts.push(`置信 ${h.confidence}`);
+        if (h.evidence_sig) metaParts.push(h.evidence_sig);
+        if (metaParts.length > 0) row.appendChild(makeEl('div', 'panel-subtitle mono', metaParts.join(' · ')));
+        wtCol.appendChild(row);
+      }
+    }
+    policyGrid.appendChild(wtCol);
+    card.appendChild(policyGrid);
+  }
+
+  function renderProbeGroupedOverview(allSlugs, factsByOp, recordsByOp) {
+    const box = byId('cmd-probe-grouped-view');
+    if (!box) return;
+    clearChildren(box);
+
+    const activeSlugs = [];
+    const emptySlugs = [];
+    for (const slug of allSlugs) {
+      const recN = recordsByOp.get(slug)?.length || 0;
+      const factN = factsByOp.get(slug)?.length || 0;
+      const ruleN = (hState.directives || []).filter(
+        (d) => d.op_slug === slug && d.status === 'active'
+          && (d.directive_kind === 'BAN_HYPOTHESIS' || d.directive_kind === 'REQUEST_PROBE')
+      ).length;
+      if (recN > 0 || factN > 0 || ruleN > 0) activeSlugs.push({ slug, recN, factN, ruleN });
+      else emptySlugs.push(slug);
+    }
+    activeSlugs.sort((a, b) => b.recN - a.recN || b.factN - a.factN || a.slug.localeCompare(b.slug));
+
+    if (activeSlugs.length === 0) {
+      box.appendChild(makeEl('div', 'empty-state', '暂无任何题目的探针记录或规则，可点击上方题目胶囊进入单题视图或补录。'));
+    } else {
+      const grid = makeEl('div', 'cc-probe-op-grid');
+      for (const item of activeSlugs) {
+        const { slug } = item;
+        const opRecs = recordsByOp.get(slug) || [];
+        const opFacts = factsByOp.get(slug) || [];
+        const xrayRecs = opRecs.filter((r) => isXrayProbeRecord(r.probe_kind, r.target_signature));
+        const opRules = (hState.directives || []).filter(
+          (d) => d.op_slug === slug && d.status === 'active'
+            && (d.directive_kind === 'BAN_HYPOTHESIS' || d.directive_kind === 'REQUEST_PROBE')
+        );
+        const banN = opRules.filter((d) => d.directive_kind === 'BAN_HYPOTHESIS').length;
+        const latestRec = opRecs[0] || null;
+        const latestFact = opFacts.find((f) => f.status === 'pinned') || opFacts[0] || null;
+        const archShort = ARCHETYPE_SHORT[opArchetype(slug)] || 'MEM';
+
+        const card = makeEl('div', 'cc-probe-op-card');
+        const head = makeEl('div', 'cc-probe-op-card-head');
+        const titleRow = makeEl('div', 'cc-probe-op-title-row');
+        titleRow.appendChild(makeEl('span', 'cc-probe-op-slug mono', slug));
+        titleRow.appendChild(makeBadge(archShort, 'cobalt', true));
+        head.appendChild(titleRow);
+
+        const enterBtn = makeEl('button', 'btn btn-ghost btn-xs', '查看本题规则 →');
+        enterBtn.type = 'button';
+        enterBtn.addEventListener('click', () => selectOp(slug));
+        head.appendChild(enterBtn);
+        card.appendChild(head);
+
+        const metrics = makeEl('div', 'cc-probe-op-metrics');
+        metrics.appendChild(makeBadge(`X-Ray ${xrayRecs.length}`, xrayRecs.length > 0 ? 'amber' : 'neutral', true));
+        metrics.appendChild(makeBadge(`探针 ${opRecs.length}`, 'cobalt', true));
+        metrics.appendChild(makeBadge(`事实 ${opFacts.length}`, opFacts.length > 0 ? 'emerald' : 'neutral', true));
+        if (banN > 0) metrics.appendChild(makeBadge(`禁令 ${banN}`, 'crimson', true));
+        card.appendChild(metrics);
+
+        if (opRules.length > 0) {
+          const ruleBox = makeEl('div', 'cc-probe-op-snippet is-rule');
+          ruleBox.appendChild(makeEl('span', 'cc-probe-snippet-tag', '规则'));
+          ruleBox.appendChild(makeEl('span', '', `${opRules[0].title}${opRules.length > 1 ? ` 等 ${opRules.length} 条` : ''}`));
+          card.appendChild(ruleBox);
+        }
+        if (latestFact) {
+          const factBox = makeEl('div', 'cc-probe-op-snippet is-fact');
+          factBox.appendChild(makeEl('span', 'cc-probe-snippet-tag', latestFact.category === 'xray_summary' ? 'X-Ray' : '事实'));
+          factBox.appendChild(makeEl('span', '', String(latestFact.fact_text || '').slice(0, 96)));
+          card.appendChild(factBox);
+        }
+        if (latestRec) {
+          const foot = makeEl('div', 'cc-probe-op-foot mono');
+          const scorePart = latestRec.score != null ? `得分 ${fmtNum(latestRec.score, 2)}` : (PROBE_STATUS_ZH[latestRec.status] || latestRec.status);
+          foot.textContent = `最新：${latestRec.target_signature} · ${scorePart} · ${fmtRelativeAge(latestRec.created_at)}`;
+          card.appendChild(foot);
+        }
+        grid.appendChild(card);
+      }
+      box.appendChild(grid);
+    }
+
+    if (emptySlugs.length > 0) {
+      const strip = makeEl('div', 'cc-probe-empty-strip');
+      strip.appendChild(makeEl('span', 'panel-subtitle', '暂无探针数据的题目（各题规则独立，点击可进入配置/补录）：'));
+      const pills = makeEl('div', 'cc-probe-empty-pills');
+      for (const slug of emptySlugs) {
+        const b = makeEl('button', 'cc-probe-empty-pill mono', slug);
+        b.type = 'button';
+        b.addEventListener('click', () => selectOp(slug));
+        pills.appendChild(b);
+      }
+      strip.appendChild(pills);
+      box.appendChild(strip);
+    }
+  }
+
+  function renderProbes() {
+    const factsBox = byId('cmd-probe-facts-list');
+    const factsCountEl = byId('cmd-probe-facts-count');
+    const tbody = byId('cmd-probe-records-tbody');
+    const sumEl = byId('cmd-probes-summary');
+    const singleView = byId('cmd-probe-single-view');
+    const groupedView = byId('cmd-probe-grouped-view');
+
+    const allFacts = hState.probes.facts || [];
+    const allRecords = hState.probes.records || [];
+    const factsByOp = new Map();
+    const recordsByOp = new Map();
+    const slugSet = new Set(getOpSlugs());
+    for (const f of allFacts) {
+      if (!f.op_slug) continue;
+      slugSet.add(f.op_slug);
+      if (!factsByOp.has(f.op_slug)) factsByOp.set(f.op_slug, []);
+      factsByOp.get(f.op_slug).push(f);
+    }
+    for (const r of allRecords) {
+      if (!r.op_slug) continue;
+      slugSet.add(r.op_slug);
+      if (!recordsByOp.has(r.op_slug)) recordsByOp.set(r.op_slug, []);
+      recordsByOp.get(r.op_slug).push(r);
+    }
+    const allSlugs = [...slugSet].sort((a, b) => a.localeCompare(b));
+    renderProbeOpTabs(allSlugs, factsByOp, recordsByOp);
+
+    const filterOp = hState.selectedOp;
+    const isSingle = Boolean(filterOp);
+    if (singleView) singleView.hidden = !isSingle;
+    if (groupedView) groupedView.hidden = isSingle;
+
+    if (!isSingle) {
+      const xrayTotal = allRecords.filter((r) => isXrayProbeRecord(r.probe_kind, r.target_signature)).length;
+      if (sumEl) {
+        sumEl.textContent = `${allSlugs.length} 题隔离 · X-Ray ${xrayTotal} · 探针 ${allRecords.length} · 事实 ${allFacts.length}`;
+      }
+      renderProbeGroupedOverview(allSlugs, factsByOp, recordsByOp);
+      return;
+    }
+
+    const opFacts = factsByOp.get(filterOp) || [];
+    const opRecords = recordsByOp.get(filterOp) || [];
+    if (sumEl) {
+      const xrayN = opRecords.filter((r) => isXrayProbeRecord(r.probe_kind, r.target_signature)).length;
+      sumEl.textContent = `${filterOp} · X-Ray ${xrayN} · 探针 ${opRecords.length} · 事实 ${opFacts.length}`;
+    }
+    if (factsCountEl) factsCountEl.textContent = `${opFacts.length} 条`;
+
+    renderProbeStrategyCard(filterOp, opFacts, opRecords);
+
+    clearChildren(factsBox);
+    if (opFacts.length === 0) {
+      factsBox?.appendChild(
+        makeEl('div', 'empty-state', `${filterOp} 暂无共享事实。每次有效探针或 X-Ray 回流后会自动总结写入本题共享事实库。`)
+      );
+    } else {
+      for (const f of opFacts) appendProbeFactRow(factsBox, f, { showOpBadge: false });
+    }
+
+    document.querySelectorAll('[data-probe-filter]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.probeFilter === hState.probeKindFilter);
+    });
+    const mode = hState.probeKindFilter || 'all';
+    const filteredRecords = opRecords.filter((r) => {
+      const isXray = isXrayProbeRecord(r.probe_kind, r.target_signature);
+      if (mode === 'xray') return isXray;
+      if (mode === 'candidate') return !isXray && !r.is_noise_only;
+      if (mode === 'noise') return Boolean(r.is_noise_only);
+      return true;
+    });
+
+    clearChildren(tbody);
+    if (filteredRecords.length === 0) {
       const tr = document.createElement('tr');
-      const td = makeEl('td', 'empty-state', '暂无探针发射或回流记录');
-      td.colSpan = 7;
+      const td = makeEl('td', 'empty-state', mode === 'all' ? `${filterOp} 暂无探针发射或回流记录` : '当前筛选分类下暂无记录');
+      td.colSpan = 6;
       tr.appendChild(td);
       tbody?.appendChild(tr);
       return;
     }
-    for (const r of records) {
+    for (const r of filteredRecords) {
       const tr = document.createElement('tr');
-      tr.appendChild(makeEl('td', 'mono', r.op_slug));
-      tr.appendChild(makeEl('td', '', PROBE_KIND_ZH[r.probe_kind] || r.probe_kind));
+      const kindTd = document.createElement('td');
+      const isXray = isXrayProbeRecord(r.probe_kind, r.target_signature);
+      kindTd.appendChild(makeEl('div', '', PROBE_KIND_ZH[r.probe_kind] || r.probe_kind));
+      if (isXray) kindTd.appendChild(makeBadge('X-Ray 权重', 'amber'));
+      tr.appendChild(kindTd);
       tr.appendChild(makeEl('td', 'mono', r.target_signature));
       const stTd = document.createElement('td');
       const stVar = r.status === 'completed' ? 'emerald' : r.status === 'failed' ? 'crimson' : 'amber';
@@ -2444,6 +2753,7 @@ export function initCommanderModule(ctx) {
       if (byId('cmd-dossier-notes')) byId('cmd-dossier-notes').value = res.dossier?.notes || '';
       renderInspector();
       renderStageHeader();
+      if (hState.stageTab === 'probes') renderProbes();
     } catch (err) {
       if (seq === hState.dossierReqSeq) {
         showToast(`读取单题档案失败：${err.message}`, 'error');
@@ -2742,6 +3052,13 @@ export function initCommanderModule(ctx) {
   });
 
   // Manual probe record form
+  byId('cmd-probe-kind-filters')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-probe-filter]');
+    if (!btn) return;
+    hState.probeKindFilter = btn.dataset.probeFilter || 'all';
+    renderProbes();
+  });
+
   byId('cmd-probe-record-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     if (!isContributorOrAbove()) return;
