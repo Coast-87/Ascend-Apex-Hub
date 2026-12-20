@@ -3,7 +3,7 @@
 
 apex-hub.youoy77.top {
     # Web Server-Sent Events (SSE): disable response buffering for immediate push
-    @sse path /api/v1/events/stream
+    @sse path /api/v1/events/stream /api/v1/command-center/events/stream
     handle @sse {
         reverse_proxy 127.0.0.1:8000 {
             flush_interval -1
