@@ -2272,13 +2272,13 @@ def _compute_op_stall_metrics(
     recent_completed_60m = 0
     cutoff_60m = cur_now - timedelta(minutes=60)
     for r in completed:
-        if r.is_noise_only:
+        if getattr(r, "is_noise_only", False):
             continue
         r_dt = _as_utc(r.created_at)
         if r_dt is not None:
             if latest_completed_probe_ts is None or r_dt > latest_completed_probe_ts:
                 latest_completed_probe_ts = r_dt
-                latest_completed_probe_id = r.id
+                latest_completed_probe_id = getattr(r, "id", None)
             if r_dt >= cutoff_60m:
                 recent_completed_60m += 1
         if is_xray_probe(r.probe_kind, r.target_signature) and r_dt is not None:
