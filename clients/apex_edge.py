@@ -1,0 +1,3962 @@
+#!/usr/bin/env python3
+"""Ascend Apex universal single-file edge client (NPU runner, judge submitter, skill sync).
+
+Uses only Python 3.9+ standard library for core operation.
+Optional `cryptography` package is imported lazily ONLY when verifying Ed25519
+signatures during `sync-skill --pubkey-b64`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.client
+import io
+import ipaddress
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import UUID
+
+UTC = timezone.utc  # noqa: UP017 (macOS system Python 3.9 compatibility)
+
+MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
+DEFAULT_SESSION_PATH = "~/.cannjudge/session.json"
+DEFAULT_SKILL_TARGET = "~/.gemini/config/skills/ascend-apex-thin/SKILL.md"
+DEFAULT_CONTEST_KIT_DIR = "~/.gemini/config/skills/ascendc-op-contest-kit"
+SKILL_META_FILENAME = ".apex_skill_meta.json"
+DEFAULT_SKILL_SYNC_INTERVAL_SEC = 300.0
+DEFAULT_STATE_DIR = "~/.apex-edge"
+EDGE_TMP_PREFIX = "apex_edge_"
+CANNJUDGE_BASE_URL = "https://cannjudge.cn"
+CANNJUDGE_TERMINAL_STATUSES = frozenset(
+    {
+        "Pass",
+        "Fail",
+        "Accepted",
+        "Wrong Answer",
+        "Compile Error",
+        "Runtime Error",
+        "Error",
+        "Time Limit Exceeded",
+        "Memory Limit Exceeded",
+        "System Error",
+    }
+)
+
+FORBIDDEN_SECRET_KEYS = frozenset(
+    {
+        "cannjudge_auth",
+        "cookie",
+        "cookies",
+        "raw_cookie",
+        "set_cookie",
+        "session_cookie",
+        "auth_cookie",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+    }
+)
+
+SOC_SPECS: dict[str, dict[str, int]] = {
+    "910B1": {"aiv_cores": 48, "ub_kb": 192, "l2_mb": 192},
+    "910B2": {"aiv_cores": 48, "ub_kb": 192, "l2_mb": 192},
+    "910B3": {"aiv_cores": 40, "ub_kb": 192, "l2_mb": 192},
+    "910B4": {"aiv_cores": 40, "ub_kb": 192, "l2_mb": 192},
+    "910B4-1": {"aiv_cores": 40, "ub_kb": 192, "l2_mb": 192},
+    "910A": {"aiv_cores": 32, "ub_kb": 256, "l2_mb": 32},
+    "310P": {"aiv_cores": 16, "ub_kb": 256, "l2_mb": 16},
+}
+
+_STOP_REQUESTED = False
+
+
+def _handle_signal(signum: int, _frame: Any) -> None:
+    global _STOP_REQUESTED
+    _STOP_REQUESTED = True
+
+
+class EdgeError(RuntimeError):
+    """Structured client error for hub communication or edge execution."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        retryable: bool = False,
+        status_code: int | None = None,
+    ):
+        super().__init__(f"{code}: {message}" if message else code)
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.status_code = status_code
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        return None
+
+
+def normalize_origin(value: str) -> str:
+    """Validate and normalize Hub origin: HTTPS or loopback HTTP only."""
+    try:
+        parts = urlsplit(value.strip())
+        host, port = parts.hostname, parts.port
+    except ValueError as exc:
+        raise ValueError("Hub URL must be an HTTPS or loopback HTTP origin") from exc
+    if (
+        not host
+        or parts.scheme not in {"http", "https"}
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("Hub URL must be an HTTPS or loopback HTTP origin")
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = host.lower() == "localhost"
+    if parts.scheme == "http" and not loopback:
+        raise ValueError("Plain HTTP is permitted only for loopback Hub addresses")
+    netloc = f"[{host}]" if ":" in host else host
+    default_port = 443 if parts.scheme == "https" else 80
+    if port is not None and port != default_port:
+        netloc += f":{port}"
+    return urlunsplit((parts.scheme, netloc, "", "", ""))
+
+
+def _validate_token(token: str) -> str:
+    cleaned = token.strip()
+    if (
+        not cleaned
+        or len(cleaned) > 4096
+        or not all(33 <= ord(ch) <= 126 for ch in cleaned)
+    ):
+        raise ValueError("Provide a valid --token or APEX_HUB_TOKEN")
+    return cleaned
+
+
+def _strip_secret_fields(obj: Any) -> Any:
+    """Recursively drop cookie/secret keys and block raw cookie strings before HTTP upload."""
+    if isinstance(obj, dict):
+        sanitized: dict[str, Any] = {}
+        for key, value in obj.items():
+            key_lower = str(key).lower()
+            if key_lower in FORBIDDEN_SECRET_KEYS or "cookie" in key_lower:
+                if key_lower != "cookie_expires_at":
+                    continue
+            sanitized[key] = _strip_secret_fields(value)
+        return sanitized
+    if isinstance(obj, list):
+        return [_strip_secret_fields(item) for item in obj]
+    if isinstance(obj, str):
+        if "cannjudge_auth=" in obj.lower():
+            raise EdgeError(
+                "SECRET_LEAK_BLOCKED",
+                "Refusing to transmit raw CANNJudge cookie material to Hub",
+            )
+    return obj
+
+
+class EdgeHubClient:
+    """Minimal stdlib-only HTTP client for Ascend Apex Hub APIs."""
+
+    def __init__(self, origin: str, token: str, *, timeout: float = 30.0):
+        self.origin = normalize_origin(origin)
+        self._token = _validate_token(token)
+        self.timeout = timeout
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+
+    def _build_url(self, path_or_url: str) -> str:
+        if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
+            target_parts = urlsplit(path_or_url)
+            origin_parts = urlsplit(self.origin)
+            if (
+                target_parts.scheme != origin_parts.scheme
+                or target_parts.netloc != origin_parts.netloc
+            ):
+                raise EdgeError(
+                    "CROSS_ORIGIN_BLOCKED",
+                    "Refusing to send Hub credentials to a different origin",
+                )
+            return path_or_url
+        if not path_or_url.startswith("/"):
+            path_or_url = "/" + path_or_url
+        return f"{self.origin}{path_or_url}"
+
+    def request_bytes(
+        self,
+        method: str,
+        path_or_url: str,
+        *,
+        body: bytes | None = None,
+        accept: str = "application/json",
+        content_type: str | None = None,
+        timeout: float | None = None,
+    ) -> tuple[bytes, dict[str, str]]:
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": accept,
+            "User-Agent": "apex-edge/1.0",
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = Request(
+            self._build_url(path_or_url),
+            data=body,
+            headers=headers,
+            method=method.upper(),
+        )
+        try:
+            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
+                data = resp.read(MAX_JSON_RESPONSE_BYTES + 1)
+                resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        except HTTPError as exc:
+            detail = ""
+            code = f"HTTP_{exc.code}"
+            try:
+                raw = exc.read(8192)
+                parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    code = str(parsed.get("code") or code)
+                    detail = str(parsed.get("detail") or parsed.get("message") or "")
+            except Exception:
+                pass
+            finally:
+                exc.close()
+            retryable = exc.code in {408, 425, 429} or 500 <= exc.code <= 599
+            raise EdgeError(
+                code, detail, retryable=retryable, status_code=exc.code
+            ) from None
+        except (URLError, OSError, http.client.HTTPException) as exc:
+            raise EdgeError("HUB_UNREACHABLE", str(exc), retryable=True) from None
+        if len(data) > MAX_JSON_RESPONSE_BYTES:
+            raise EdgeError(
+                "RESPONSE_TOO_LARGE", "Response exceeded limit", retryable=True
+            )
+        return data, resp_headers
+
+    def request_json(
+        self,
+        method: str,
+        path_or_url: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        body: bytes | None = None
+        content_type: str | None = None
+        if payload is not None:
+            safe_payload = _strip_secret_fields(payload)
+            body = json.dumps(
+                safe_payload, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            content_type = "application/json"
+        raw, _ = self.request_bytes(
+            method,
+            path_or_url,
+            body=body,
+            accept="application/json",
+            content_type=content_type,
+            timeout=timeout,
+        )
+        if not raw.strip():
+            return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise EdgeError("INVALID_HUB_RESPONSE", str(exc), retryable=True) from None
+        if not isinstance(parsed, dict):
+            raise EdgeError(
+                "INVALID_HUB_RESPONSE", "Expected JSON object", retryable=True
+            )
+        return parsed
+
+    def download_file(
+        self,
+        path_or_url: str,
+        dest: Path,
+        *,
+        expected_sha256: str | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/octet-stream, application/gzip, */*",
+            "User-Agent": "apex-edge/1.0",
+        }
+        req = Request(self._build_url(path_or_url), headers=headers, method="GET")
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with self._opener.open(
+                req, timeout=timeout or max(self.timeout, 60.0)
+            ) as resp:
+                with dest.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_SNAPSHOT_BYTES:
+                            raise EdgeError(
+                                "SNAPSHOT_TOO_LARGE", "Snapshot exceeds 256 MiB limit"
+                            )
+                        hasher.update(chunk)
+                        fh.write(chunk)
+        except HTTPError as exc:
+            exc.close()
+            raise EdgeError(
+                f"HTTP_{exc.code}",
+                f"Failed to download snapshot from {path_or_url}",
+                retryable=exc.code in {408, 429} or 500 <= exc.code <= 599,
+            ) from None
+        except (URLError, OSError, http.client.HTTPException) as exc:
+            raise EdgeError(
+                "SNAPSHOT_DOWNLOAD_FAILED", str(exc), retryable=True
+            ) from None
+        digest = hasher.hexdigest()
+        if expected_sha256 and digest.lower() != expected_sha256.lower():
+            raise EdgeError(
+                "SNAPSHOT_CHECKSUM_MISMATCH",
+                f"Expected {expected_sha256}, got {digest}",
+            )
+        return digest
+
+
+def _run_shell_probe(
+    shell_cmd: str,
+    *,
+    mode: str,
+    ssh_host: str | None,
+    timeout: float = 15.0,
+) -> tuple[int, str, str]:
+    if mode == "ssh":
+        if not ssh_host:
+            raise ValueError("--ssh-host is required when --mode=ssh")
+        cmd = [
+            "ssh",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            ssh_host,
+            shell_cmd,
+        ]
+    else:
+        cmd = ["sh", "-c", shell_cmd]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, "", str(exc)
+
+
+def _match_soc_spec(soc_name: str) -> dict[str, int]:
+    upper = soc_name.upper()
+    for key in sorted(SOC_SPECS, key=len, reverse=True):
+        if key in upper:
+            return SOC_SPECS[key]
+    return {"aiv_cores": 0, "ub_kb": 192, "l2_mb": 192}
+
+
+def probe_npu_env(mode: str, device_id: int, ssh_host: str | None) -> dict[str, Any]:
+    """Dynamically probe local or SSH Ascend environment with graceful dev fallback."""
+    if mode not in {"local", "ssh", "auto"}:
+        raise ValueError(f"Unsupported mode: {mode}")
+    effective_mode = (
+        "ssh"
+        if (mode == "auto" and ssh_host)
+        else ("local" if mode == "auto" else mode)
+    )
+    if effective_mode == "ssh" and not ssh_host:
+        raise ValueError("--ssh-host is required when --mode=ssh")
+
+    probe_script = (
+        "echo __HOST__=$(uname -n 2>/dev/null || echo unknown); "
+        'CANN_DIR="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-}}"; '
+        'if [ -z "$CANN_DIR" ]; then '
+        "  for d in /usr/local/Ascend/cann-* /usr/local/Ascend/ascend-toolkit/latest; do "
+        '    if [ -d "$d" ]; then CANN_DIR="$d"; break; fi; '
+        "  done; "
+        "fi; "
+        'echo __CANN_HOME__="$CANN_DIR"; '
+        'CANN_VER=""; '
+        'if [ -n "$CANN_DIR" ]; then '
+        '  for vf in "$CANN_DIR/version.cfg" "$CANN_DIR/runtime/version.info" '
+        '"$CANN_DIR/aarch64-linux/ascend_toolkit_install.info"; do '
+        '    if [ -f "$vf" ]; then CANN_VER=$(head -n 3 "$vf" | tr "\\n" " "); break; fi; '
+        "  done; "
+        "fi; "
+        'echo __CANN_VER__="$CANN_VER"; '
+        f"if command -v npu-smi >/dev/null 2>&1; then "
+        f"  echo __NPU_SMI__=1; "
+        f"  npu-smi info -t board -i {int(device_id)} 2>/dev/null || npu-smi info 2>/dev/null || true; "
+        f"else echo __NPU_SMI__=0; fi"
+    )
+
+    rc, stdout, _stderr = _run_shell_probe(
+        probe_script,
+        mode=effective_mode,
+        ssh_host=ssh_host,
+        timeout=15.0,
+    )
+
+    hostname = socket.gethostname()
+    cann_home = ""
+    cann_version = "unknown"
+    npu_smi_available = False
+    soc_name = "unknown-dev"
+
+    if rc == 0 and stdout:
+        for line in stdout.splitlines():
+            if line.startswith("__HOST__="):
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    hostname = val
+            elif line.startswith("__CANN_HOME__="):
+                cann_home = line.split("=", 1)[1].strip()
+            elif line.startswith("__CANN_VER__="):
+                raw_ver = line.split("=", 1)[1].strip()
+                match = re.search(r"(\d+\.\d+\.\d+(?:\.[A-Za-z0-9]+)?)", raw_ver)
+                if match:
+                    cann_version = match.group(1)
+            elif line.startswith("__NPU_SMI__="):
+                npu_smi_available = line.split("=", 1)[1].strip() == "1"
+
+        if cann_version == "unknown" and cann_home:
+            ver_match = re.search(r"cann-([0-9]+\.[0-9]+(?:\.[0-9]+)?)", cann_home)
+            if ver_match:
+                cann_version = ver_match.group(1)
+
+        chip_match = re.search(
+            r"(?:Chip Name|NPU Name)\s*:\s*([A-Za-z0-9._-]+)",
+            stdout,
+            flags=re.IGNORECASE,
+        )
+        if chip_match:
+            soc_name = chip_match.group(1)
+        else:
+            table_match = re.search(r"\b(910B\d(?:-\d)?|910A|310P\d?)\b", stdout)
+            if table_match:
+                soc_name = f"Ascend{table_match.group(1)}"
+            elif npu_smi_available:
+                soc_name = "Ascend-detected"
+
+    spec = _match_soc_spec(soc_name)
+    return {
+        "cann_home": cann_home,
+        "cann_version": cann_version,
+        "soc_name": soc_name,
+        "aiv_cores": spec["aiv_cores"],
+        "ub_kb": spec["ub_kb"],
+        "l2_mb": spec["l2_mb"],
+        "hostname": hostname,
+        "device_id": int(device_id),
+        "mode": effective_mode,
+        "npu_smi_available": npu_smi_available,
+    }
+
+
+def _parse_expiry_iso(raw_value: Any) -> str | None:
+    if raw_value is None:
+        return None
+    if isinstance(raw_value, (int, float)) and raw_value > 0:
+        return datetime.fromtimestamp(float(raw_value), tz=UTC).isoformat()
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return None
+        if text.isdigit():
+            return datetime.fromtimestamp(float(text), tz=UTC).isoformat()
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=UTC)
+            return dt.astimezone(UTC).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _mask_user_id(raw_user_id: Any) -> str | None:
+    if raw_user_id is None:
+        return None
+    text = str(raw_user_id).strip()
+    if not text:
+        return None
+    if len(text) <= 4:
+        return "****"
+    return f"****{text[-4:]}"
+
+
+def read_session_metadata(session_path: str | Path) -> dict[str, Any]:
+    """Read ONLY non-secret session metadata (cookie_expires_at, masked user_id).
+
+    SECURITY INVARIANT: Never extracts, logs, or returns cookie values or auth tokens.
+    """
+    path = Path(session_path).expanduser()
+    if not path.is_file():
+        return {
+            "exists": False,
+            "cookie_expires_at": None,
+            "user_id_masked": None,
+            "expired": None,
+        }
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {
+            "exists": True,
+            "cookie_expires_at": None,
+            "user_id_masked": None,
+            "expired": None,
+        }
+    if not isinstance(raw, dict):
+        return {
+            "exists": True,
+            "cookie_expires_at": None,
+            "user_id_masked": None,
+            "expired": None,
+        }
+
+    expires_iso = (
+        _parse_expiry_iso(raw.get("cookie_expires_at"))
+        or _parse_expiry_iso(raw.get("expires_at"))
+        or _parse_expiry_iso(raw.get("expires"))
+        or _parse_expiry_iso(raw.get("expiry"))
+    )
+    if expires_iso is None and isinstance(raw.get("cookies"), list):
+        for item in raw["cookies"]:
+            if isinstance(item, dict):
+                candidate = _parse_expiry_iso(
+                    item.get("expires")
+                    or item.get("expires_at")
+                    or item.get("expirationDate")
+                )
+                if candidate is not None:
+                    expires_iso = candidate
+                    break
+
+    expired: bool | None = None
+    if expires_iso is not None:
+        try:
+            exp_dt = datetime.fromisoformat(expires_iso.replace("Z", "+00:00"))
+            expired = exp_dt <= datetime.now(tz=UTC)
+        except ValueError:
+            expired = None
+
+    raw_uid = str(raw.get("user_id") or raw.get("uid") or "").strip()
+    acct_fp = (
+        hashlib.sha256(raw_uid.encode("utf-8")).hexdigest()[:16] if raw_uid else None
+    )
+    return {
+        "exists": True,
+        "cookie_expires_at": expires_iso,
+        "user_id_masked": _mask_user_id(raw_uid),
+        "account_fingerprint": acct_fp,
+        "expired": expired,
+    }
+
+
+def _guard_submitter_account_isolation(
+    state_dir: Path, *, kind: str, session_path: str | Path
+) -> dict[str, Any]:
+    """Refuse starting/running a submitter if the opposite kind (main vs probe) uses the same CANNJudge account."""
+    meta = read_session_metadata(session_path)
+    resolved_path = str(Path(session_path).expanduser().resolve())
+    cur_fp = meta.get("account_fingerprint")
+    other_kind = "main" if kind == "probe" else "probe"
+    pids_dir = state_dir / "pids"
+    if not pids_dir.is_dir():
+        return meta
+
+    for pf in pids_dir.glob("submitter-*.json"):
+        try:
+            rec = json.loads(pf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict):
+            continue
+        rec_pid = int(rec.get("pid") or 0)
+        if rec_pid <= 0 or rec_pid == os.getpid() or not _pid_alive(rec_pid):
+            continue
+        rec_kind = str(rec.get("kind") or "")
+        if not rec_kind:
+            slug_s = str(rec.get("slug") or pf.stem)
+            if slug_s.startswith("submitter-main-"):
+                rec_kind = "main"
+            elif slug_s.startswith("submitter-probe-"):
+                rec_kind = "probe"
+        if rec_kind != other_kind:
+            continue
+        other_session = rec.get("session_path")
+        other_fp = rec.get("account_fingerprint")
+        if not other_fp and other_session:
+            other_fp = read_session_metadata(other_session).get("account_fingerprint")
+        if not other_fp and not other_session:
+            # Backward compatibility for pre-existing daemon pid files without session_path
+            other_fp = read_session_metadata(
+                Path.home() / ".cannjudge/session.json"
+            ).get("account_fingerprint")
+            other_session = str((Path.home() / ".cannjudge/session.json").resolve())
+        same_fp = bool(cur_fp and other_fp and cur_fp == other_fp)
+        same_file = bool(
+            other_session
+            and str(Path(other_session).expanduser().resolve()) == resolved_path
+        )
+        if same_fp or same_file:
+            raise EdgeError(
+                "SUBMITTER_ACCOUNT_CONFLICT",
+                (
+                    f"禁止启动 {kind} 提测端：检测到正在运行的 {other_kind} 提测端 (pid={rec_pid}) "
+                    f"使用了相同的 CANNJudge 账号（{meta.get('user_id_masked') or resolved_path}）。"
+                    "请为 probe 指定独立的探针号 --session 文件，避免污染主号榜单。"
+                ),
+            )
+    return meta
+
+
+def _sanitized_subproc_env() -> dict[str, str]:
+    """Return subprocess environment stripped of Hub bearer tokens."""
+    env = os.environ.copy()
+    env.pop("APEX_HUB_TOKEN", None)
+    return env
+
+
+def cleanup_edge_artifacts(job_id: str | None = None) -> None:
+    """Remove temporary workspace artifacts under /tmp and /dev/shm."""
+    exact_name = f"{EDGE_TMP_PREFIX}{job_id}" if job_id else None
+    roots = [Path(tempfile.gettempdir()), Path("/tmp"), Path("/dev/shm")]
+    seen: set[Path] = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_dir():
+            continue
+        seen.add(resolved)
+        try:
+            for entry in resolved.iterdir():
+                if exact_name is not None:
+                    if entry.name != exact_name:
+                        continue
+                else:
+                    if not entry.name.startswith(
+                        EDGE_TMP_PREFIX
+                    ) or entry.name.endswith(".lock"):
+                        continue
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            continue
+
+
+def _dir_size_bytes(path: Path, *, max_entries: int = 2000) -> int:
+    total = 0
+    count = 0
+    try:
+        if path.is_symlink():
+            return 0
+        if path.is_file():
+            return path.lstat().st_size
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                count += 1
+                if count > max_entries:
+                    return total
+                try:
+                    st = os.lstat(os.path.join(root, fname))
+                    if not os.path.islink(os.path.join(root, fname)):
+                        total += st.st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def _latest_mtime(path: Path, *, max_entries: int = 500) -> float:
+    latest = 0.0
+    try:
+        latest = path.lstat().st_mtime
+        if not path.is_dir() or path.is_symlink():
+            return latest
+        count = 0
+        for root, _dirs, files in os.walk(path):
+            try:
+                mt = os.lstat(root).st_mtime
+                if mt > latest:
+                    latest = mt
+            except OSError:
+                pass
+            for fname in files:
+                count += 1
+                if count > max_entries:
+                    return latest
+                try:
+                    mt = os.lstat(os.path.join(root, fname)).st_mtime
+                    if mt > latest:
+                        latest = mt
+                except OSError:
+                    continue
+    except OSError:
+        return latest
+    return latest
+
+
+def _parse_float_or_none(token: str) -> float | None:
+    t = (token or "").strip().upper()
+    if t in {"", "NA", "N/A", "-", "--"}:
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def _parse_npu_smi_health(text: str, device_id: int) -> dict[str, Any]:
+    """Parse npu-smi info table into HBM/temp/power/AI Core/process metrics (910B/910A/310P)."""
+    lines = text.splitlines()
+    cards: list[dict[str, Any]] = []
+    i = 0
+    while i < len(lines):
+        row1 = lines[i].strip()
+        if row1.startswith("|") and row1.endswith("|") and i + 1 < len(lines):
+            cols1 = [c.strip() for c in row1.strip("|").split("|")]
+            row2 = lines[i + 1].strip()
+            if len(cols1) >= 3 and row2.startswith("|") and row2.endswith("|"):
+                m_head = re.match(r"^(\d+)\s+(.+)$", cols1[0])
+                m_pt = re.match(
+                    r"^([\d.]+|N/?A|--?)\s+([\d.]+|N/?A|--?)\b",
+                    cols1[2],
+                    re.IGNORECASE,
+                )
+                cols2 = [c.strip() for c in row2.strip("|").split("|")]
+                if m_head and m_pt and len(cols2) >= 3 and re.match(r"^\d+$", cols2[0]):
+                    m_core = re.match(
+                        r"^([\d.]+|N/?A|--?)\s+(.*)$", cols2[2], re.IGNORECASE
+                    )
+                    pairs = re.findall(r"(\d+)\s*/\s*(\d+)", cols2[2])
+                    if m_core and pairs:
+                        # Prefer last non-zero pair (HBM-Usage on 910B; Memory-Usage on 310P/910A)
+                        hbm_used, hbm_total = 0, 0
+                        for u_s, t_s in pairs:
+                            u_v, t_v = int(u_s), int(t_s)
+                            if t_v > 0:
+                                hbm_used, hbm_total = u_v, t_v
+                        hbm_pct = (
+                            round(hbm_used * 100.0 / hbm_total, 1)
+                            if hbm_total > 0
+                            else None
+                        )
+                        cards.append(
+                            {
+                                "npu_id": int(m_head.group(1)),
+                                "chip_name": m_head.group(2).strip(),
+                                "card_health": cols1[1].strip(),
+                                "power_w": _parse_float_or_none(m_pt.group(1)),
+                                "temp_c": _parse_float_or_none(m_pt.group(2)),
+                                "aicore_pct": _parse_float_or_none(m_core.group(1)),
+                                "hbm_used_mb": hbm_used,
+                                "hbm_total_mb": hbm_total,
+                                "hbm_pct": hbm_pct,
+                            }
+                        )
+                        i += 2
+                        continue
+        i += 1
+
+    chosen: dict[str, Any] = {}
+    if cards:
+        for c in cards:
+            if c["npu_id"] == int(device_id):
+                chosen = c
+                break
+        if not chosen:
+            chosen = cards[0]
+
+    proc_count = 0
+    proc_names: list[str] = []
+    in_proc_table = False
+    target_npu_id = chosen.get("npu_id") if chosen else None
+    for ln in lines:
+        if "Process id" in ln and "Process memory" in ln:
+            in_proc_table = True
+            continue
+        if in_proc_table:
+            if "No running processes" in ln:
+                continue
+            m_proc = re.match(r"^\|\s*(\d+)\s+\d+\s*\|\s*\d+\s*\|\s*([^|]+?)\s*\|", ln)
+            if m_proc:
+                if target_npu_id is None or int(m_proc.group(1)) == int(target_npu_id):
+                    proc_count += 1
+                    pname = Path(m_proc.group(2).strip()).name[:32]
+                    if pname and pname not in proc_names and len(proc_names) < 5:
+                        proc_names.append(pname)
+    if chosen:
+        chosen["npu_procs"] = proc_count
+        chosen["npu_proc_names"] = proc_names
+    return chosen
+
+
+_EXT_WORK_EXACT_BINS = frozenset(
+    {
+        "bisheng",
+        "bisheng-tune",
+        "ccec",
+        "cc1plus",
+        "clang",
+        "clang++",
+        "gcc",
+        "g++",
+        "cmake",
+        "ninja",
+        "make",
+        "opgen",
+        "atc",
+        "msprof",
+        "mssanitizer",
+        "ascend-dbg",
+        "cannsim",
+        "pytest",
+        "ctest",
+        "vllm",
+        "claude",
+        "codex",
+    }
+)
+_EXT_WORK_SCRIPT_TOKENS = (
+    "build.sh",
+    "run_vllm",
+    "sample.py",
+    "reference.py",
+    "bench",
+    "verify_",
+    "probe_",
+    "msprof",
+    "pytest",
+    "ctest",
+    "vllm",
+    "tikicpulib",
+    "op_kernel",
+    "cannjudge",
+)
+_EXT_WORK_IGNORE_TOKENS = (
+    "apex_edge.py",
+    "npu-smi",
+    "/tunnel/",
+    "known_hosts_tunnel",
+)
+
+
+def _match_external_work_label(argv: list[str]) -> str | None:
+    """Return a short process label if argv looks like an active external build/test/compute task."""
+    if not argv:
+        return None
+    joined_low = " ".join(argv).lower()
+    if any(tok in joined_low for tok in _EXT_WORK_IGNORE_TOKENS):
+        return None
+
+    exe = Path(argv[0]).name.lower()
+    if exe in _EXT_WORK_EXACT_BINS:
+        return exe[:32]
+    if exe.startswith(("bench_", "verify_", "probe_", "ctc_bench", "test_")):
+        return exe[:32]
+
+    if exe in {"python", "python3", "bash", "sh", "zsh"} or exe.startswith("python3."):
+        for arg in argv[1:]:
+            if not arg or arg.startswith("-"):
+                continue
+            low_arg = arg.lower()
+            base = Path(arg).name.lower()
+            if base in _EXT_WORK_EXACT_BINS or any(
+                tok in low_arg for tok in _EXT_WORK_SCRIPT_TOKENS
+            ):
+                return (base or exe)[:32]
+        return None
+    return None
+
+
+def _read_external_work_procs(
+    *, proc_root: Path = Path("/proc"), exclude_root_pid: int | None = None
+) -> dict[str, Any]:
+    """Scan /proc for active non-edge build/bench/NPU work processes without spawning subprocesses."""
+    if not proc_root.is_dir():
+        return {"ext_procs": 0, "ext_proc_names": []}
+
+    root_pid = os.getpid() if exclude_root_pid is None else int(exclude_root_pid)
+    children_map: dict[int, list[int]] = {}
+    live_pids: list[int] = []
+
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return {"ext_procs": 0, "ext_proc_names": []}
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = stat_txt.rfind(")")
+        if rparen == -1:
+            continue
+        tail = stat_txt[rparen + 2 :].split()
+        if len(tail) < 2:
+            continue
+        state = tail[0]
+        if state == "Z":
+            continue
+        try:
+            ppid = int(tail[1])
+        except ValueError:
+            continue
+        children_map.setdefault(ppid, []).append(pid)
+        live_pids.append(pid)
+
+    excluded: set[int] = set()
+    if root_pid > 0:
+        stack = [root_pid]
+        while stack:
+            cur = stack.pop()
+            if cur in excluded:
+                continue
+            excluded.add(cur)
+            stack.extend(children_map.get(cur, ()))
+
+    count = 0
+    names: list[str] = []
+    for pid in live_pids:
+        if pid in excluded or pid <= 1:
+            continue
+        try:
+            raw = (proc_root / str(pid) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+        label = _match_external_work_label(argv)
+        if label:
+            count += 1
+            if label not in names and len(names) < 5:
+                names.append(label)
+
+    return {"ext_procs": count, "ext_proc_names": names}
+
+
+def _read_ram_health() -> dict[str, Any]:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return {}
+    vals: dict[str, int] = {}
+    try:
+        for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                key = parts[0][:-1]
+                if parts[1].isdigit():
+                    vals[key] = int(parts[1])  # KiB
+    except OSError:
+        return {}
+    total_kb = vals.get("MemTotal", 0)
+    if total_kb <= 0:
+        return {}
+    avail_kb = vals.get("MemAvailable")
+    if avail_kb is None:
+        avail_kb = (
+            vals.get("MemFree", 0) + vals.get("Buffers", 0) + vals.get("Cached", 0)
+        )
+    used_kb = max(0, total_kb - avail_kb)
+    return {
+        "ram_used_mb": round(used_kb / 1024.0, 1),
+        "ram_total_mb": round(total_kb / 1024.0, 1),
+        "ram_avail_mb": round(avail_kb / 1024.0, 1),
+        "ram_pct": round(used_kb * 100.0 / total_kb, 1),
+    }
+
+
+def _read_disk_health() -> dict[str, Any]:
+    candidates = ["/", tempfile.gettempdir()]
+    if Path("/workspace").is_dir():
+        candidates.append("/workspace")
+    worst: dict[str, Any] = {}
+    seen_dev: set[int] = set()
+    for p in candidates:
+        try:
+            st = os.stat(p)
+            if st.st_dev in seen_dev:
+                continue
+            seen_dev.add(st.st_dev)
+            du = shutil.disk_usage(p)
+            if du.total <= 0:
+                continue
+            pct = round(du.used * 100.0 / du.total, 1)
+            item = {
+                "disk_mount": p,
+                "disk_used_gb": round(du.used / (1024**3), 1),
+                "disk_total_gb": round(du.total / (1024**3), 1),
+                "disk_avail_gb": round(du.free / (1024**3), 1),
+                "disk_pct": pct,
+            }
+            if not worst or pct > worst["disk_pct"]:
+                worst = item
+        except OSError:
+            continue
+    return worst
+
+
+def _active_locked_job_ids(state_dir: Path | None = None) -> set[str]:
+    active: set[str] = set()
+    lock_dirs = [Path(tempfile.gettempdir())]
+    if state_dir is not None:
+        lock_dirs.append(state_dir / "locks")
+    for ldir in lock_dirs:
+        if not ldir.is_dir():
+            continue
+        try:
+            for lf in ldir.glob(f"{EDGE_TMP_PREFIX}lock_*.lock"):
+                if lf.is_symlink() or not lf.is_file():
+                    continue
+                try:
+                    raw = lf.read_text(encoding="utf-8", errors="replace").strip()
+                    if ":" in raw:
+                        pid_s, jid = raw.split(":", 1)
+                        if pid_s.isdigit() and _pid_alive(int(pid_s)) and jid:
+                            active.add(jid.strip())
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return active
+
+
+def _scan_garbage_paths(
+    state_dir: Path | None = None, *, include_all_logs: bool = False
+) -> list[Path]:
+    targets: list[Path] = []
+    roots = [Path(tempfile.gettempdir()), Path("/tmp"), Path("/dev/shm")]
+    seen_roots: set[Path] = set()
+    for root in roots:
+        try:
+            r = root.resolve()
+        except OSError:
+            continue
+        if r in seen_roots or not r.is_dir():
+            continue
+        seen_roots.add(r)
+        try:
+            for entry in r.iterdir():
+                if entry.is_symlink():
+                    continue
+                name = entry.name
+                if name.endswith(".lock"):
+                    continue
+                if name.startswith(
+                    (EDGE_TMP_PREFIX, "kernel_meta_temp_", "ascend_build_", "apex_tmp_")
+                ):
+                    targets.append(entry)
+        except OSError:
+            continue
+    plog_dir = Path.home() / "ascend" / "log" / "debug" / "plog"
+    if plog_dir.is_dir():
+        try:
+            for entry in plog_dir.iterdir():
+                if (
+                    not entry.is_symlink()
+                    and entry.is_file()
+                    and entry.suffix == ".log"
+                ):
+                    targets.append(entry)
+        except OSError:
+            pass
+    if state_dir is not None:
+        log_dir = state_dir / "logs"
+        if log_dir.is_dir():
+            try:
+                for entry in log_dir.glob("*.log"):
+                    if entry.is_symlink() or not entry.is_file():
+                        continue
+                    if include_all_logs or entry.lstat().st_size > 1 * 1024 * 1024:
+                        targets.append(entry)
+            except OSError:
+                pass
+    return targets
+
+
+def _truncate_log_tail_streaming(entry: Path, keep_tail_bytes: int) -> int:
+    """Truncate a large log file in place keeping its last `keep_tail_bytes` without OOM."""
+    if entry.is_symlink():
+        return 0
+    fd = os.open(
+        str(entry),
+        os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        st = os.fstat(fd)
+        if st.st_size <= keep_tail_bytes:
+            return 0
+        os.lseek(fd, -keep_tail_bytes, os.SEEK_END)
+        tail = os.read(fd, keep_tail_bytes)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, tail)
+        return max(0, st.st_size - len(tail))
+    finally:
+        os.close(fd)
+
+
+def collect_npu_health(
+    device_id: int,
+    mode: str,
+    ssh_host: str | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Collect real-time NPU HBM, RAM, Disk, temperature, and leftover garbage metrics."""
+    health: dict[str, Any] = {"sampled_at": datetime.now(UTC).isoformat()}
+    try:
+        if mode == "ssh" and ssh_host:
+            smi_cmd = [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                ssh_host,
+                "npu-smi info",
+            ]
+        else:
+            smi_cmd = ["npu-smi", "info"]
+        res = subprocess.run(
+            smi_cmd, capture_output=True, text=True, timeout=6, check=False
+        )
+        if res.returncode == 0 and res.stdout:
+            health.update(_parse_npu_smi_health(res.stdout, device_id))
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if mode != "ssh":
+        health.update(_read_ram_health())
+        health.update(_read_disk_health())
+        health.update(_read_external_work_procs())
+        garbage_paths = _scan_garbage_paths(state_dir, include_all_logs=False)
+        garbage_bytes = sum(_dir_size_bytes(p) for p in garbage_paths[:200])
+        health["garbage_mb"] = round(garbage_bytes / (1024 * 1024), 1)
+        health["garbage_items"] = len(garbage_paths)
+    return health
+
+
+def sweep_node_garbage(
+    *,
+    aggressive: bool = False,
+    state_dir: Path | None = None,
+    min_age_sec: int = 1800,
+) -> dict[str, Any]:
+    """Safely purge stale temp build/eval artifacts and oversized edge/plog files."""
+    now_ts = time.time()
+    edge_ttl = 60 if aggressive else max(60, int(min_age_sec))
+    shared_build_ttl = 600 if aggressive else max(600, int(min_age_sec))
+    plog_ttl = 3600 if aggressive else 86400
+    log_limit_bytes = (1 if aggressive else 5) * 1024 * 1024
+    keep_tail_bytes = 128 * 1024
+    active_jobs = _active_locked_job_ids(state_dir)
+
+    reclaimed_bytes = 0
+    removed_items = 0
+
+    for entry in _scan_garbage_paths(state_dir, include_all_logs=True):
+        if entry.is_symlink():
+            continue
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        # Oversized daemon log: stream-truncate in place keeping tail
+        if state_dir is not None and entry.parent == (state_dir / "logs"):
+            if st.st_size > log_limit_bytes:
+                try:
+                    freed = _truncate_log_tail_streaming(entry, keep_tail_bytes)
+                    if freed > 0:
+                        reclaimed_bytes += freed
+                        removed_items += 1
+                except OSError:
+                    pass
+            continue
+        # Never delete active running job directories held by sibling workers
+        if entry.name.startswith(EDGE_TMP_PREFIX):
+            jid = entry.name[len(EDGE_TMP_PREFIX) :]
+            if jid and jid in active_jobs:
+                continue
+        latest_mt = _latest_mtime(entry)
+        age = max(0.0, now_ts - latest_mt)
+        is_plog = "plog" in entry.parts
+        is_shared_build = entry.name.startswith(("kernel_meta_temp_", "ascend_build_"))
+        ttl = (
+            plog_ttl if is_plog else (shared_build_ttl if is_shared_build else edge_ttl)
+        )
+        if age < ttl:
+            continue
+        sz = _dir_size_bytes(entry)
+        try:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+            reclaimed_bytes += sz
+            removed_items += 1
+        except OSError:
+            continue
+
+    return {
+        "cleaned_at": datetime.now(UTC).isoformat(),
+        "reclaimed_mb": round(reclaimed_bytes / (1024 * 1024), 1),
+        "removed_items": removed_items,
+        "aggressive": bool(aggressive),
+    }
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    with tarfile.open(archive_path, mode="r:*") as tf:
+        for member in tf.getmembers():
+            member_path = (dest_resolved / member.name).resolve()
+            if not str(member_path).startswith(str(dest_resolved) + os.sep) and (
+                member_path != dest_resolved
+            ):
+                raise EdgeError(
+                    "UNSAFE_ARCHIVE",
+                    f"Tar member escapes target directory: {member.name}",
+                )
+            if member.issym() or member.islnk():
+                raise EdgeError(
+                    "UNSAFE_ARCHIVE",
+                    f"Symlink/hardlink not allowed in snapshot archive: {member.name}",
+                )
+        tf.extractall(dest_resolved)
+
+
+def _is_tar_archive(archive_path: Path) -> bool:
+    """Return True if archive_path has gzip magic (0x1f 0x8b) or is a valid tar archive."""
+    try:
+        with archive_path.open("rb") as fh:
+            magic = fh.read(2)
+        if magic == b"\x1f\x8b":
+            return True
+    except OSError:
+        return False
+    try:
+        return tarfile.is_tarfile(archive_path)
+    except OSError:
+        return False
+
+
+def _materialize_snapshot(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    patch_filename: str = "candidate.patch",
+) -> str:
+    """Extract tar archives or save plain-text patch artifacts into dest_dir."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if _is_tar_archive(archive_path):
+        _safe_extract_tar(archive_path, dest_dir)
+        return "tarball"
+    shutil.copyfile(archive_path, dest_dir / patch_filename)
+    return "patch"
+
+
+def _locate_code_root(workdir: Path) -> Path:
+    if (workdir / "build.sh").is_file() or (workdir / "op_kernel").is_dir():
+        return workdir
+    if (workdir / "code").is_dir():
+        return workdir / "code"
+    for child in sorted(workdir.iterdir()):
+        if child.is_dir() and (
+            (child / "build.sh").is_file() or (child / "op_kernel").is_dir()
+        ):
+            return child
+    return workdir
+
+
+def _run_guard_check(code_dir: Path) -> dict[str, Any]:
+    has_kernel = (code_dir / "op_kernel").is_dir()
+    has_host = (code_dir / "op_host").is_dir()
+    source_files = [
+        p
+        for p in code_dir.rglob("*")
+        if p.is_file()
+        and p.suffix in {".h", ".hpp", ".c", ".cc", ".cpp", ".py", ".sh", ".patch"}
+    ]
+    passed = bool(source_files)
+    return {
+        "passed": passed,
+        "has_op_kernel": has_kernel,
+        "has_op_host": has_host,
+        "source_file_count": len(source_files),
+    }
+
+
+def _run_cmd_with_capture(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float = 600.0,
+) -> tuple[int, str, str, float]:
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return proc.returncode, proc.stdout[-8192:], proc.stderr[-8192:], elapsed_ms
+    except subprocess.TimeoutExpired:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return 124, "", f"Command timed out after {timeout}s", elapsed_ms
+    except OSError as exc:
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        return 127, "", str(exc), elapsed_ms
+
+
+def _parse_latency_us(text: str) -> float | None:
+    patterns = [
+        r"(?:geomean|median|avg|latency|time)[_\s:=]+([0-9]+(?:\.[0-9]+)?)\s*(?:us|µs)",
+        r'"(?:geomean_us|median_us|latency_us)"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+    ]
+    for pat in patterns:
+        match = re.search(pat, text, flags=re.IGNORECASE)
+        if match:
+            try:
+                return float(match.group(1))
+            except ValueError:
+                pass
+    return None
+
+
+def _run_custom_eval_cmd(
+    eval_cmd: str,
+    *,
+    job: dict[str, Any],
+    workdir: Path,
+    base_dir: Path | None,
+    device_id: int,
+    mode: str,
+    ssh_host: str | None,
+) -> dict[str, Any]:
+    result_path = workdir / "apex_eval_result.json"
+    env = _sanitized_subproc_env()
+    env.update(
+        {
+            "APEX_JOB_ID": str(job.get("id") or job.get("job_id") or ""),
+            "APEX_JOB_KIND": str(job.get("job_kind") or job.get("kind") or "eval"),
+            "APEX_WORKDIR": str(workdir),
+            "APEX_CODE_DIR": str(_locate_code_root(workdir)),
+            "APEX_DEVICE_ID": str(device_id),
+            "APEX_RESULT_PATH": str(result_path),
+            "APEX_MODE": mode,
+        }
+    )
+    if base_dir is not None:
+        env["APEX_BASE_DIR"] = str(_locate_code_root(base_dir))
+    if ssh_host:
+        env["APEX_SSH_HOST"] = ssh_host
+
+    rc, stdout, stderr, elapsed_ms = _run_cmd_with_capture(
+        shlex.split(eval_cmd),
+        cwd=workdir,
+        env=env,
+        timeout=float(job.get("timeout_sec") or 900.0),
+    )
+    if result_path.is_file():
+        try:
+            parsed = json.loads(result_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                parsed.setdefault("status", "passed" if rc == 0 else "failed")
+                parsed.setdefault("duration_ms", round(elapsed_ms, 2))
+                return parsed
+        except (OSError, ValueError):
+            pass
+    if stdout.strip().startswith("{"):
+        try:
+            parsed = json.loads(stdout.strip())
+            if isinstance(parsed, dict):
+                parsed.setdefault("status", "passed" if rc == 0 else "failed")
+                parsed.setdefault("duration_ms", round(elapsed_ms, 2))
+                return parsed
+        except ValueError:
+            pass
+    return {
+        "status": "passed" if rc == 0 else "failed",
+        "exit_code": rc,
+        "duration_ms": round(elapsed_ms, 2),
+        "stdout_tail": stdout[-2048:],
+        "stderr_tail": stderr[-2048:],
+    }
+
+
+def _apply_patch_chain(
+    target_dir: Path,
+    patch_chain: list[str] | None,
+    fallback_patch_file: Path | None = None,
+) -> None:
+    """Apply ordered unified diff patches onto an extracted baseline source directory."""
+    patches = [p for p in (patch_chain or []) if isinstance(p, str) and p.strip()]
+    if not patches and fallback_patch_file and fallback_patch_file.is_file():
+        txt = fallback_patch_file.read_text(encoding="utf-8", errors="replace")
+        if txt.strip():
+            patches = [txt]
+    if not patches:
+        return
+
+    code_root = _locate_code_root(target_dir)
+    roots_to_try = [target_dir]
+    if code_root != target_dir:
+        roots_to_try.append(code_root)
+
+    git_bin = shutil.which("git")
+    patch_bin = shutil.which("patch")
+    env = _sanitized_subproc_env()
+
+    for idx, ptext in enumerate(patches, start=1):
+        tmp_patch = target_dir / f".apex_apply_{idx}.patch"
+        tmp_patch.write_text(ptext, encoding="utf-8")
+        applied = False
+        last_err = ""
+        try:
+            for root in roots_to_try:
+                if git_bin:
+                    rc, _out, err, _ = _run_cmd_with_capture(
+                        [git_bin, "apply", "--whitespace=nowarn", str(tmp_patch)],
+                        cwd=root,
+                        env=env,
+                        timeout=30.0,
+                    )
+                    if rc == 0:
+                        applied = True
+                        break
+                    last_err = err.strip()
+                if patch_bin:
+                    rc, _out, err, _ = _run_cmd_with_capture(
+                        [
+                            patch_bin,
+                            "-p1",
+                            "--batch",
+                            "--forward",
+                            "-i",
+                            str(tmp_patch),
+                        ],
+                        cwd=root,
+                        env=env,
+                        timeout=30.0,
+                    )
+                    if rc == 0:
+                        applied = True
+                        break
+                    last_err = err.strip()
+        finally:
+            tmp_patch.unlink(missing_ok=True)
+        if not applied:
+            raise EdgeError(
+                "PATCH_APPLY_FAILED",
+                f"Failed to apply unified diff #{idx}: {last_err[:300]}",
+            )
+
+
+def _builtin_cannjudge_submit(
+    *,
+    code_dir: Path,
+    session_path: Path,
+    problem_id: str,
+    timeout_sec: float = 900.0,
+) -> dict[str, Any]:
+    """Built-in local CANNJudge submitter using stdlib urllib + local session.json (cookies stay local)."""
+    sess_file = session_path.expanduser()
+    if not sess_file.is_file():
+        raise EdgeError(
+            "SESSION_FILE_MISSING",
+            f"Local CANNJudge session file not found: {sess_file}",
+        )
+    sess_raw = json.loads(sess_file.read_text(encoding="utf-8"))
+    user_id = str(sess_raw.get("user_id") or "").strip()
+    cookies = sess_raw.get("cookies") or []
+    cookie_pairs = [
+        f"{c['name']}={c['value']}"
+        for c in cookies
+        if isinstance(c, dict) and c.get("name") and c.get("value") is not None
+    ]
+    if not user_id or not cookie_pairs:
+        raise EdgeError(
+            "SESSION_INVALID",
+            "Local CANNJudge session.json is missing user_id or cookies; please re-login locally",
+        )
+    cookie_header = "; ".join(cookie_pairs)
+    opener = build_opener(_NoRedirect())
+
+    def _cj_json(
+        method: str, path: str, body: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        url = f"{CANNJUDGE_BASE_URL}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "Cookie": cookie_header,
+            "Accept": "application/json",
+            "User-Agent": "ascend-apex-edge/2.5",
+        }
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = Request(url, data=data, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=30.0) as resp:
+                raw = resp.read(MAX_JSON_RESPONSE_BYTES)
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except HTTPError as exc:
+            detail = exc.read(4096).decode("utf-8", errors="replace")[:300]
+            raise EdgeError(
+                "CANNJUDGE_HTTP_ERROR",
+                f"CANNJudge {method} {path} HTTP {exc.code}: {detail}",
+            ) from exc
+        except (URLError, OSError, ValueError) as exc:
+            raise EdgeError(
+                "CANNJUDGE_NET_ERROR", f"CANNJudge request failed: {exc}"
+            ) from exc
+
+    pid = str(problem_id or "").strip()
+    if not pid:
+        for cand_mf in (
+            code_dir / ".cannjudge-project.json",
+            code_dir / "code" / ".cannjudge-project.json",
+        ):
+            if cand_mf.is_file():
+                try:
+                    mf = json.loads(cand_mf.read_text(encoding="utf-8-sig"))
+                    if mf.get("problem_id"):
+                        pid = str(mf["problem_id"]).strip()
+                        break
+                except (OSError, ValueError):
+                    pass
+    if not pid:
+        raise EdgeError(
+            "PROBLEM_ID_MISSING", "Missing problem_id for CANNJudge submission"
+        )
+
+    tpl_resp = _cj_json(
+        "GET",
+        f"/api/problems/{quote(pid, safe='')}/template?userId={quote(user_id, safe='')}",
+    )
+    tpl_data = tpl_resp.get("data", tpl_resp) if isinstance(tpl_resp, dict) else {}
+    items = tpl_data.get("files") if isinstance(tpl_data, dict) else None
+    if not isinstance(items, list) or not items:
+        raise EdgeError("TEMPLATE_EMPTY", "CANNJudge template returned no files")
+
+    editable = [
+        it for it in items if isinstance(it, dict) and it.get("editable") is not False
+    ]
+    req_paths = [str(it["path"]) for it in editable if it.get("path")]
+    proj_root: Path | None = None
+    for cand_root in (
+        code_dir,
+        code_dir / "code",
+        code_dir / "project",
+        code_dir / "project" / "code",
+        _locate_code_root(code_dir),
+    ):
+        if cand_root.is_dir() and all((cand_root / p).is_file() for p in req_paths):
+            proj_root = cand_root
+            break
+    if proj_root is None:
+        raise EdgeError(
+            "EDITABLE_FILES_MISSING",
+            f"Candidate directory {code_dir} is missing required template files: {req_paths[:4]}",
+        )
+
+    for it in items:
+        if not isinstance(it, dict) or it.get("editable") is not False:
+            continue
+        rel_p = str(it.get("path") or "")
+        fp = proj_root / rel_p
+        if fp.is_file():
+            local_txt = fp.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+            tpl_txt = str(it.get("content") or "").replace("\r\n", "\n")
+            if local_txt != tpl_txt:
+                raise EdgeError(
+                    "READONLY_TEMPLATE_MODIFIED",
+                    f"Read-only template file was modified: {rel_p}",
+                )
+
+    files_payload = []
+    for rel_p in req_paths:
+        content = (proj_root / rel_p).read_text(encoding="utf-8-sig")
+        if not content.strip():
+            raise EdgeError("EMPTY_EDITABLE_FILE", f"Editable file is empty: {rel_p}")
+        files_payload.append({"path": rel_p, "content": content})
+
+    sub_resp = _cj_json(
+        "POST",
+        "/api/submissions/submit",
+        {"problemId": pid, "userId": user_id, "files": files_payload},
+    )
+    sub_id = str((sub_resp.get("data") or {}).get("submissionId") or "").strip()
+    if not sub_id:
+        raise EdgeError("SUBMIT_NO_ID", "CANNJudge did not return submissionId")
+
+    deadline = time.monotonic() + max(60.0, float(timeout_sec))
+    result_obj: dict[str, Any] = {}
+    while True:
+        result_obj = _cj_json("GET", f"/api/submissions/{quote(sub_id, safe='')}")
+        st = str(result_obj.get("status") or "")
+        if st in CANNJUDGE_TERMINAL_STATUSES:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(4.0, remaining))
+
+    vis_times: dict[str, float] = {}
+    best_times: dict[str, float] = {}
+    tcs = result_obj.get("result")
+    if isinstance(tcs, list):
+        for idx, tc in enumerate(tcs, start=1):
+            if not isinstance(tc, dict):
+                continue
+            tv = tc.get("time")
+            bv = tc.get("best_time")
+            if isinstance(tv, (int, float)) and not isinstance(tv, bool):
+                vis_times[f"case_{idx}"] = float(tv)
+            if isinstance(bv, (int, float)) and not isinstance(bv, bool):
+                best_times[f"case_{idx}"] = float(bv)
+
+    raw_score = result_obj.get("score")
+    score_val = (
+        float(raw_score)
+        if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+        else None
+    )
+    return {
+        "submission_id": sub_id,
+        "status": str(result_obj.get("status") or "Error"),
+        "score": score_val,
+        "vis_times": vis_times or None,
+        "best_times": best_times or None,
+        "error": str(result_obj.get("msg") or "")[:500]
+        if str(result_obj.get("status") or "") not in {"Pass", "Accepted"}
+        else "",
+    }
+
+
+def run_npu_pipeline(
+    *,
+    job: dict[str, Any],
+    workdir: Path,
+    device_id: int,
+    env_info: dict[str, Any],
+    eval_cmd: str | None = None,
+    mode: str = "local",
+    ssh_host: str | None = None,
+    base_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Execute structured NPU evaluation: guard_check -> accuracy -> memcheck -> rmit_bench."""
+    if eval_cmd:
+        return _run_custom_eval_cmd(
+            eval_cmd,
+            job=job,
+            workdir=workdir,
+            base_dir=base_dir,
+            device_id=device_id,
+            mode=mode,
+            ssh_host=ssh_host,
+        )
+
+    if mode == "ssh":
+        return {
+            "status": "failed",
+            "failed_stage": "config",
+            "error": "SSH mode requires --eval-cmd (or run apex_edge.py directly on the NPU host)",
+            "stages": {},
+        }
+
+    code_dir = _locate_code_root(workdir)
+    stages: dict[str, Any] = {}
+    guard = _run_guard_check(code_dir)
+    stages["guard_check"] = guard
+    if not guard["passed"]:
+        return {
+            "status": "failed",
+            "failed_stage": "guard_check",
+            "stages": stages,
+        }
+
+    run_env = _sanitized_subproc_env()
+    run_env["DEVICE_ID"] = str(device_id)
+    cann_home = str(env_info.get("cann_home") or "")
+    set_env = Path(cann_home) / "set_env.sh" if cann_home else None
+    prefix_shell = (
+        f"source {shlex.quote(str(set_env))} && "
+        if set_env and set_env.is_file()
+        else ""
+    )
+
+    # Stage 2: accuracy
+    if (code_dir / "build.sh").is_file() and env_info.get("npu_smi_available"):
+        rc, out, err, dur = _run_cmd_with_capture(
+            [
+                "bash",
+                "-lc",
+                f"{prefix_shell}DEVICE_ID={int(device_id)} bash build.sh -j4 -e",
+            ],
+            cwd=code_dir,
+            env=run_env,
+            timeout=600.0,
+        )
+        stages["accuracy"] = {
+            "passed": rc == 0,
+            "exit_code": rc,
+            "duration_ms": round(dur, 2),
+            "stderr_tail": err[-1024:],
+        }
+        if rc != 0:
+            return {"status": "failed", "failed_stage": "accuracy", "stages": stages}
+    elif env_info.get("npu_smi_available") and not (code_dir / "build.sh").is_file():
+        stages["accuracy"] = {
+            "passed": False,
+            "reason": "missing_build_sh_in_snapshot",
+        }
+        return {"status": "failed", "failed_stage": "accuracy", "stages": stages}
+    else:
+        stages["accuracy"] = {
+            "passed": True,
+            "skipped": True,
+            "reason": "no_local_npu_or_build_sh",
+        }
+
+    # Stage 3: mssanitizer -t memcheck
+    mssanitizer = shutil.which("mssanitizer")
+    if (
+        mssanitizer
+        and (code_dir / "build.sh").is_file()
+        and env_info.get("npu_smi_available")
+    ):
+        rc, _out, err, dur = _run_cmd_with_capture(
+            [
+                "bash",
+                "-lc",
+                f"{prefix_shell}{shlex.quote(mssanitizer)} -t memcheck -- bash build.sh -j4 -e",
+            ],
+            cwd=code_dir,
+            env=run_env,
+            timeout=600.0,
+        )
+        stages["memcheck"] = {
+            "passed": rc == 0,
+            "exit_code": rc,
+            "duration_ms": round(dur, 2),
+            "stderr_tail": err[-1024:],
+        }
+        if rc != 0:
+            return {"status": "failed", "failed_stage": "memcheck", "stages": stages}
+    else:
+        stages["memcheck"] = {
+            "passed": True,
+            "skipped": True,
+            "reason": "mssanitizer_unavailable",
+        }
+
+    # Stage 4: rmit_bench
+    bench_script = None
+    for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
+        if (code_dir / candidate).is_file():
+            bench_script = code_dir / candidate
+            break
+    latency_us: float | None = None
+    if bench_script is not None and env_info.get("npu_smi_available"):
+        runner = "python3" if bench_script.suffix == ".py" else "bash"
+        rc, out, err, dur = _run_cmd_with_capture(
+            [
+                "bash",
+                "-lc",
+                f"{prefix_shell}DEVICE_ID={int(device_id)} {runner} {shlex.quote(str(bench_script))}",
+            ],
+            cwd=code_dir,
+            env=run_env,
+            timeout=600.0,
+        )
+        latency_us = _parse_latency_us(out)
+        stages["rmit_bench"] = {
+            "passed": rc == 0,
+            "exit_code": rc,
+            "duration_ms": round(dur, 2),
+            "latency_us": latency_us,
+            "stderr_tail": err[-1024:],
+        }
+        if rc != 0:
+            return {"status": "failed", "failed_stage": "rmit_bench", "stages": stages}
+    else:
+        stages["rmit_bench"] = {
+            "passed": True,
+            "skipped": True,
+            "reason": "bench_harness_unavailable",
+            "latency_us": None,
+        }
+
+    payload = job.get("payload") or job.get("payload_json") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    job_metrics = job.get("metrics") if isinstance(job.get("metrics"), dict) else {}
+    bench_profile = (
+        job.get("bench_profile") if isinstance(job.get("bench_profile"), dict) else {}
+    )
+    raw_baseline = (
+        job.get("baseline_latency_us")
+        if job.get("baseline_latency_us") is not None
+        else (
+            job_metrics.get("baseline_latency_us")
+            if job_metrics.get("baseline_latency_us") is not None
+            else (
+                payload.get("baseline_latency_us")
+                if payload.get("baseline_latency_us") is not None
+                else bench_profile.get("baseline_latency_us")
+            )
+        )
+    )
+    baseline_latency_us: float | None = None
+    if isinstance(raw_baseline, (int, float)) and not isinstance(raw_baseline, bool):
+        if float(raw_baseline) > 0:
+            baseline_latency_us = float(raw_baseline)
+
+    # If no explicit baseline_latency_us is set but base_dir has a bench harness on NPU, measure baseline live
+    if (
+        baseline_latency_us is None
+        and latency_us is not None
+        and base_dir is not None
+        and env_info.get("npu_smi_available")
+    ):
+        base_code = _locate_code_root(base_dir)
+        base_bench = None
+        for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
+            if (base_code / candidate).is_file():
+                base_bench = base_code / candidate
+                break
+        if base_bench is not None:
+            b_runner = "python3" if base_bench.suffix == ".py" else "bash"
+            b_rc, b_out, _b_err, _b_dur = _run_cmd_with_capture(
+                [
+                    "bash",
+                    "-lc",
+                    f"{prefix_shell}DEVICE_ID={int(device_id)} {b_runner} {shlex.quote(str(base_bench))}",
+                ],
+                cwd=base_code,
+                env=run_env,
+                timeout=600.0,
+            )
+            if b_rc == 0:
+                parsed_b = _parse_latency_us(b_out)
+                if parsed_b is not None and parsed_b > 0:
+                    baseline_latency_us = parsed_b
+
+    if latency_us is not None and latency_us > 0 and baseline_latency_us is not None:
+        local_proxy = round(baseline_latency_us / latency_us, 4)
+    else:
+        local_proxy = 1.0
+
+    return {
+        "status": "passed",
+        "latency_us": latency_us,
+        "local_proxy": local_proxy,
+        "stages": stages,
+        "soc_name": env_info.get("soc_name"),
+        "cann_version": env_info.get("cann_version"),
+    }
+
+
+def run_ab_verify(
+    *,
+    job: dict[str, Any],
+    cand_dir: Path,
+    base_dir: Path,
+    device_id: int,
+    env_info: dict[str, Any],
+    eval_cmd: str | None = None,
+    mode: str = "local",
+    ssh_host: str | None = None,
+) -> dict[str, Any]:
+    """Run interleaved A/B verification comparing candidate against baseline."""
+    payload = job.get("payload") or job.get("payload_json") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    if eval_cmd:
+        res = _run_custom_eval_cmd(
+            eval_cmd,
+            job=job,
+            workdir=cand_dir,
+            base_dir=base_dir,
+            device_id=device_id,
+            mode=mode,
+            ssh_host=ssh_host,
+        )
+        if not res.get("winner_rule_id") and res.get("status") == "passed":
+            ab_ok = res.get("ab_passed")
+            if ab_ok is None:
+                sp = res.get("speedup_geomean")
+                ab_ok = True if not isinstance(sp, (int, float)) else float(sp) >= 1.0
+            winner = (
+                payload.get("candidate_rule_id")
+                if bool(ab_ok)
+                else payload.get("incumbent_rule_id")
+            )
+            if winner is not None:
+                res["winner_rule_id"] = winner
+        return res
+
+    rounds = max(1, min(int(job.get("rounds") or 3), 10))
+    base_times: list[float] = []
+    cand_times: list[float] = []
+    for _ in range(rounds):
+        base_res = run_npu_pipeline(
+            job=job,
+            workdir=base_dir,
+            device_id=device_id,
+            env_info=env_info,
+            mode=mode,
+            ssh_host=ssh_host,
+        )
+        if base_res.get("status") != "passed":
+            return {
+                "status": "failed",
+                "failed_stage": "ab_base",
+                "base_result": base_res,
+            }
+        cand_res = run_npu_pipeline(
+            job=job,
+            workdir=cand_dir,
+            device_id=device_id,
+            env_info=env_info,
+            mode=mode,
+            ssh_host=ssh_host,
+        )
+        if cand_res.get("status") != "passed":
+            return {
+                "status": "failed",
+                "failed_stage": "ab_candidate",
+                "candidate_result": cand_res,
+            }
+        if isinstance(base_res.get("latency_us"), (int, float)):
+            base_times.append(float(base_res["latency_us"]))
+        if isinstance(cand_res.get("latency_us"), (int, float)):
+            cand_times.append(float(cand_res["latency_us"]))
+
+    speedup: float | None = None
+    if base_times and cand_times:
+        base_med = statistics.median(base_times)
+        cand_med = statistics.median(cand_times)
+        if cand_med > 0:
+            speedup = round(base_med / cand_med, 4)
+
+    ab_passed = True if speedup is None else speedup >= 1.0
+    winner_rule_id = (
+        payload.get("candidate_rule_id")
+        if ab_passed
+        else payload.get("incumbent_rule_id")
+    )
+
+    return {
+        "status": "passed",
+        "kind": "ab_verify",
+        "rounds": rounds,
+        "a_times_us": base_times,
+        "b_times_us": cand_times,
+        "speedup_geomean": speedup,
+        "ab_passed": ab_passed,
+        "winner_rule_id": winner_rule_id,
+    }
+
+
+def _card_lock_path(
+    env_info: dict[str, Any],
+    device_id: int,
+    ssh_host: str | None,
+    state_dir: Path | None = None,
+) -> Path:
+    host_raw = str(ssh_host or env_info.get("hostname") or "local").strip().lower()
+    host_slug = re.sub(r"[^a-z0-9._-]+", "_", host_raw)[:48] or "local"
+    lock_dir = (state_dir or Path(DEFAULT_STATE_DIR).expanduser()) / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(lock_dir, 0o700)
+    except OSError:
+        pass
+    return lock_dir / f"{EDGE_TMP_PREFIX}lock_{host_slug}_dev{int(device_id)}.lock"
+
+
+class _HeartbeatKeepalive:
+    """Background heartbeat thread preventing Hub 90s offline reap during long NPU/Judge jobs."""
+
+    def __init__(self, send_fn: Any, interval_s: float = 20.0) -> None:
+        self._send_fn = send_fn
+        self._interval = max(10.0, float(interval_s))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> _HeartbeatKeepalive:
+        def _loop() -> None:
+            while not self._stop.wait(self._interval):
+                try:
+                    self._send_fn()
+                except Exception as exc:
+                    print(
+                        f"[warn] keepalive heartbeat failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def _execute_npu_job(
+    client: EdgeHubClient,
+    job: dict[str, Any],
+    *,
+    device_id: int,
+    env_info: dict[str, Any],
+    eval_cmd: str | None,
+    mode: str,
+    ssh_host: str | None,
+    state_dir: Path | None = None,
+    keepalive_fn: Any = None,
+) -> None:
+    job_id = str(job.get("id") or job.get("job_id") or "")
+    if not job_id:
+        return
+    kind = str(job.get("job_kind") or job.get("kind") or "eval")
+    payload = job.get("payload") or job.get("payload_json") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+    work_root = Path(tempfile.gettempdir()) / f"{EDGE_TMP_PREFIX}{job_id}"
+    cand_dir = work_root / "candidate"
+    base_dir = work_root / "baseline"
+    lock_fd: int | None = None
+    created_work_root = False
+    try:
+        try:
+            import fcntl
+
+            lock_path = _card_lock_path(
+                env_info, device_id, ssh_host, state_dir=state_dir
+            )
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            os.ftruncate(lock_fd, 0)
+            os.write(lock_fd, f"{os.getpid()}:{job_id}\n".encode("utf-8"))
+        except ImportError:
+            lock_fd = None
+        except BlockingIOError as lock_exc:
+            if lock_fd is not None:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = None
+            raise EdgeError(
+                "CARD_BUSY_LOCAL_LOCK",
+                f"Device {device_id} is already exclusively locked by another local apex-edge process",
+            ) from lock_exc
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        created_work_root = True
+        base_url = (
+            job.get("base_snapshot_url")
+            or payload.get("base_snapshot_url")
+            or (
+                f"/api/v1/snapshots/{job['base_snapshot_id']}/download"
+                if job.get("base_snapshot_id")
+                else (
+                    f"/api/v1/snapshots/{payload['base_snapshot_id']}/download"
+                    if payload.get("base_snapshot_id")
+                    else None
+                )
+            )
+        )
+        base_sha256 = job.get("base_snapshot_sha256") or payload.get(
+            "base_snapshot_sha256"
+        )
+        base_archive = work_root / "baseline.artifact"
+        base_downloaded = False
+
+        snap_url = (
+            job.get("download_path")
+            or job.get("snapshot_url")
+            or (
+                f"/api/v1/snapshots/{job['snapshot_id']}/download"
+                if job.get("snapshot_id")
+                else None
+            )
+        )
+        if snap_url:
+            archive = work_root / "candidate.artifact"
+            client.download_file(
+                str(snap_url),
+                archive,
+                expected_sha256=job.get("snapshot_sha256"),
+            )
+            if _is_tar_archive(archive):
+                _safe_extract_tar(archive, cand_dir)
+            else:
+                if base_url:
+                    client.download_file(
+                        str(base_url),
+                        base_archive,
+                        expected_sha256=base_sha256,
+                    )
+                    base_downloaded = True
+                    _materialize_snapshot(
+                        base_archive, cand_dir, patch_filename="baseline.patch"
+                    )
+                shutil.copyfile(archive, cand_dir / "candidate.patch")
+                raw_chain = job.get("patch_chain") or payload.get("patch_chain")
+                patch_chain = list(raw_chain) if isinstance(raw_chain, list) else None
+                if base_downloaded:
+                    _apply_patch_chain(
+                        cand_dir,
+                        patch_chain,
+                        fallback_patch_file=cand_dir / "candidate.patch",
+                    )
+
+        if kind == "ab_verify":
+            base_dir.mkdir(parents=True, exist_ok=True)
+            if base_url:
+                if not base_downloaded:
+                    client.download_file(
+                        str(base_url),
+                        base_archive,
+                        expected_sha256=base_sha256,
+                    )
+                _materialize_snapshot(
+                    base_archive, base_dir, patch_filename="baseline.patch"
+                )
+            raw_report = run_ab_verify(
+                job=job,
+                cand_dir=cand_dir,
+                base_dir=base_dir,
+                device_id=device_id,
+                env_info=env_info,
+                eval_cmd=eval_cmd,
+                mode=mode,
+                ssh_host=ssh_host,
+            )
+        else:
+            eval_base_dir: Path | None = None
+            if base_downloaded and _is_tar_archive(base_archive):
+                base_dir.mkdir(parents=True, exist_ok=True)
+                _safe_extract_tar(base_archive, base_dir)
+                eval_base_dir = base_dir
+            raw_report = run_npu_pipeline(
+                job=job,
+                workdir=cand_dir,
+                device_id=device_id,
+                env_info=env_info,
+                eval_cmd=eval_cmd,
+                mode=mode,
+                ssh_host=ssh_host,
+                base_dir=eval_base_dir,
+            )
+        raw_status = str(raw_report.get("status") or "failed")
+        norm_status = "passed" if raw_status == "passed" else "failed"
+        stages = raw_report.get("stages") or {}
+        metrics = {
+            **{
+                k: v
+                for k, v in raw_report.items()
+                if k not in {"status", "step", "log_excerpt"}
+            },
+            "guard_passed": bool(
+                stages.get("guard_check", {}).get("passed", norm_status == "passed")
+            ),
+            "accuracy_passed": bool(
+                stages.get("accuracy", {}).get("passed", norm_status == "passed")
+            ),
+            "sanitizer_passed": bool(
+                stages.get("memcheck", {}).get("passed", norm_status == "passed")
+            ),
+        }
+        if kind == "ab_verify" and not metrics.get("winner_rule_id"):
+            ab_passed = bool(raw_report.get("ab_passed", norm_status == "passed"))
+            winner = (
+                payload.get("candidate_rule_id")
+                if ab_passed
+                else payload.get("incumbent_rule_id")
+            )
+            if winner is not None:
+                metrics["winner_rule_id"] = winner
+        report = {
+            "status": norm_status,
+            "step": str(raw_report.get("failed_stage") or "done"),
+            "log_excerpt": str(raw_report.get("error") or "")[:19000],
+            "metrics": metrics,
+        }
+    except Exception as exc:
+        report = {
+            "status": "failed",
+            "step": "edge_exception",
+            "log_excerpt": str(exc)[:19000],
+            "metrics": {"error": str(exc)},
+        }
+    finally:
+        if lock_fd is not None:
+            try:
+                import fcntl
+
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                os.close(lock_fd)
+            except Exception:
+                pass
+        if created_work_root:
+            cleanup_edge_artifacts(job_id)
+
+    try:
+        client.request_json("POST", f"/api/v1/compute/jobs/{job_id}/report", report)
+    except EdgeError as exc:
+        if exc.status_code == 404:
+            print(
+                f"[warn] job {job_id} report returned 404 (likely released/cancelled); ignoring",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        raise
+
+
+def _execute_judge_job(
+    client: EdgeHubClient,
+    job: dict[str, Any],
+    *,
+    kind: str,
+    session_path: Path,
+    submit_cmd: str | None,
+) -> None:
+    submission_record_id = str(
+        job.get("submission_row_id")
+        or job.get("id")
+        or job.get("submission_record_id")
+        or ""
+    )
+    if not submission_record_id:
+        return
+    action = str(job.get("action") or kind)
+    work_root = (
+        Path(tempfile.gettempdir()) / f"{EDGE_TMP_PREFIX}judge_{submission_record_id}"
+    )
+    try:
+        code_dir = work_root / "code"
+        code_dir.mkdir(parents=True, exist_ok=True)
+        base_url = job.get("base_snapshot_url") or (
+            f"/api/v1/snapshots/{job['base_snapshot_id']}/download"
+            if job.get("base_snapshot_id")
+            else None
+        )
+        snap_url = (
+            job.get("download_path")
+            or job.get("snapshot_url")
+            or (
+                f"/api/v1/snapshots/{job['snapshot_id']}/download"
+                if job.get("snapshot_id")
+                else None
+            )
+        )
+        if snap_url:
+            archive = work_root / "submission.artifact"
+            client.download_file(
+                str(snap_url),
+                archive,
+                expected_sha256=job.get("snapshot_sha256"),
+            )
+            if _is_tar_archive(archive):
+                _safe_extract_tar(archive, code_dir)
+            else:
+                base_downloaded = False
+                if base_url:
+                    base_archive = work_root / "baseline.artifact"
+                    client.download_file(
+                        str(base_url),
+                        base_archive,
+                        expected_sha256=job.get("base_snapshot_sha256"),
+                    )
+                    _materialize_snapshot(
+                        base_archive, code_dir, patch_filename="baseline.patch"
+                    )
+                    base_downloaded = True
+                shutil.copyfile(archive, code_dir / "candidate.patch")
+                raw_chain = job.get("patch_chain")
+                patch_chain = list(raw_chain) if isinstance(raw_chain, list) else None
+                if base_downloaded:
+                    _apply_patch_chain(
+                        code_dir,
+                        patch_chain,
+                        fallback_patch_file=code_dir / "candidate.patch",
+                    )
+
+        if not submit_cmd:
+            parsed = _builtin_cannjudge_submit(
+                code_dir=code_dir,
+                session_path=session_path,
+                problem_id=str(job.get("problem_id") or ""),
+                timeout_sec=float(job.get("timeout_sec") or 900.0),
+            )
+            rc = 0 if not parsed.get("error") else 1
+            stderr = str(parsed.get("error") or "")
+        else:
+            env = _sanitized_subproc_env()
+            env.update(
+                {
+                    "APEX_SUBMISSION_RECORD_ID": submission_record_id,
+                    "APEX_RUN_ID": str(job.get("run_id") or ""),
+                    "APEX_ACTION": action,
+                    "APEX_SUBMIT_KIND": kind,
+                    "APEX_WORKDIR": str(code_dir),
+                    "APEX_SESSION_PATH": str(session_path.expanduser()),
+                    "APEX_NOTE": str(job.get("note") or ""),
+                }
+            )
+            rc, stdout, stderr, _dur = _run_cmd_with_capture(
+                shlex.split(submit_cmd),
+                cwd=work_root,
+                env=env,
+                timeout=float(job.get("timeout_sec") or 600.0),
+            )
+            parsed = {}
+            if stdout.strip():
+                last_line = stdout.strip().splitlines()[-1]
+                try:
+                    candidate = json.loads(stdout.strip())
+                    if isinstance(candidate, dict):
+                        parsed = candidate
+                except ValueError:
+                    try:
+                        candidate = json.loads(last_line)
+                        if isinstance(candidate, dict):
+                            parsed = candidate
+                    except ValueError:
+                        pass
+
+        session_meta = read_session_metadata(session_path)
+        err_msg = (
+            ""
+            if rc == 0
+            else str(parsed.get("error") or stderr[-500:] or f"rc={rc}")[:500]
+        )
+        report = {
+            "submission_id": str(parsed.get("submission_id") or ""),
+            "status": str(parsed.get("status") or ("Pass" if rc == 0 else "Failed")),
+            "score": parsed.get("score"),
+            "vis_times": parsed.get("vis_times"),
+            "best_times": parsed.get("best_times"),
+            "est_hid": parsed.get("est_hid"),
+            "hv": parsed.get("hv"),
+            "daily_used": parsed.get("daily_used"),
+            "cookie_expires_at": session_meta.get("cookie_expires_at"),
+            "error_message": err_msg,
+        }
+    except Exception as exc:
+        session_meta = read_session_metadata(session_path)
+        report = {
+            "submission_id": "",
+            "status": "SUBMIT_ERROR",
+            "score": None,
+            "vis_times": None,
+            "best_times": None,
+            "est_hid": None,
+            "hv": None,
+            "daily_used": None,
+            "cookie_expires_at": session_meta.get("cookie_expires_at"),
+            "error_message": str(exc)[:500],
+        }
+    finally:
+        cleanup_edge_artifacts(f"judge_{submission_record_id}")
+
+    client.request_json(
+        "POST",
+        f"/api/v1/judge/submissions/{submission_record_id}/report",
+        report,
+    )
+
+
+def _state_dir(args: argparse.Namespace) -> Path:
+    raw = (
+        getattr(args, "state_dir", "")
+        or os.environ.get("APEX_EDGE_HOME", "")
+        or DEFAULT_STATE_DIR
+    )
+    return Path(raw).expanduser()
+
+
+def _worker_slug(args: argparse.Namespace) -> str:
+    role = getattr(args, "role", "edge")
+    if role == "submitter":
+        default_name = (
+            f"submitter-{getattr(args, 'kind', 'probe')}-{socket.gethostname()}"
+        )
+    elif role == "skill-sync":
+        default_name = f"skill-sync-{socket.gethostname()}"
+    else:
+        default_name = (
+            f"{role}-{socket.gethostname()}-dev{getattr(args, 'device_id', 0)}"
+        )
+    raw = getattr(args, "name", "") or getattr(args, "label", "") or default_name
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(raw).strip()).strip("-")[:64]
+    return slug or "apex-edge"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _pid_is_apex_edge(pid: int) -> bool:
+    """Verify PID actually belongs to an apex_edge.py process before signaling (guards PID reuse)."""
+    if not _pid_alive(pid):
+        return False
+    proc_cmd = Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.is_file():
+        try:
+            raw = proc_cmd.read_bytes().decode("utf-8", errors="replace")
+            return "apex_edge" in raw
+        except OSError:
+            return False
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return res.returncode == 0 and "apex_edge" in (res.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _stop_pid(pid: int, timeout_s: float = 3.0) -> bool:
+    if not _pid_alive(pid):
+        return True
+    if not _pid_is_apex_edge(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return not _pid_alive(pid)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    if _pid_is_apex_edge(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return not _pid_alive(pid)
+
+
+def _spawn_daemon(args: argparse.Namespace) -> int:
+    # Validate hub_url and token BEFORE touching any running old daemon
+    hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
+    tok = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    normalize_origin(hub_url)
+    _validate_token(tok)
+
+    base_dir = _state_dir(args)
+    pid_dir = base_dir / "pids"
+    log_dir = base_dir / "logs"
+    pid_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    slug = _worker_slug(args)
+    pid_file = pid_dir / f"{slug}.json"
+    log_file = log_dir / f"{slug}.log"
+
+    if pid_file.exists():
+        try:
+            old_meta = json.loads(pid_file.read_text(encoding="utf-8"))
+            old_pid = int(old_meta.get("pid") or 0)
+            if old_pid and _pid_is_apex_edge(old_pid):
+                _stop_pid(old_pid, timeout_s=3.0)
+        except Exception:
+            pass
+
+    child_cmd: list[str] = [
+        sys.executable,
+        os.path.abspath(__file__),
+        "run",
+        "--_daemon-child",
+        "--role",
+        str(args.role),
+        "--hub-url",
+        str(hub_url),
+        "--timeout",
+        str(args.timeout),
+        "--poll-interval",
+        str(args.poll_interval),
+        "--mode",
+        str(args.mode),
+        "--device-id",
+        str(args.device_id),
+        "--visibility",
+        str(args.visibility),
+        "--kind",
+        str(args.kind),
+        "--session",
+        str(args.session),
+        "--state-dir",
+        str(base_dir),
+    ]
+    if args.name:
+        child_cmd.extend(["--name", str(args.name)])
+    if args.ssh_host:
+        child_cmd.extend(["--ssh-host", str(args.ssh_host)])
+    if args.eval_cmd:
+        child_cmd.extend(["--eval-cmd", str(args.eval_cmd)])
+    if args.label:
+        child_cmd.extend(["--label", str(args.label)])
+    if args.submit_cmd:
+        child_cmd.extend(["--submit-cmd", str(args.submit_cmd)])
+    if getattr(args, "no_auto_skill_sync", False):
+        child_cmd.append("--no-auto-skill-sync")
+    if getattr(args, "skill_dir", None) and args.skill_dir != DEFAULT_CONTEST_KIT_DIR:
+        child_cmd.extend(["--skill-dir", str(args.skill_dir)])
+    if (
+        getattr(args, "skill_sync_interval", None)
+        and float(args.skill_sync_interval) != DEFAULT_SKILL_SYNC_INTERVAL_SEC
+    ):
+        child_cmd.extend(["--skill-sync-interval", str(args.skill_sync_interval)])
+    if args.once:
+        child_cmd.append("--once")
+
+    if args.role in {"submitter", "both"}:
+        _guard_submitter_account_isolation(
+            base_dir, kind=str(args.kind), session_path=args.session
+        )
+
+    child_env = os.environ.copy()
+    if tok:
+        child_env["APEX_HUB_TOKEN"] = tok
+
+    with open(log_file, "a", encoding="utf-8") as log_fh:
+        log_fh.write(
+            f"\n=== apex-edge daemon start ({datetime.now(UTC).isoformat()}) slug={slug} ===\n"
+        )
+        log_fh.flush()
+        proc = subprocess.Popen(
+            child_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+            env=child_env,
+        )
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            if rc == 0 and args.once:
+                print(
+                    json.dumps(
+                        {
+                            "event": "daemon_once_completed",
+                            "slug": slug,
+                            "log_path": str(log_file),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
+                )
+                return 0
+            tail = ""
+            try:
+                tail = "\n".join(
+                    log_file.read_text(encoding="utf-8", errors="replace").splitlines()[
+                        -15:
+                    ]
+                )
+            except Exception:
+                pass
+            raise EdgeError(
+                "DAEMON_EXITED",
+                f"Background worker exited immediately (code={rc}). Log ({log_file}):\n{tail}",
+            )
+        time.sleep(0.15)
+
+    sub_meta = (
+        read_session_metadata(args.session)
+        if args.role in {"submitter", "both"}
+        else {}
+    )
+    meta = {
+        "slug": slug,
+        "pid": proc.pid,
+        "role": args.role,
+        "kind": args.kind if args.role in {"submitter", "both"} else None,
+        "name": args.name or args.label or slug,
+        "device_id": args.device_id,
+        "hub_url": hub_url,
+        "log_path": str(log_file),
+        "session_path": str(Path(args.session).expanduser().resolve())
+        if args.role in {"submitter", "both"}
+        else None,
+        "account_fingerprint": sub_meta.get("account_fingerprint"),
+        "user_id_masked": sub_meta.get("user_id_masked"),
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    pid_file.write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(
+        json.dumps({"event": "daemon_started", **meta}, ensure_ascii=False), flush=True
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    pid_dir = _state_dir(args) / "pids"
+    items: list[dict[str, Any]] = []
+    if pid_dir.exists():
+        for pf in sorted(pid_dir.glob("*.json")):
+            try:
+                meta = json.loads(pf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            pid = int(meta.get("pid") or 0)
+            alive = _pid_alive(pid)
+            items.append({**meta, "running": alive})
+    if not items:
+        print("当前没有后台运行的 apex-edge 节点。")
+        return 0
+    for it in items:
+        state_txt = "运行中" if it["running"] else "已停止"
+        print(
+            f"[{state_txt}] {it.get('slug')}  pid={it.get('pid')}  role={it.get('role')}  "
+            f"dev={it.get('device_id')}  log={it.get('log_path')}"
+        )
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    pid_dir = _state_dir(args) / "pids"
+    target = (getattr(args, "target", "") or "all").strip()
+    if not pid_dir.exists():
+        print("没有运行中的后台节点。")
+        return 0
+    stopped = 0
+    for pf in sorted(pid_dir.glob("*.json")):
+        try:
+            meta = json.loads(pf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        slug = str(meta.get("slug") or pf.stem)
+        if (
+            target not in {"", "all"}
+            and slug != target
+            and str(meta.get("name") or "") != target
+        ):
+            continue
+        pid = int(meta.get("pid") or 0)
+        if pid and _pid_alive(pid):
+            _stop_pid(pid)
+            print(f"已停止 {slug} (pid={pid})")
+            stopped += 1
+        try:
+            pf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if stopped == 0:
+        print(f"未找到运行中的目标节点：{target}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    log_dir = _state_dir(args) / "logs"
+    target = (getattr(args, "target", "") or "").strip()
+    lines = max(1, int(getattr(args, "lines", 40) or 40))
+    if not log_dir.exists():
+        print("暂无日志。")
+        return 0
+    files = sorted(log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if target:
+        files = [p for p in files if p.stem == target]
+    if not files:
+        print(f"未找到日志文件：{target or '(全部)'}")
+        return 0
+    chosen = files[0]
+    content = chosen.read_text(encoding="utf-8", errors="replace").splitlines()
+    print(f"=== {chosen} (last {min(lines, len(content))} lines) ===")
+    for ln in content[-lines:]:
+        print(ln)
+    return 0
+
+
+def run_edge_loop(args: argparse.Namespace) -> int:
+    if getattr(args, "daemon", False) and not getattr(args, "daemon_child", False):
+        return _spawn_daemon(args)
+
+    hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
+    token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    # Strip Hub bearer token from process environment so candidate build/bench subprocesses never inherit it
+    os.environ.pop("APEX_HUB_TOKEN", None)
+
+    want_npu = args.role in {"npu", "both"}
+    want_submitter = args.role in {"submitter", "both"}
+    want_skill_sync = (not getattr(args, "no_auto_skill_sync", False)) or (
+        args.role == "skill-sync"
+    )
+    skill_dir = (
+        Path(
+            getattr(args, "skill_dir", DEFAULT_CONTEST_KIT_DIR)
+            or DEFAULT_CONTEST_KIT_DIR
+        )
+        .expanduser()
+        .resolve()
+    )
+    skill_sync_interval = max(
+        30.0,
+        float(
+            getattr(args, "skill_sync_interval", DEFAULT_SKILL_SYNC_INTERVAL_SEC)
+            or DEFAULT_SKILL_SYNC_INTERVAL_SEC
+        ),
+    )
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    if getattr(args, "daemon_child", False) and hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    node_id: str | None = None
+    env_info: dict[str, Any] = {}
+    node_name = ""
+    state_dir_path = _state_dir(args)
+    last_cleanup_info: dict[str, Any] | None = None
+
+    def _refresh_health() -> dict[str, Any]:
+        health = collect_npu_health(
+            args.device_id,
+            str(env_info.get("mode") or args.mode),
+            args.ssh_host,
+            state_dir=state_dir_path,
+        )
+        env_info["health"] = health
+        if last_cleanup_info is not None:
+            env_info["last_cleanup"] = last_cleanup_info
+        return health
+
+    def _register_npu() -> str:
+        nonlocal env_info, node_name
+        env_info = probe_npu_env(args.mode, args.device_id, args.ssh_host)
+        if args.ssh_host:
+            env_info["ssh_host"] = args.ssh_host
+        _refresh_health()
+        node_name = args.name or f"{env_info['hostname']}-dev{env_info['device_id']}"
+        reg_payload = {
+            "name": node_name,
+            "mode": str(env_info.get("mode") or args.mode),
+            "device_id": int(env_info.get("device_id", args.device_id)),
+            "soc_info": env_info,
+            "visibility": args.visibility,
+        }
+        reg_resp = client.request_json(
+            "POST", "/api/v1/compute/nodes/register", reg_payload
+        )
+        nid = str(reg_resp.get("node_id") or reg_resp.get("id") or "")
+        if not nid:
+            raise EdgeError("REGISTER_FAILED", "Hub did not return node_id")
+        print(
+            json.dumps(
+                {
+                    "event": "npu_registered",
+                    "node_id": nid,
+                    "name": node_name,
+                    **env_info,
+                }
+            ),
+            flush=True,
+        )
+        return nid
+
+    submitter_id: str | None = None
+    session_path = Path(args.session).expanduser()
+
+    def _register_submitter() -> str:
+        meta = _guard_submitter_account_isolation(
+            state_dir_path, kind=str(args.kind), session_path=session_path
+        )
+        label = args.label or f"{socket.gethostname()}-{args.kind}"
+        sub_reg_payload = {
+            "kind": args.kind,
+            "label": label,
+            "cookie_expires_at": meta.get("cookie_expires_at"),
+            "daily_used": 0,
+            "daily_limit": 50,
+        }
+        sub_resp = client.request_json(
+            "POST", "/api/v1/judge/submitters/register", sub_reg_payload
+        )
+        sid = str(sub_resp.get("submitter_id") or sub_resp.get("id") or "")
+        if not sid:
+            raise EdgeError("REGISTER_FAILED", "Hub did not return submitter_id")
+        print(
+            json.dumps(
+                {
+                    "event": "submitter_registered",
+                    "submitter_id": sid,
+                    "kind": args.kind,
+                    "label": label,
+                    "cookie_expires_at": meta.get("cookie_expires_at"),
+                }
+            ),
+            flush=True,
+        )
+        return sid
+
+    def _register_with_retry(fn, role_label: str) -> str:
+        backoff = 2.0
+        while not _STOP_REQUESTED:
+            try:
+                return fn()
+            except EdgeError as exc:
+                if exc.status_code in {401, 403} or args.once:
+                    raise
+                print(
+                    f"[warn] {role_label} register failed ({exc}); retrying in {backoff:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 15.0)
+        raise EdgeError("STOPPED", "Interrupted before registration completed")
+
+    if want_npu:
+        node_id = _register_with_retry(_register_npu, "npu")
+    if want_submitter:
+        submitter_id = _register_with_retry(_register_submitter, "submitter")
+
+    last_npu_heartbeat = 0.0
+    last_submitter_heartbeat = 0.0
+    last_auto_gc = 0.0
+    last_skill_sync = 0.0
+    heartbeat_interval = max(10.0, float(args.poll_interval) * 3.0)
+
+    def _run_skill_auto_sync(startup: bool = False) -> None:
+        nonlocal last_skill_sync
+        try:
+            res = ensure_contest_kit_synced(client, skill_dir, force=False)
+            last_skill_sync = time.monotonic()
+            status = res.get("status")
+            if startup or status in {"installed", "updated"}:
+                print(
+                    json.dumps({"event": "contest_kit_auto_synced", **res}),
+                    flush=True,
+                )
+        except Exception as exc:
+            last_skill_sync = time.monotonic()
+            print(
+                f"[warn] contest-kit auto-sync skipped: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if want_skill_sync:
+        _run_skill_auto_sync(startup=True)
+
+    while not _STOP_REQUESTED:
+        now = time.monotonic()
+        did_work = False
+
+        if want_skill_sync and (now - last_skill_sync >= skill_sync_interval):
+            _run_skill_auto_sync(startup=False)
+
+        if want_npu:
+            if not node_id:
+                try:
+                    node_id = _register_npu()
+                    last_npu_heartbeat = now
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    print(
+                        f"[warn] npu re-register failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if node_id and now - last_npu_heartbeat >= heartbeat_interval:
+                try:
+                    health = _refresh_health()
+                    disk_pct = float(health.get("disk_pct") or 0.0)
+                    gc_due = (now - last_auto_gc >= 600.0) or (
+                        disk_pct >= 85.0 and now - last_auto_gc >= 120.0
+                    )
+                    if gc_due and str(env_info.get("mode") or args.mode) != "ssh":
+                        last_cleanup_info = sweep_node_garbage(
+                            aggressive=(disk_pct >= 85.0),
+                            state_dir=state_dir_path,
+                        )
+                        last_auto_gc = now
+                        _refresh_health()
+                    hb_resp = client.request_json(
+                        "POST",
+                        f"/api/v1/compute/nodes/{node_id}/heartbeat",
+                        {"soc_info": env_info},
+                    )
+                    last_npu_heartbeat = now
+                    if (
+                        hb_resp.get("cleanup_requested")
+                        and str(env_info.get("mode") or args.mode) != "ssh"
+                    ):
+                        last_cleanup_info = sweep_node_garbage(
+                            aggressive=True,
+                            state_dir=state_dir_path,
+                        )
+                        last_auto_gc = now
+                        _refresh_health()
+                        client.request_json(
+                            "POST",
+                            f"/api/v1/compute/nodes/{node_id}/heartbeat",
+                            {"soc_info": env_info},
+                        )
+                        print(
+                            json.dumps(
+                                {"event": "garbage_cleaned", **last_cleanup_info}
+                            ),
+                            flush=True,
+                        )
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    if exc.status_code == 404:
+                        print(
+                            "[warn] npu node disappeared on hub (404), will re-register",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        node_id = None
+                    else:
+                        print(
+                            f"[warn] heartbeat failed: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+            if node_id:
+                try:
+                    poll_resp = client.request_json(
+                        "POST",
+                        f"/api/v1/compute/nodes/{node_id}/poll-job",
+                        {},
+                    )
+                    job = (
+                        poll_resp.get("job")
+                        if isinstance(poll_resp.get("job"), dict)
+                        else (
+                            poll_resp
+                            if poll_resp.get("id") or poll_resp.get("job_id")
+                            else None
+                        )
+                    )
+                    if job:
+                        did_work = True
+                        cur_nid = node_id
+
+                        def _npu_keepalive() -> None:
+                            _refresh_health()
+                            client.request_json(
+                                "POST",
+                                f"/api/v1/compute/nodes/{cur_nid}/heartbeat",
+                                {"soc_info": env_info},
+                            )
+
+                        with _HeartbeatKeepalive(_npu_keepalive, interval_s=20.0):
+                            _execute_npu_job(
+                                client,
+                                job,
+                                device_id=args.device_id,
+                                env_info=env_info,
+                                eval_cmd=args.eval_cmd,
+                                mode=str(env_info.get("mode") or args.mode),
+                                ssh_host=args.ssh_host,
+                                state_dir=state_dir_path,
+                            )
+                        last_npu_heartbeat = time.monotonic()
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    if exc.status_code == 404:
+                        print(
+                            "[warn] npu poll returned 404, will re-register",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        node_id = None
+                    else:
+                        print(
+                            f"[warn] npu poll failed: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+        if want_submitter:
+            if not submitter_id:
+                try:
+                    submitter_id = _register_submitter()
+                    last_submitter_heartbeat = now
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    print(
+                        f"[warn] submitter re-register failed: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            if submitter_id and now - last_submitter_heartbeat >= heartbeat_interval:
+                try:
+                    meta = read_session_metadata(session_path)
+                    client.request_json(
+                        "POST",
+                        f"/api/v1/judge/submitters/{submitter_id}/heartbeat",
+                        {"cookie_expires_at": meta.get("cookie_expires_at")},
+                    )
+                    last_submitter_heartbeat = now
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    if exc.status_code == 404:
+                        print(
+                            "[warn] submitter disappeared on hub (404), will re-register",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        submitter_id = None
+                    else:
+                        print(
+                            f"[warn] submitter heartbeat failed: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+            if submitter_id:
+                try:
+                    poll_resp = client.request_json(
+                        "POST",
+                        f"/api/v1/judge/submitters/{submitter_id}/poll",
+                        {},
+                        timeout=max(args.timeout, 35.0),
+                    )
+                    job = (
+                        poll_resp.get("job")
+                        if isinstance(poll_resp.get("job"), dict)
+                        else (
+                            poll_resp
+                            if poll_resp.get("submission_row_id")
+                            or poll_resp.get("id")
+                            or poll_resp.get("submission_record_id")
+                            else None
+                        )
+                    )
+                    if job:
+                        did_work = True
+                        cur_sid = submitter_id
+
+                        def _sub_keepalive() -> None:
+                            meta = read_session_metadata(session_path)
+                            client.request_json(
+                                "POST",
+                                f"/api/v1/judge/submitters/{cur_sid}/heartbeat",
+                                {"cookie_expires_at": meta.get("cookie_expires_at")},
+                            )
+
+                        with _HeartbeatKeepalive(_sub_keepalive, interval_s=20.0):
+                            _execute_judge_job(
+                                client,
+                                job,
+                                kind=args.kind,
+                                session_path=session_path,
+                                submit_cmd=args.submit_cmd,
+                            )
+                        last_submitter_heartbeat = time.monotonic()
+                except EdgeError as exc:
+                    if exc.status_code in {401, 403}:
+                        raise
+                    if exc.status_code == 404:
+                        print(
+                            "[warn] submitter poll returned 404, will re-register",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        submitter_id = None
+                    else:
+                        print(
+                            f"[warn] submitter poll failed: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+
+        if args.once:
+            break
+        if not did_work and not _STOP_REQUESTED:
+            time.sleep(max(0.2, float(args.poll_interval)))
+
+    if getattr(args, "daemon_child", False):
+        try:
+            pid_file = state_dir_path / "pids" / f"{_worker_slug(args)}.json"
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return 0
+
+
+def verify_ed25519_signature(
+    content_bytes: bytes,
+    signature_b64: str,
+    pubkey_b64: str,
+) -> None:
+    """Verify detached Ed25519 signature using optional `cryptography` package."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as exc:
+        raise EdgeError(
+            "CRYPTOGRAPHY_REQUIRED",
+            "Install `cryptography` to verify Ed25519 signatures in sync-skill",
+        ) from exc
+
+    try:
+        sig_bytes = base64.b64decode(signature_b64.strip(), validate=True)
+        pub_bytes = base64.b64decode(pubkey_b64.strip(), validate=True)
+    except Exception as exc:
+        raise EdgeError(
+            "INVALID_BASE64", f"Malformed signature or pubkey base64: {exc}"
+        ) from exc
+
+    try:
+        if len(pub_bytes) == 32:
+            pubkey = Ed25519PublicKey.from_public_bytes(pub_bytes)
+        else:
+            loaded = serialization.load_der_public_key(pub_bytes)
+            if not isinstance(loaded, Ed25519PublicKey):
+                raise EdgeError("INVALID_PUBKEY", "Public key is not Ed25519")
+            pubkey = loaded
+    except EdgeError:
+        raise
+    except Exception as exc:
+        raise EdgeError(
+            "INVALID_PUBKEY", f"Unable to load Ed25519 public key: {exc}"
+        ) from exc
+
+    try:
+        pubkey.verify(sig_bytes, content_bytes)
+    except InvalidSignature as exc:
+        raise EdgeError(
+            "SIGNATURE_INVALID", "Ed25519 signature verification failed"
+        ) from exc
+
+
+def _compute_dir_content_sha256(target_dir: Path) -> tuple[str, list[str]]:
+    """Compute deterministic content SHA256 matching skill_engine.compute_contest_kit_content_sha256."""
+    if not target_dir.is_dir():
+        return ("", [])
+    root_resolved = target_dir.resolve()
+    rels: list[str] = []
+    for p in sorted(target_dir.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            resolved = p.resolve()
+            if (
+                not str(resolved).startswith(str(root_resolved) + os.sep)
+                and resolved != root_resolved
+            ):
+                continue
+            rel = p.relative_to(target_dir)
+        except (OSError, ValueError):
+            continue
+        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
+            continue
+        if p.suffix.lower() in {".pyc", ".pyo"}:
+            continue
+        rels.append(rel.as_posix())
+    if not rels:
+        return ("", [])
+    hasher = hashlib.sha256()
+    for rel in rels:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update((target_dir / rel).read_bytes())
+        hasher.update(b"\x00")
+    return (hasher.hexdigest(), rels)
+
+
+def _read_skill_meta(target_dir: Path) -> dict[str, Any]:
+    meta_path = target_dir / SKILL_META_FILENAME
+    if not meta_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(meta_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_skill_meta(target_dir: Path, payload: dict[str, Any]) -> None:
+    meta_path = target_dir / SKILL_META_FILENAME
+    tmp_path = target_dir / f"{SKILL_META_FILENAME}.tmp.{os.getpid()}"
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, meta_path)
+
+
+def ensure_contest_kit_synced(
+    client: EdgeHubClient,
+    target_dir: Path,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Auto-install contest-kit if missing; auto-update in place if Hub version/hash changed; skip if current."""
+    target_dir = target_dir.expanduser().resolve()
+    skill_md = target_dir / "SKILL.md"
+    already_installed = skill_md.is_file() and not skill_md.is_symlink()
+    prev_meta = _read_skill_meta(target_dir) if already_installed else {}
+    prev_version = str(prev_meta.get("version") or "")
+    prev_files = [
+        str(f) for f in (prev_meta.get("files") or []) if isinstance(f, str) and f
+    ]
+
+    manifest: dict[str, Any] = {}
+    try:
+        manifest = client.request_json("GET", "/api/v1/skills/contest-kit/manifest")
+    except EdgeError as exc:
+        if exc.status_code != 404:
+            raise
+        manifest = {}
+
+    remote_version = str(manifest.get("version") or "")
+    remote_sha256 = str(manifest.get("sha256") or "").strip().lower()
+    remote_zip_sha256 = str(manifest.get("zip_sha256") or "").strip().lower()
+
+    if already_installed and not force and remote_sha256:
+        local_sha256, local_files = _compute_dir_content_sha256(target_dir)
+        if local_sha256 == remote_sha256:
+            if (
+                prev_meta.get("sha256") != remote_sha256
+                or prev_meta.get("version") != remote_version
+            ):
+                _write_skill_meta(
+                    target_dir,
+                    {
+                        "name": str(manifest.get("name") or "ascendc-op-contest-kit"),
+                        "version": remote_version,
+                        "sha256": remote_sha256,
+                        "zip_sha256": remote_zip_sha256,
+                        "files": local_files,
+                        "synced_at": datetime.now(UTC).isoformat(),
+                    },
+                )
+            return {
+                "status": "up_to_date",
+                "bundle": "contest-kit",
+                "target": str(target_dir),
+                "version": remote_version or prev_version or "unknown",
+                "sha256": local_sha256,
+                "file_count": len(local_files),
+                "downloaded": False,
+            }
+
+    raw, headers = client.request_bytes(
+        "GET",
+        "/api/v1/skills/contest-kit.zip",
+        accept="application/zip",
+    )
+    headers_lower = {k.lower(): v for k, v in headers.items()}
+    version = headers_lower.get("x-skill-version") or remote_version or "unknown"
+    actual_zip_sha256 = hashlib.sha256(raw).hexdigest()
+    expected_zip_sha256 = (
+        (headers_lower.get("x-skill-zip-sha256") or remote_zip_sha256 or "")
+        .strip()
+        .lower()
+    )
+    if expected_zip_sha256 and actual_zip_sha256 != expected_zip_sha256:
+        raise EdgeError(
+            "ZIP_SHA256_MISMATCH",
+            "Downloaded contest-kit.zip SHA256 does not match manifest",
+        )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    extracted: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            # Reject symlinks inside ZIP (Unix mode 0o120000)
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise EdgeError(
+                    "UNSAFE_ZIP_SYMLINK", f"Refusing symlink in ZIP: {info.filename}"
+                )
+            parts = Path(info.filename).parts
+            if not parts or parts[0].startswith("/") or ".." in parts:
+                raise EdgeError(
+                    "UNSAFE_ZIP_PATH", f"Unsafe path in ZIP: {info.filename}"
+                )
+            rel_parts = parts[1:] if parts[0] == "ascendc-op-contest-kit" else parts
+            if not rel_parts or any(p.startswith(".") for p in rel_parts):
+                continue
+            dest = (target_dir / Path(*rel_parts)).resolve()
+            if (
+                not str(dest).startswith(str(target_dir) + os.sep)
+                and dest != target_dir
+            ):
+                raise EdgeError(
+                    "UNSAFE_ZIP_ESCAPE", f"Path escapes target: {info.filename}"
+                )
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            data = zf.read(info)
+            tmp_dest = dest.parent / f".{dest.name}.tmp.{os.getpid()}"
+            tmp_dest.write_bytes(data)
+            if rel_parts[0] == "scripts" and dest.suffix in {".py", ".sh"}:
+                os.chmod(tmp_dest, 0o755)
+            os.replace(tmp_dest, dest)
+            extracted.append("/".join(rel_parts))
+
+    # Remove previously Hub-managed files that were removed in the newer release
+    extracted_set = set(extracted)
+    removed: list[str] = []
+    for old_rel in prev_files:
+        if old_rel in extracted_set:
+            continue
+        old_path = (target_dir / old_rel).resolve()
+        if str(old_path).startswith(str(target_dir) + os.sep) and old_path.is_file():
+            try:
+                old_path.unlink()
+                removed.append(old_rel)
+            except OSError:
+                pass
+
+    actual_content_sha256, _ = _compute_dir_content_sha256(target_dir)
+    _write_skill_meta(
+        target_dir,
+        {
+            "name": str(manifest.get("name") or "ascendc-op-contest-kit"),
+            "version": version,
+            "sha256": actual_content_sha256,
+            "zip_sha256": actual_zip_sha256,
+            "files": sorted(extracted),
+            "synced_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    return {
+        "status": "installed" if not already_installed else "updated",
+        "bundle": "contest-kit",
+        "target": str(target_dir),
+        "version": version,
+        **(
+            {"previous_version": prev_version}
+            if prev_version and already_installed
+            else {}
+        ),
+        "file_count": len(extracted),
+        **({"removed_files": removed} if removed else {}),
+        "sha256": actual_content_sha256,
+        "zip_sha256": actual_zip_sha256,
+        "downloaded": True,
+    }
+
+
+def sync_skill(args: argparse.Namespace) -> int:
+    """Fetch thin core SKILL.md or full primary contest-kit ZIP and update atomically."""
+    hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
+    token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    pubkey_b64 = args.pubkey_b64 or os.environ.get("APEX_SKILL_PUBKEY_B64") or ""
+    bundle = str(getattr(args, "bundle", "core") or "core").strip().lower()
+
+    client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    if bundle == "contest-kit":
+        target_dir = (
+            Path(
+                args.target
+                if args.target != DEFAULT_SKILL_TARGET
+                else DEFAULT_CONTEST_KIT_DIR
+            )
+            .expanduser()
+            .resolve()
+        )
+        result = ensure_contest_kit_synced(
+            client,
+            target_dir,
+            force=not bool(getattr(args, "if_needed", False)),
+        )
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
+
+    raw, headers = client.request_bytes(
+        "GET",
+        "/api/v1/skills/core.md",
+        accept="application/json, text/markdown, text/plain",
+    )
+
+    content_bytes: bytes
+    headers_lower = {k.lower(): v for k, v in headers.items()}
+    version: str = headers_lower.get("x-skill-version", "unknown")
+    signature_b64: str = (
+        headers_lower.get("x-skill-signature")
+        or headers_lower.get("x-skill-signature-ed25519")
+        or ""
+    )
+
+    content_type = headers_lower.get("content-type", "").lower()
+    if "application/json" in content_type or raw.lstrip().startswith(b"{"):
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("content"), str):
+            raise EdgeError(
+                "INVALID_SKILL_PAYLOAD", "Expected JSON with string `content`"
+            )
+        content_bytes = parsed["content"].encode("utf-8")
+        version = str(parsed.get("version") or version)
+        signature_b64 = str(
+            parsed.get("signature_ed25519") or parsed.get("signature") or signature_b64
+        )
+    else:
+        content_bytes = raw
+
+    if pubkey_b64:
+        if not signature_b64:
+            raise EdgeError(
+                "SIGNATURE_MISSING",
+                "Public key configured but Hub response did not include signature_ed25519",
+            )
+        verify_ed25519_signature(content_bytes, signature_b64, pubkey_b64)
+
+    target = Path(args.target).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target.parent),
+            prefix=f".{target.name}.tmp.",
+            delete=False,
+        ) as tmp_fh:
+            tmp_fh.write(content_bytes)
+            tmp_fh.flush()
+            os.fsync(tmp_fh.fileno())
+            tmp_path = Path(tmp_fh.name)
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    print(
+        json.dumps(
+            {
+                "status": "synced",
+                "target": str(target),
+                "version": version,
+                "verified": bool(pubkey_b64),
+                "sha256": hashlib.sha256(content_bytes).hexdigest(),
+            }
+        ),
+        flush=True,
+    )
+    return 0
+
+
+def report_local(args: argparse.Namespace) -> int:
+    """Manual fallback: post a local structured judge result JSON to Hub."""
+    hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
+    token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    run_id = str(UUID(args.run_id))
+
+    result_path = Path(args.result_json).expanduser()
+    raw = json.loads(result_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise EdgeError(
+            "INVALID_RESULT_JSON", "Result JSON file must contain a JSON object"
+        )
+
+    payload = _strip_secret_fields(dict(raw))
+    payload["run_id"] = run_id
+    payload["kind"] = args.kind
+
+    client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    resp = client.request_json("POST", "/api/v1/judge/report-local", payload)
+    print(
+        json.dumps({"status": "reported", "run_id": run_id, "response": resp}),
+        flush=True,
+    )
+    return 0
+
+
+def _summarize_direct_logs(log_dir: Path, prefix: str) -> dict[str, Any]:
+    """Parse local SSH benchmark/accuracy logs (e.g. tmp_opt11b_*.log) into a compact Hub probe payload."""
+    pattern = f"{prefix}*.log" if prefix else "*.log"
+    files = sorted(log_dir.glob(pattern))
+    suite_stats: list[str] = []
+    cases_total = 0
+    nan_total = 0
+    median_us_all: list[float] = []
+    for f in files[:20]:
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        c_cnt = 0
+        c_nan = 0
+        for ln in text.splitlines():
+            if ln.startswith("RESULT "):
+                c_cnt += 1
+                m_nan = re.search(r"\bnan=(\d+)", ln)
+                m_anan = re.search(r"\balphanan=(\d+)", ln)
+                m_dev = re.search(r"\bdev_us=([\d.]+)", ln)
+                if m_nan and int(m_nan.group(1)) > 0:
+                    c_nan += int(m_nan.group(1))
+                if m_anan and int(m_anan.group(1)) > 0:
+                    c_nan += int(m_anan.group(1))
+                if m_dev:
+                    try:
+                        median_us_all.append(float(m_dev.group(1)))
+                    except ValueError:
+                        pass
+        if c_cnt > 0:
+            cases_total += c_cnt
+            nan_total += c_nan
+            label = f.stem
+            if prefix and label.startswith(prefix):
+                label = label[len(prefix) :].lstrip("_-") or f.stem
+            suite_stats.append(
+                f"{label}:{c_cnt}例" + (f"(nan={c_nan})" if c_nan else "(0nan)")
+            )
+
+    return {
+        "files_scanned": len(files),
+        "cases_total": cases_total,
+        "nan_total": nan_total,
+        "suites": suite_stats,
+        "dev_us_samples": len(median_us_all),
+        "dev_us_median": (
+            round(sorted(median_us_all)[len(median_us_all) // 2], 3)
+            if median_us_all
+            else None
+        ),
+    }
+
+
+def report_direct(args: argparse.Namespace) -> int:
+    """Fallback reporter for direct SSH runs (no Hub run_id required): posts summary to /api/v1/probes/complete."""
+    hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
+    token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    op_slug = str(args.op_slug).strip()
+    target_sig = str(args.signature).strip()
+
+    raw_metrics: dict[str, Any] = {}
+    conclusion = str(args.conclusion or "").strip()
+    status = str(args.status or "completed").strip()
+    if args.log_dir:
+        log_dir = Path(args.log_dir).expanduser()
+        if not log_dir.is_dir():
+            raise EdgeError("LOG_DIR_MISSING", f"Log dir not found: {log_dir}")
+        parsed = _summarize_direct_logs(log_dir, str(args.prefix or "").strip())
+        raw_metrics.update(parsed)
+        if parsed["nan_total"] > 0 and args.status == "auto":
+            status = "failed"
+        elif args.status == "auto":
+            status = "completed"
+        if not conclusion:
+            suites_txt = (
+                "、".join(parsed["suites"][:8])
+                or f"扫描 {parsed['files_scanned']} 个日志"
+            )
+            med_txt = (
+                f"，dev_us 中位 {parsed['dev_us_median']} µs"
+                if parsed.get("dev_us_median") is not None
+                else ""
+            )
+            conclusion = (
+                f"直跑自动回传 {target_sig}：共 {parsed['cases_total']} 例，nan={parsed['nan_total']}"
+                f"{med_txt}（{suites_txt}）"
+            )
+    elif status == "auto":
+        status = "completed"
+
+    if not conclusion:
+        conclusion = f"直跑自动回传 {op_slug} · {target_sig}（{status}）"
+
+    payload: dict[str, Any] = {
+        "op_slug": op_slug,
+        "probe_kind": args.probe_kind,
+        "target_signature": target_sig,
+        "hypothesis": (args.hypothesis or f"SSH 直跑自动上报：{target_sig}")[:360],
+        "status": status,
+        "score": args.score,
+        "conclusion": conclusion[:580],
+        "raw_metrics": raw_metrics,
+    }
+    client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    resp = client.request_json("POST", "/api/v1/probes/complete", payload)
+    print(
+        json.dumps(
+            {
+                "status": "direct_reported",
+                "op_slug": op_slug,
+                "target_signature": target_sig,
+                "probe_id": (resp.get("probe") or {}).get("id"),
+                "conclusion": conclusion[:200],
+            },
+            ensure_ascii=False,
+        ),
+        flush=True,
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="apex-edge",
+        description="Ascend Apex universal edge client (NPU runner, judge submitter, skill sync).",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # run
+    p_run = subparsers.add_parser(
+        "run", help="Run NPU compute worker and/or CANNJudge submitter."
+    )
+    p_run.add_argument(
+        "--role",
+        choices=["npu", "submitter", "both", "skill-sync"],
+        required=True,
+        help="Worker role to execute ('skill-sync' runs lightweight contest-kit auto-install/update only).",
+    )
+    p_run.add_argument(
+        "--hub-url",
+        "--hub",
+        dest="hub_url",
+        default="",
+        help="Hub base URL (env: APEX_HUB_URL).",
+    )
+    p_run.add_argument(
+        "--token", default="", help="Bearer API token (env: APEX_HUB_TOKEN)."
+    )
+    p_run.add_argument(
+        "--timeout", type=float, default=30.0, help="HTTP timeout in seconds."
+    )
+    p_run.add_argument(
+        "--once", action="store_true", help="Execute a single poll iteration."
+    )
+    p_run.add_argument(
+        "--poll-interval",
+        type=float,
+        default=3.0,
+        help="Idle sleep seconds between polls.",
+    )
+    p_run.add_argument(
+        "--daemon",
+        "-d",
+        action="store_true",
+        help="Run detached in background (survives terminal close / SSH disconnect).",
+    )
+    p_run.add_argument(
+        "--state-dir",
+        default=DEFAULT_STATE_DIR,
+        help="Directory for daemon PID and log files (default: ~/.apex-edge).",
+    )
+    p_run.add_argument(
+        "--_daemon-child",
+        dest="daemon_child",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+
+    # NPU flags
+    p_run.add_argument("--name", default="", help="NPU node display name.")
+    p_run.add_argument(
+        "--mode",
+        choices=["local", "ssh", "auto"],
+        default="auto",
+        help="Ascend probe/execution mode.",
+    )
+    p_run.add_argument("--ssh-host", default=None, help="SSH host alias or user@host.")
+    p_run.add_argument("--device-id", type=int, default=0, help="Ascend NPU device ID.")
+    p_run.add_argument(
+        "--visibility",
+        choices=["team_shared", "personal_only"],
+        default="team_shared",
+        help="Compute node scheduling visibility.",
+    )
+    p_run.add_argument(
+        "--eval-cmd",
+        default=None,
+        help="Optional custom evaluator command (overrides default 4-stage pipeline).",
+    )
+
+    # Submitter flags
+    p_run.add_argument(
+        "--kind",
+        choices=["probe", "main"],
+        default="probe",
+        help="Judge submitter channel kind.",
+    )
+    p_run.add_argument("--label", default="", help="Submitter display label.")
+    p_run.add_argument(
+        "--session",
+        "--session-file",
+        dest="session",
+        default=DEFAULT_SESSION_PATH,
+        help="Local CANNJudge session JSON path (never uploaded to Hub).",
+    )
+    p_run.add_argument(
+        "--submit-cmd",
+        default=None,
+        help="Local command to execute CANNJudge submission (e.g. submit_cannjudge.py wrapper).",
+    )
+
+    # Auto skill-sync flags (enabled by default for all run roles)
+    p_run.add_argument(
+        "--no-auto-skill-sync",
+        action="store_true",
+        help="Disable automatic contest-kit first-install and periodic update check.",
+    )
+    p_run.add_argument(
+        "--skill-dir",
+        default=DEFAULT_CONTEST_KIT_DIR,
+        help="Local directory for auto-installed/updated contest-kit skill.",
+    )
+    p_run.add_argument(
+        "--skill-sync-interval",
+        type=float,
+        default=DEFAULT_SKILL_SYNC_INTERVAL_SEC,
+        help="Seconds between lightweight Hub skill manifest update checks (default: 300).",
+    )
+
+    # sync-skill
+    p_sync = subparsers.add_parser(
+        "sync-skill",
+        help="Download and atomically update local thin SKILL.md or full contest-kit.",
+    )
+    p_sync.add_argument(
+        "--bundle",
+        choices=["core", "contest-kit"],
+        default="core",
+        help="Skill bundle to sync: 'contest-kit' (full ZIP) or 'core' (thin SKILL.md).",
+    )
+    p_sync.add_argument(
+        "--if-needed",
+        action="store_true",
+        help="Auto-install if missing, auto-update only when Hub version/sha256 changed, skip if up-to-date.",
+    )
+    p_sync.add_argument(
+        "--hub-url",
+        "--hub",
+        dest="hub_url",
+        default="",
+        help="Hub base URL (env: APEX_HUB_URL).",
+    )
+    p_sync.add_argument(
+        "--token", default="", help="Bearer API token (env: APEX_HUB_TOKEN)."
+    )
+    p_sync.add_argument(
+        "--target",
+        default=DEFAULT_SKILL_TARGET,
+        help="Target path for SKILL.md.",
+    )
+    p_sync.add_argument(
+        "--pubkey-b64",
+        default="",
+        help="Base64 Ed25519 public key for signature verification (env: APEX_SKILL_PUBKEY_B64).",
+    )
+    p_sync.add_argument(
+        "--timeout", type=float, default=30.0, help="HTTP timeout in seconds."
+    )
+
+    # report-local
+    p_rep = subparsers.add_parser(
+        "report-local", help="Manually report a local judge result JSON to Hub."
+    )
+    p_rep.add_argument(
+        "--hub-url",
+        "--hub",
+        dest="hub_url",
+        default="",
+        help="Hub base URL (env: APEX_HUB_URL).",
+    )
+    p_rep.add_argument(
+        "--token", default="", help="Bearer API token (env: APEX_HUB_TOKEN)."
+    )
+    p_rep.add_argument("--run-id", required=True, help="Target optimization run UUID.")
+    p_rep.add_argument(
+        "--result-json", required=True, help="Path to local result JSON file."
+    )
+    p_rep.add_argument(
+        "--kind",
+        choices=["probe", "main"],
+        default="probe",
+        help="Judge submission kind.",
+    )
+    p_rep.add_argument(
+        "--timeout", type=float, default=30.0, help="HTTP timeout in seconds."
+    )
+
+    # report-direct (fallback for direct SSH runs without Hub run_id)
+    p_dir = subparsers.add_parser(
+        "report-direct",
+        help="Report direct SSH test/log results to Hub probe ledger without a run_id.",
+    )
+    p_dir.add_argument("--hub-url", "--hub", dest="hub_url", default="")
+    p_dir.add_argument("--token", default="")
+    p_dir.add_argument("--op", "--op-slug", dest="op_slug", required=True)
+    p_dir.add_argument(
+        "--signature", required=True, help="Short unique tag, e.g. ssh:ctc_opt11b."
+    )
+    p_dir.add_argument(
+        "--probe-kind",
+        choices=[
+            "shape_bisect",
+            "cold_scalar",
+            "hidden_score",
+            "node_noise",
+            "ab_verify",
+            "custom",
+        ],
+        default="ab_verify",
+    )
+    p_dir.add_argument(
+        "--log-dir", default="", help="Directory containing *.log RESULT lines."
+    )
+    p_dir.add_argument(
+        "--prefix", default="", help="Optional log filename prefix filter."
+    )
+    p_dir.add_argument("--hypothesis", default="")
+    p_dir.add_argument("--conclusion", default="")
+    p_dir.add_argument("--score", type=float, default=None)
+    p_dir.add_argument(
+        "--status", choices=["auto", "completed", "failed"], default="auto"
+    )
+    p_dir.add_argument("--timeout", type=float, default=30.0)
+
+    # status / stop / logs
+    p_status = subparsers.add_parser(
+        "status", help="List background apex-edge workers."
+    )
+    p_status.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+
+    p_stop = subparsers.add_parser(
+        "stop", help="Stop one or all background apex-edge workers."
+    )
+    p_stop.add_argument(
+        "target", nargs="?", default="all", help="Worker name or 'all'."
+    )
+    p_stop.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+
+    p_logs = subparsers.add_parser(
+        "logs", help="Show recent logs for a background apex-edge worker."
+    )
+    p_logs.add_argument("target", nargs="?", default="", help="Worker name (optional).")
+    p_logs.add_argument("-n", "--lines", type=int, default=40)
+    p_logs.add_argument("--state-dir", default=DEFAULT_STATE_DIR)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "run":
+            return run_edge_loop(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "stop":
+            return cmd_stop(args)
+        if args.command == "logs":
+            return cmd_logs(args)
+        if args.command == "sync-skill":
+            return sync_skill(args)
+        if args.command == "report-local":
+            return report_local(args)
+        if args.command == "report-direct":
+            return report_direct(args)
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+    except (EdgeError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

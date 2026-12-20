@@ -4,9 +4,10 @@ from sqlalchemy import text
 from app.db import create_database_engine, database_url
 from app.governance import verification
 from app.models import Base
+from app.platform import models as platform_models
 from app.publisher import models as publisher_models
 
-assert publisher_models.Base is verification.Base is Base
+assert platform_models.Base is publisher_models.Base is verification.Base is Base
 
 if context.is_offline_mode():
     context.configure(url=database_url(), target_metadata=Base.metadata)

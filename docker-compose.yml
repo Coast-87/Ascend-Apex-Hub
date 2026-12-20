@@ -44,6 +44,12 @@ services:
       PGUSER: apex_api
       PGPASSWORD: ${APEX_API_PASSWORD:-${POSTGRES_PASSWORD}}
       APEX_GLOBAL_ADMIN_TOKEN: ${APEX_GLOBAL_ADMIN_TOKEN:-}
+      APEX_SNAPSHOT_DIR: /var/lib/apex/snapshots
+      APEX_BOARD_MCP_URL: ${APEX_BOARD_MCP_URL:-}
+      APEX_CREDENTIAL_KEY: ${APEX_CREDENTIAL_KEY:-}
+      APEX_ALLOW_LOCAL_LLM: ${APEX_ALLOW_LOCAL_LLM:-}
+    volumes:
+      - snapshots-data:/var/lib/apex/snapshots
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -63,9 +69,16 @@ services:
       PGDATABASE: apex
       PGUSER: apex_worker
       PGPASSWORD: ${APEX_WORKER_PASSWORD:-${APEX_API_PASSWORD:-${POSTGRES_PASSWORD}}}
+      APEX_SNAPSHOT_DIR: /var/lib/apex/snapshots
+      APEX_BOARD_MCP_URL: ${APEX_BOARD_MCP_URL:-}
+      APEX_CREDENTIAL_KEY: ${APEX_CREDENTIAL_KEY:-}
+      APEX_ALLOW_LOCAL_LLM: ${APEX_ALLOW_LOCAL_LLM:-}
+    volumes:
+      - snapshots-data:/var/lib/apex/snapshots
     depends_on:
       migrate:
         condition: service_completed_successfully
 
 volumes:
   postgres-data:
+  snapshots-data:

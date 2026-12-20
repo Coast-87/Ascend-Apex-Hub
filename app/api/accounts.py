@@ -325,6 +325,20 @@ def create_team_account(
                 "role": body.role,
             },
         ).scalar_one()
+        from app.platform.events import emit_activity
+
+        role_zh = {"maintainer": "队长", "contributor": "队员", "reader": "只读"}.get(
+            body.role, body.role
+        )
+        emit_activity(
+            session,
+            space_id=principal.space_id,
+            actor_name=principal.display_name or principal.username or "队长",
+            kind="member.added",
+            severity="success",
+            summary=f"已添加成员 {body.display_name}（{body.username} · {role_zh}）",
+            payload={"username": body.username, "role": body.role},
+        )
         session.commit()
     except IntegrityError as exc:
         session.rollback()
@@ -365,6 +379,38 @@ def update_team_account(
         raise ApiError(404, "ACCOUNT_NOT_FOUND", "当前团队中未找到该成员账号")
     session.commit()
     return updated
+
+
+@router.delete("/accounts/{user_id}")
+def remove_team_account(
+    user_id: UUID,
+    session: Database,
+    principal: Maintainer,
+):
+    if principal.user_id is not None and user_id == principal.user_id:
+        raise ApiError(409, "SELF_REMOVE_PREVENTED", "不能将自己移出当前战队")
+    removed = session.execute(
+        text("SELECT hub_remove_team_account(:uid)"),
+        {"uid": user_id},
+    ).scalar_one()
+    if not removed:
+        raise ApiError(404, "ACCOUNT_NOT_FOUND", "当前战队中未找到该成员账号")
+    if isinstance(removed, dict) and removed.get("error") == "LAST_MAINTAINER":
+        raise ApiError(409, "LAST_MAINTAINER_PREVENTED", "战队至少需要保留一名队长")
+    from app.platform.events import emit_activity
+
+    dname = removed.get("display_name") or removed.get("username") or str(user_id)[:8]
+    emit_activity(
+        session,
+        space_id=principal.space_id,
+        actor_name=principal.display_name or principal.username or "队长",
+        kind="member.removed",
+        severity="warn",
+        summary=f"已将成员 {dname} 移出战队并吊销本队凭证",
+        payload={"user_id": str(user_id), "username": removed.get("username")},
+    )
+    session.commit()
+    return removed
 
 
 @router.post("/my-tokens", status_code=201)

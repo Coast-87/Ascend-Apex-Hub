@@ -1,0 +1,1888 @@
+/* Ascend Apex Platform — Codex Harness Style 3-Pane Command Center & Unified Probe Ledger */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+const ARCHETYPE_OPTIONS = [
+  { value: 'MEMORY_BOUND', label: '访存 / 重排型 (MEMORY_BOUND)', short: 'MEM' },
+  { value: 'REDUCTION_FUSED', label: '归约 / 融合计算型 (REDUCTION_FUSED)', short: 'RED' },
+  { value: 'SERIAL_DP_BRANCH', label: '串行 DP / 分支密集型 (SERIAL_DP_BRANCH)', short: 'DP' },
+  { value: 'SCATTER_CONFLICT', label: '离散写 / 冲突型 (SCATTER_CONFLICT)', short: 'SCT' },
+];
+
+const ARCHETYPE_SHORT = Object.fromEntries(ARCHETYPE_OPTIONS.map((a) => [a.value, a.short]));
+const ARCHETYPE_LABEL = Object.fromEntries(ARCHETYPE_OPTIONS.map((a) => [a.value, a.label]));
+
+const DEFAULT_OP_ARCH = {
+  '01-concatd': 'MEMORY_BOUND',
+  '02-confusiontransposed': 'MEMORY_BOUND',
+  '03-ctclossv2': 'SERIAL_DP_BRANCH',
+  '04-layernormv3': 'REDUCTION_FUSED',
+  '05-multilabelmarginloss': 'SERIAL_DP_BRANCH',
+  '06-padv3grad': 'SCATTER_CONFLICT',
+  '07-prelugradupdate': 'REDUCTION_FUSED',
+  '08-quantupdatescatter': 'SCATTER_CONFLICT',
+  '09-stridedslicegrad': 'MEMORY_BOUND',
+  '10-syncbatchnormgatherstats': 'REDUCTION_FUSED',
+};
+
+const DIRECTIVE_KIND_ZH = {
+  REDIRECT: '切方向任务卡',
+  BAN_HYPOTHESIS: '拉黑死胡同',
+  FORCE_HANDOFF: '强制换班清上下文',
+  REQUEST_PROBE: '精准探针建议',
+  ESCALATE_HUMAN: '高危人工拍板',
+};
+
+const TRIGGER_KIND_ZH = {
+  STUCK_NO_GAIN: '连败无收益',
+  CONTEXT_BLOAT: '租约过长防幻觉',
+  CORR_MISMATCH: '代理与线上失配',
+  SKILL_PLATEAU: 'Skill 深水区撞墙',
+  PRE_MAIN_REVIEW: '主号提交前复核',
+  MANUAL_CALL: '手动呼叫总指挥',
+};
+
+const PROBE_KIND_ZH = {
+  shape_bisect: '二分探形状',
+  cold_scalar: '冷热标量差',
+  hidden_score: '隐藏分摸底',
+  node_noise: '节点噪声校准',
+  ab_verify: '平台 A/B 对照',
+  custom: '自定义探针',
+};
+
+const INTERACTION_KIND_ZH = {
+  'lease.claimed': ['Agent 领桶', 'cobalt'],
+  'lease.progress': ['Agent 进度', 'cobalt'],
+  'lease.released': ['Agent 交接释放', 'neutral'],
+  'lease.expired': ['租约超时回收', 'amber'],
+  'run.submitted': ['提交候选', 'cobalt'],
+  'run.needs_rebase': ['需重基线', 'amber'],
+  'eval.passed': ['本地评测通过', 'emerald'],
+  'eval.failed': ['门禁失败', 'crimson'],
+  'eval.no_gain': ['无显著增益', 'neutral'],
+  'eval.veto': ['验证驳回', 'crimson'],
+  'eval.ab_verify_completed': ['A/B 仲裁完成', 'emerald'],
+  'probe.reserved': ['探针预约', 'cobalt'],
+  'probe.completed': ['探针回流', 'emerald'],
+  'probe.fact_created': ['沉淀探针事实', 'emerald'],
+  'probe.fact_added': ['沉淀探针事实', 'emerald'],
+  'probe.fact_updated': ['探针事实更新', 'neutral'],
+  'op.promoted': ['主号晋升破顶', 'emerald'],
+  'op.rebase_required': ['触发 Rebase', 'amber'],
+  'op.halted': ['等待人工', 'crimson'],
+  'bench.calibrated': ['标尺已校准', 'emerald'],
+  'bench.calibration_required': ['需校准标尺', 'amber'],
+  'strategy.blacklisted': ['策略拉黑', 'crimson'],
+  'judge.auto_promote_queued': ['入队自动冲榜', 'emerald'],
+  'judge.probe_rejected': ['探针未过', 'crimson'],
+  'judge.auto_rollback_triggered': ['自动回滚', 'crimson'],
+};
+
+const AUTO_MODE_ZH = {
+  tiered_auto: '分级自动',
+  full_auto: '全自动',
+  manual_approval: '全人工审批',
+};
+
+const ROLE_KIND_ZH = {
+  commander: '总指挥',
+  supervisor: '督察',
+  probe_analyst: '探针分析师',
+};
+
+function resolveProfileBinding(prof, providers) {
+  const list = Array.isArray(providers) ? providers : [];
+  const activeWithKey = list.filter((p) => p.is_active && p.has_api_key);
+  const explicitProv = prof?.provider_id ? list.find((p) => p.id === prof.provider_id) || null : null;
+  const prov = explicitProv || activeWithKey[0] || null;
+  const explicitModel = String(prof?.model_name || '').trim();
+  const model = explicitModel || String(prov?.default_model || '').trim();
+  return {
+    prov,
+    explicitProv: Boolean(explicitProv),
+    model,
+    explicitModel: Boolean(explicitModel),
+    missingProvider: !prov || !prov.is_active || !prov.has_api_key,
+  };
+}
+
+const TICKET_STATUS_ZH = {
+  open: '待处理',
+  running: '分析中',
+  resolved: '已解决',
+  pending_approval: '待队长审批',
+  dismissed: '已忽略',
+  failed: '调用失败',
+};
+
+const PROBE_STATUS_ZH = {
+  reserved: '已预约',
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  cancelled: '已取消',
+};
+
+const RANGE_TYPE_ZH = {
+  global: '全局 10 题',
+  archetype: '瓶颈家族',
+  op: '单题专属',
+};
+
+const REASONING_ZH = {
+  '': '默认',
+  none: '关闭',
+  minimal: '极简',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '超高',
+};
+
+const DEFAULT_OP_SLUGS = Object.keys(DEFAULT_OP_ARCH);
+
+function makeSvgIcon(pathD, cls = 'harness-svg') {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.85');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add(cls);
+  const p = document.createElementNS(SVG_NS, 'path');
+  p.setAttribute('d', pathD);
+  svg.appendChild(p);
+  return svg;
+}
+
+const ICONS = {
+  bolt: 'M13 2 4 14h7l-1 8 9-12h-7l1-8z',
+  shield: 'M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3z',
+  flag: 'M5 21V4m0 0h11l-2 4 2 4H5',
+  probe: 'M12 2v4m0 12v4M2 12h4m12 0h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
+  alert: 'M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z',
+};
+
+export function initCommanderModule(ctx) {
+  const {
+    state,
+    apiFetch,
+    showToast,
+    askConfirm,
+    byId,
+    makeEl,
+    makeBadge,
+    clearChildren,
+    fmtRelativeAge,
+    fmtNum,
+  } = ctx;
+
+  const hState = {
+    selectedOp: '', // '' = all 10 ops
+    railQuery: '',
+    stageTab: 'stream', // stream | probes | dossier | settings
+    settingsTab: 'providers', // providers | profiles | templates
+    tplFilter: 'all', // all | prompt | archetype | dossier
+    composerMode: 'call', // call | directive | fact
+    providers: [],
+    profiles: [],
+    templates: [],
+    tickets: [],
+    directives: [],
+    interactions: [],
+    probes: { records: [], facts: [], stats_by_op: {} },
+    dossierCache: new Map(),
+    dossierReqSeq: 0,
+    editingProviderId: null,
+    fetchedModels: [],
+    editingProfileId: null,
+    editingTemplateId: null,
+    editingTemplateKey: null,
+    composerBusy: false,
+  };
+
+  async function withBusyButton(btn, fn) {
+    if (btn && btn.disabled) return;
+    if (btn) btn.disabled = true;
+    try {
+      await fn();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function isContributorOrAbove() {
+    const role = String(state.activeWorkspace?.role || '').toLowerCase();
+    return state.isCaptain || role === 'contributor' || role === 'maintainer';
+  }
+
+  function getOpSlugs() {
+    const fromState = (state.ops || [])
+      .map((o) => String(o.op_slug || '').trim())
+      .filter(Boolean);
+    const merged = Array.from(new Set([...DEFAULT_OP_SLUGS, ...fromState]));
+    merged.sort((a, b) => a.localeCompare(b));
+    return merged;
+  }
+
+  function activeOpOrDefault() {
+    return hState.selectedOp || '03-ctclossv2';
+  }
+
+  function opArchetype(slug) {
+    const cached = hState.dossierCache.get(slug);
+    if (cached?.archetype) return cached.archetype;
+    const opObj = (state.ops || []).find((o) => o.op_slug === slug);
+    if (opObj?.archetype) return opObj.archetype;
+    return DEFAULT_OP_ARCH[slug] || 'MEMORY_BOUND';
+  }
+
+  function populateOpSelect(selectEl, preferred = '', fallback = '03-ctclossv2') {
+    if (!selectEl) return;
+    const prev = preferred || selectEl.value || fallback;
+    clearChildren(selectEl);
+    for (const slug of getOpSlugs()) {
+      const opt = document.createElement('option');
+      opt.value = slug;
+      opt.textContent = slug;
+      selectEl.appendChild(opt);
+    }
+    if (prev && Array.from(selectEl.options).some((o) => o.value === prev)) {
+      selectEl.value = prev;
+    }
+  }
+
+  function applyRoleVisibility() {
+    const isCap = Boolean(state.isCaptain);
+    const canWrite = isContributorOrAbove();
+
+    // Composer mode permissions
+    const callBtn = document.querySelector('[data-composer-mode="call"]');
+    const dirBtn = document.querySelector('[data-composer-mode="directive"]');
+    const factBtn = document.querySelector('[data-composer-mode="fact"]');
+    if (callBtn) callBtn.hidden = !isCap;
+    if (dirBtn) dirBtn.hidden = !isCap;
+    if (factBtn) factBtn.hidden = !canWrite;
+    const composer = byId('harness-composer');
+    if (composer) composer.hidden = !canWrite;
+    if (!isCap && (hState.composerMode === 'call' || hState.composerMode === 'directive')) {
+      setComposerMode('fact');
+    }
+
+    const captainForms = [
+      'cmd-provider-form',
+      'cmd-profile-form',
+      'cmd-template-form',
+      'cmd-dossier-save-row',
+    ];
+    for (const id of captainForms) {
+      const el = byId(id);
+      if (el) el.hidden = !isCap;
+    }
+    const readonlyHint = byId('cmd-dossier-readonly-hint');
+    if (readonlyHint) readonlyHint.hidden = isCap;
+
+    // Disable dossier inputs for non-captains so they can read comfortably
+    for (const id of [
+      'cmd-dossier-arch',
+      'cmd-dossier-constraints',
+      'cmd-dossier-focus',
+      'cmd-dossier-deadends',
+      'cmd-dossier-notes',
+    ]) {
+      const el = byId(id);
+      if (el) el.disabled = !isCap;
+    }
+
+    const contribEls = ['btn-cmd-scan-tickets', 'cmd-probe-record-fold'];
+    for (const id of contribEls) {
+      const el = byId(id);
+      if (el) el.hidden = !canWrite;
+    }
+
+    const inspSettingsBtn = byId('btn-insp-open-settings');
+    if (inspSettingsBtn) inspSettingsBtn.textContent = isCap ? '配置' : '查看';
+  }
+
+  /* ================================
+     Top Harness Bar & Left Thread Rail
+     ================================ */
+  function renderTopBar() {
+    const dot = byId('harness-status-dot');
+    const statusText = byId('harness-status-text');
+    const modePill = byId('harness-mode-pill');
+    const pendingEl = byId('harness-kpi-pending');
+    const activeEl = byId('harness-kpi-active');
+    const factsEl = byId('harness-kpi-facts');
+
+    const activeProf =
+      hState.profiles.find((p) => p.is_enabled && p.role_kind === 'commander') ||
+      hState.profiles.find((p) => p.is_enabled) ||
+      hState.profiles[0];
+    const binding = resolveProfileBinding(activeProf, hState.providers);
+    const activeProv = binding.missingProvider ? null : binding.prov;
+    const modelName = binding.model;
+    const effort = String(activeProf?.context_config?.reasoning_effort || '').trim();
+    const effortTag = effort ? ` · 思考:${REASONING_ZH[effort] || effort}` : '';
+
+    if (dot) {
+      dot.className = `dot ${activeProv ? 'dot-emerald' : 'dot-amber'}`;
+    }
+    if (statusText) {
+      statusText.textContent = activeProv
+        ? `总指挥就绪 · ${modelName || activeProv.name}${effortTag}`
+        : '总指挥待接入模型 API（0-LLM 守门已运行）';
+    }
+    if (modePill) {
+      modePill.textContent = AUTO_MODE_ZH[activeProf?.auto_mode] || '分级自动';
+    }
+
+    const pendingCount = hState.directives.filter((d) => d.status === 'pending_approval').length;
+    const activeCount = hState.directives.filter((d) => d.status === 'active').length;
+    const factsCount = (hState.probes.facts || []).length;
+
+    if (pendingEl) {
+      pendingEl.textContent = `待审 ${pendingCount}`;
+      pendingEl.className = `badge mono num ${pendingCount > 0 ? 'badge-amber' : 'badge-neutral'}`;
+    }
+    if (activeEl) {
+      activeEl.textContent = `生效指令 ${activeCount}`;
+      activeEl.className = `badge mono num ${activeCount > 0 ? 'badge-emerald' : 'badge-neutral'}`;
+    }
+    if (factsEl) {
+      factsEl.textContent = `探针事实 ${factsCount}`;
+    }
+  }
+
+  function renderRail() {
+    const list = byId('harness-rail-list');
+    clearChildren(list);
+    const q = hState.railQuery.trim().toLowerCase();
+
+    const pendingByOp = new Map();
+    const activeByOp = new Map();
+    const openTicketsByOp = new Map();
+    const factsByOp = new Map();
+
+    for (const d of hState.directives) {
+      if (d.status === 'pending_approval') {
+        pendingByOp.set(d.op_slug, (pendingByOp.get(d.op_slug) || 0) + 1);
+      } else if (d.status === 'active') {
+        activeByOp.set(d.op_slug, (activeByOp.get(d.op_slug) || 0) + 1);
+      }
+    }
+    for (const t of hState.tickets) {
+      if (['open', 'running', 'pending_approval'].includes(t.status)) {
+        openTicketsByOp.set(t.op_slug, (openTicketsByOp.get(t.op_slug) || 0) + 1);
+      }
+    }
+    for (const f of hState.probes.facts || []) {
+      factsByOp.set(f.op_slug, (factsByOp.get(f.op_slug) || 0) + 1);
+    }
+
+    // "All 10 ops" root thread item
+    if (!q) {
+      const allBtn = makeEl(
+        'button',
+        `harness-rail-item${hState.selectedOp === '' ? ' is-selected' : ''}`
+      );
+      allBtn.type = 'button';
+      const totalAlerts = hState.directives.filter((d) => d.status === 'pending_approval').length
+        + hState.tickets.filter((t) => ['open', 'pending_approval'].includes(t.status)).length;
+      const dot = makeEl('span', `dot ${totalAlerts > 0 ? 'dot-amber' : 'dot-emerald'}`);
+      const label = makeEl('span', 'harness-rail-name', '全部 10 题总览');
+      allBtn.append(dot, label);
+      if (totalAlerts > 0) {
+        allBtn.appendChild(makeEl('span', 'harness-rail-count is-warn mono num', String(totalAlerts)));
+      }
+      allBtn.addEventListener('click', () => selectOp(''));
+      list?.appendChild(allBtn);
+    }
+
+    for (const slug of getOpSlugs()) {
+      if (q && !slug.toLowerCase().includes(q)) continue;
+      const pend = pendingByOp.get(slug) || 0;
+      const openT = openTicketsByOp.get(slug) || 0;
+      const actD = activeByOp.get(slug) || 0;
+      const factsN = factsByOp.get(slug) || 0;
+
+      const btn = makeEl(
+        'button',
+        `harness-rail-item${hState.selectedOp === slug ? ' is-selected' : ''}`
+      );
+      btn.type = 'button';
+      const dotCls =
+        pend > 0
+          ? 'dot-crimson'
+          : openT > 0
+            ? 'dot-amber'
+            : actD > 0 || factsN > 0
+              ? 'dot-emerald'
+              : 'dot-muted';
+      btn.appendChild(makeEl('span', `dot ${dotCls}`));
+      btn.appendChild(makeEl('span', 'harness-rail-name mono', slug));
+      const archShort = ARCHETYPE_SHORT[opArchetype(slug)] || 'MEM';
+      btn.appendChild(makeEl('span', 'harness-rail-arch mono', archShort));
+      if (pend > 0) {
+        btn.appendChild(makeEl('span', 'harness-rail-count is-crit mono num', `审${pend}`));
+      } else if (actD + factsN > 0) {
+        btn.appendChild(makeEl('span', 'harness-rail-count mono num', String(actD + factsN)));
+      }
+      btn.addEventListener('click', () => selectOp(slug));
+      list?.appendChild(btn);
+    }
+  }
+
+  function selectOp(slug) {
+    hState.selectedOp = slug;
+    renderRail();
+    renderStageHeader();
+    renderStream();
+    renderProbes();
+    renderInspector();
+    const targetOp = activeOpOrDefault();
+    if (byId('harness-composer-op')) byId('harness-composer-op').value = targetOp;
+    if (byId('cmd-probe-rec-op')) byId('cmd-probe-rec-op').value = targetOp;
+    if (byId('cmd-dossier-op')) byId('cmd-dossier-op').value = targetOp;
+    loadDossier(targetOp);
+  }
+
+  function renderStageHeader() {
+    const titleEl = byId('harness-stage-title');
+    const subEl = byId('harness-stage-sub');
+    if (hState.selectedOp) {
+      const arch = opArchetype(hState.selectedOp);
+      if (titleEl) titleEl.textContent = hState.selectedOp;
+      if (subEl) subEl.textContent = ARCHETYPE_LABEL[arch] || arch;
+    } else {
+      if (titleEl) titleEl.textContent = '全局指挥线程 · 10 题总览';
+      if (subEl) subEl.textContent = '从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案';
+    }
+  }
+
+  function setStageTab(tab) {
+    hState.stageTab = tab;
+    document.querySelectorAll('[data-stage-tab]').forEach((btn) => {
+      const active = btn.dataset.stageTab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    for (const k of ['stream', 'probes', 'dossier', 'settings']) {
+      const pane = byId(`harness-pane-${k}`);
+      if (pane) pane.hidden = k !== tab;
+    }
+    if (tab === 'dossier') {
+      const dossierOp = hState.selectedOp || byId('cmd-dossier-op')?.value || activeOpOrDefault();
+      loadDossier(dossierOp);
+    }
+  }
+
+  function setSettingsTab(tab) {
+    hState.settingsTab = tab;
+    document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    for (const k of ['providers', 'profiles', 'templates']) {
+      const pane = byId(`harness-set-${k}`);
+      if (pane) pane.hidden = k !== tab;
+    }
+  }
+
+  function setComposerMode(mode) {
+    hState.composerMode = mode;
+    document.querySelectorAll('[data-composer-mode]').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.composerMode === mode);
+    });
+    const extraDir = byId('harness-comp-dir-opts');
+    const extraFact = byId('harness-comp-fact-opts');
+    const titleInput = byId('harness-comp-title');
+    const textInput = byId('harness-comp-text');
+    const sendBtn = byId('harness-comp-send');
+
+    if (extraDir) extraDir.hidden = mode !== 'directive';
+    if (extraFact) extraFact.hidden = mode !== 'fact';
+    if (titleInput) titleInput.hidden = mode !== 'directive';
+
+    if (textInput) {
+      if (mode === 'call') {
+        textInput.placeholder = '输入给总指挥的补充聚焦问题（可留空直接按本题 2KB 客观战报诊断），⌘+Enter 发送...';
+      } else if (mode === 'directive') {
+        textInput.placeholder = '具体要求 / 禁止改动的约束 / 证伪门槛（下发后立即注入全队 Agent MCP）...';
+      } else {
+        textInput.placeholder = '写下本发探针确认的客观事实（如：隐藏集含 T=512 N=64；同版波动 ±1.6 分），全队永久共享...';
+      }
+    }
+    if (sendBtn) {
+      sendBtn.textContent =
+        mode === 'call' ? '呼叫总指挥' : mode === 'directive' ? '下发强制指令' : '沉淀共享事实';
+    }
+  }
+
+  /* ================================
+     Center Pane 1: Codex Thread Stream + Approval Gateways
+     ================================ */
+  function renderStream() {
+    const gateBox = byId('harness-approval-gates');
+    const streamBox = byId('harness-thread-stream');
+    clearChildren(gateBox);
+    clearChildren(streamBox);
+
+    const filterOp = hState.selectedOp;
+    const dirs = hState.directives.filter((d) => !filterOp || d.op_slug === filterOp);
+    const tks = hState.tickets.filter((t) => !filterOp || t.op_slug === filterOp);
+    const acts = (hState.interactions || []).filter((a) => {
+      if (!filterOp) return true;
+      return (a.op_slug || a.payload?.op_slug) === filterOp;
+    });
+
+    // 1. Pinned Inline Approval Gateways (pending_approval directives)
+    const pendingDirs = dirs.filter((d) => d.status === 'pending_approval');
+    if (gateBox) gateBox.hidden = pendingDirs.length === 0;
+    for (const d of pendingDirs) {
+      const gate = makeEl('div', 'harness-gate');
+      const head = makeEl('div', 'harness-row-head');
+      const left = makeEl('div', 'op-tags-row');
+      left.appendChild(makeSvgIcon(ICONS.alert, 'harness-svg-warn'));
+      left.appendChild(makeBadge('待队长审批', 'amber'));
+      left.appendChild(makeBadge(d.op_slug, 'cobalt', true));
+      left.appendChild(makeBadge(DIRECTIVE_KIND_ZH[d.directive_kind] || d.directive_kind, 'crimson'));
+      head.appendChild(left);
+      head.appendChild(makeEl('span', 'panel-subtitle mono', `${d.created_by || 'AI 总指挥'} · ${fmtRelativeAge(d.created_at)}`));
+      gate.appendChild(head);
+      gate.appendChild(makeEl('div', 'harness-row-title', d.title));
+      if (d.body) gate.appendChild(makeEl('div', 'harness-row-body', d.body));
+      if (state.isCaptain) {
+        const actions = makeEl('div', 'node-controls');
+        const okBtn = makeEl('button', 'btn btn-emerald btn-xs', '批准生效并注入 MCP');
+        okBtn.type = 'button';
+        okBtn.addEventListener('click', () =>
+          withBusyButton(okBtn, async () => {
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/approve`, { method: 'POST' });
+              showToast('高危指令已批准并自动注入全队 MCP', 'success');
+              await loadCommanderTab();
+            } catch (err) {
+              showToast(`批准失败：${err.message}`, 'error');
+            }
+          })
+        );
+        const rejBtn = makeEl('button', 'btn btn-danger btn-xs', '驳回');
+        rejBtn.type = 'button';
+        rejBtn.addEventListener('click', () =>
+          withBusyButton(rejBtn, async () => {
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/reject`, { method: 'POST' });
+              showToast('已驳回该建议指令', 'success');
+              await loadCommanderTab();
+            } catch (err) {
+              showToast(`驳回失败：${err.message}`, 'error');
+            }
+          })
+        );
+        actions.append(okBtn, rejBtn);
+        gate.appendChild(actions);
+      }
+      gateBox?.appendChild(gate);
+    }
+
+    // 2. Unified Chronological Stream (Tickets + Directives + Agent/Eval Interactions)
+    const events = [
+      ...dirs
+        .filter((d) => d.status !== 'pending_approval')
+        .map((d) => ({ kind: 'directive', ts: d.created_at || '', item: d })),
+      ...tks.map((t) => ({ kind: 'ticket', ts: t.created_at || '', item: t })),
+      ...acts.map((a) => ({ kind: 'interaction', ts: a.created_at || '', item: a })),
+    ].sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+
+    if (events.length === 0) {
+      const emptyMsg = state.isCaptain
+        ? filterOp
+          ? `${filterOp} 当前暂无督察工单或指挥指令，可在下方指令框直接呼叫总指挥或下发强制指令。`
+          : '当前全队无异常工单或指挥记录。选择左侧算子或在下方指令框下发第一条指令。'
+        : isContributorOrAbove()
+          ? filterOp
+            ? `${filterOp} 当前暂无督察工单或指挥指令，可在下方沉淀本题探针事实。`
+            : '当前全队无异常工单或指挥记录。选择左侧算子可查看本题探针与战术档案，或在下方沉淀探针事实。'
+          : filterOp
+            ? `${filterOp} 当前暂无督察工单或指挥指令。`
+            : '当前全队无异常工单或指挥记录。选择左侧算子可查看单题探针与战术档案。';
+      streamBox?.appendChild(makeEl('div', 'empty-state', emptyMsg));
+      return;
+    }
+
+    for (const ev of events) {
+      const row = makeEl('div', 'harness-stream-row');
+      if (ev.kind === 'directive') {
+        row.classList.add('is-directive');
+        const d = ev.item;
+        if (d.status === 'active') row.classList.add('is-dir-active');
+        const head = makeEl('div', 'harness-row-head');
+        const left = makeEl('div', 'op-tags-row');
+        left.appendChild(makeSvgIcon(ICONS.flag, d.status === 'active' ? 'harness-svg-ok' : 'harness-svg'));
+        if (!filterOp) left.appendChild(makeBadge(d.op_slug, 'cobalt', true));
+        left.appendChild(
+          makeBadge(
+            DIRECTIVE_KIND_ZH[d.directive_kind] || d.directive_kind,
+            d.directive_kind === 'FORCE_HANDOFF' ? 'crimson' : 'amber'
+          )
+        );
+        const autoReason = d.criteria?.auto_fulfilled_reason || '';
+        const stMap = {
+          active: ['生效中 · 已注入 MCP', 'emerald'],
+          fulfilled: [autoReason ? '已自动完成' : '已完成', 'neutral'],
+          revoked: ['已撤回', 'neutral'],
+          rejected: ['已驳回', 'neutral'],
+        };
+        const [stLabel, stVar] = stMap[d.status] || [d.status, 'neutral'];
+        left.appendChild(makeBadge(stLabel, stVar));
+        left.appendChild(makeBadge(d.source === 'human_captain' ? '队长人工' : 'AI 总指挥', 'neutral'));
+        head.appendChild(left);
+        head.appendChild(makeEl('span', 'panel-subtitle mono', `${d.created_by || '--'} · ${fmtRelativeAge(d.created_at)}`));
+        row.appendChild(head);
+        row.appendChild(makeEl('div', 'harness-row-title', d.title));
+        if (d.body) row.appendChild(makeEl('div', 'harness-row-body', d.body));
+        if (d.status === 'fulfilled' && autoReason) {
+          row.appendChild(makeEl('div', 'harness-diagnosis-line', `自动完成：${autoReason}`));
+        }
+
+        if (state.isCaptain && d.status === 'active') {
+          const actions = makeEl('div', 'node-controls');
+          const doneBtn = makeEl('button', 'btn btn-ghost btn-xs', '标记已完成');
+          doneBtn.type = 'button';
+          doneBtn.addEventListener('click', () =>
+            withBusyButton(doneBtn, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/fulfill`, { method: 'POST' });
+                await loadCommanderTab();
+              } catch (err) {
+                showToast(`更新失败：${err.message}`, 'error');
+              }
+            })
+          );
+          const revBtn = makeEl('button', 'btn btn-ghost btn-xs', '撤回');
+          revBtn.type = 'button';
+          revBtn.addEventListener('click', () =>
+            withBusyButton(revBtn, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/revoke`, { method: 'POST' });
+                showToast('指令已撤回', 'success');
+                await loadCommanderTab();
+              } catch (err) {
+                showToast(`撤回失败：${err.message}`, 'error');
+              }
+            })
+          );
+          actions.append(doneBtn, revBtn);
+          row.appendChild(actions);
+        }
+      } else if (ev.kind === 'interaction') {
+        row.classList.add('is-interaction');
+        const a = ev.item;
+        const head = makeEl('div', 'harness-row-head');
+        const left = makeEl('div', 'op-tags-row');
+        const isProbe = String(a.kind || '').startsWith('probe.');
+        const isWarn = a.severity === 'warn' || a.severity === 'error';
+        left.appendChild(
+          makeSvgIcon(
+            isProbe ? ICONS.probe : isWarn ? ICONS.alert : ICONS.shield,
+            isWarn ? 'harness-svg-warn' : a.severity === 'success' ? 'harness-svg-ok' : 'harness-svg'
+          )
+        );
+        const actOp = a.op_slug || a.payload?.op_slug;
+        if (!filterOp && actOp) left.appendChild(makeBadge(actOp, 'cobalt', true));
+        const [kLabel, kVar] = INTERACTION_KIND_ZH[a.kind] || [a.kind || '交互记录', 'neutral'];
+        left.appendChild(makeBadge(kLabel, kVar));
+        head.appendChild(left);
+        head.appendChild(makeEl('span', 'panel-subtitle mono', `${a.actor_name || 'Agent'} · ${fmtRelativeAge(a.created_at)}`));
+        row.appendChild(head);
+        row.appendChild(makeEl('div', 'harness-row-body', a.summary || ''));
+        const note = a.payload?.reason || a.payload?.hypothesis || a.payload?.fail_reason;
+        if (note && !String(a.summary || '').includes(String(note).slice(0, 24))) {
+          row.appendChild(makeEl('div', 'harness-diagnosis-line', String(note)));
+        }
+      } else {
+        row.classList.add('is-ticket');
+        const t = ev.item;
+        if (t.llm_response || t.resolution_summary) {
+          row.classList.add('is-ai-hero');
+        }
+        const head = makeEl('div', 'harness-row-head');
+        const left = makeEl('div', 'op-tags-row');
+        left.appendChild(makeSvgIcon(ICONS.bolt, t.severity === 'critical' ? 'harness-svg-crit' : 'harness-svg-warn'));
+        if (!filterOp) left.appendChild(makeBadge(t.op_slug, 'cobalt', true));
+        left.appendChild(makeBadge(TRIGGER_KIND_ZH[t.trigger_kind] || t.trigger_kind, t.severity === 'critical' ? 'crimson' : 'amber'));
+        const stVar = t.status === 'resolved' ? 'emerald' : t.status === 'failed' ? 'crimson' : 'neutral';
+        left.appendChild(makeBadge(TICKET_STATUS_ZH[t.status] || t.status, stVar));
+        head.appendChild(left);
+        head.appendChild(makeEl('span', 'panel-subtitle mono', fmtRelativeAge(t.created_at)));
+        row.appendChild(head);
+
+        row.appendChild(makeEl('div', 'harness-row-body', t.summary || ''));
+        if (t.resolution_summary) {
+          row.appendChild(makeEl('div', 'harness-diagnosis-line', `诊断结论：${t.resolution_summary}`));
+        }
+        if (t.brief_snapshot && Object.keys(t.brief_snapshot).length > 0) {
+          const briefFold = document.createElement('details');
+          briefFold.className = 'harness-fold';
+          const briefSum = makeEl('summary', 'harness-fold-summary mono', '展开总指挥收到的战报快照 (JSON)');
+          const briefPre = makeEl('pre', 'code-pre mono', JSON.stringify(t.brief_snapshot, null, 2));
+          briefFold.append(briefSum, briefPre);
+          row.appendChild(briefFold);
+        }
+        if (t.llm_response) {
+          const fold = document.createElement('details');
+          fold.className = 'harness-fold';
+          const sum = makeEl('summary', 'harness-fold-summary mono', '展开总指挥结构化输出 (JSON)');
+          const pre = makeEl('pre', 'code-pre mono', JSON.stringify(t.llm_response, null, 2));
+          fold.append(sum, pre);
+          row.appendChild(fold);
+        }
+        if (state.isCaptain && ['open', 'failed'].includes(t.status)) {
+          const actions = makeEl('div', 'node-controls');
+          const runBtn = makeEl('button', 'btn btn-primary btn-xs', '呼叫总指挥诊断');
+          runBtn.type = 'button';
+          runBtn.addEventListener('click', async () => {
+            runBtn.disabled = true;
+            runBtn.textContent = '诊断中...';
+            try {
+              await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(t.id)}/run`, {
+                method: 'POST',
+                body: JSON.stringify({}),
+              });
+              showToast(`总指挥已完成 ${t.op_slug} 诊断`, 'success');
+              await loadCommanderTab();
+            } catch (err) {
+              showToast(`调用失败：${err.message}`, 'error');
+              runBtn.disabled = false;
+              runBtn.textContent = '呼叫总指挥诊断';
+            }
+          });
+          const disBtn = makeEl('button', 'btn btn-ghost btn-xs', '忽略');
+          disBtn.type = 'button';
+          disBtn.addEventListener('click', () =>
+            withBusyButton(disBtn, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(t.id)}/dismiss`, { method: 'POST' });
+                await loadCommanderTab();
+              } catch (err) {
+                showToast(`关闭失败：${err.message}`, 'error');
+              }
+            })
+          );
+          actions.append(runBtn, disBtn);
+          row.appendChild(actions);
+        }
+      }
+      streamBox?.appendChild(row);
+    }
+  }
+
+  /* ================================
+     Center Pane 2: Unified Probe Ledger
+     ================================ */
+  function renderProbes() {
+    const factsBox = byId('cmd-probe-facts-list');
+    const tbody = byId('cmd-probe-records-tbody');
+    const sumEl = byId('cmd-probes-summary');
+    clearChildren(factsBox);
+    clearChildren(tbody);
+
+    const filterOp = hState.selectedOp;
+    const facts = (hState.probes.facts || []).filter((f) => !filterOp || f.op_slug === filterOp);
+    const records = (hState.probes.records || []).filter((r) => !filterOp || r.op_slug === filterOp);
+
+    if (sumEl) {
+      sumEl.textContent = `${facts.length} 条共享事实 · ${records.length} 条探针记录`;
+    }
+
+    if (facts.length === 0) {
+      factsBox?.appendChild(
+        makeEl('div', 'empty-state', '暂无探针共享事实。所有经 Judge 跑通的探针或手动沉淀的事实都会自动同步给全队 Agent。')
+      );
+    } else {
+      for (const f of facts) {
+        const row = makeEl('div', 'harness-stream-row');
+        const head = makeEl('div', 'harness-row-head');
+        const left = makeEl('div', 'op-tags-row');
+        left.appendChild(makeSvgIcon(ICONS.probe, f.status === 'pinned' ? 'harness-svg-ok' : 'harness-svg'));
+        if (!filterOp) left.appendChild(makeBadge(f.op_slug, 'cobalt', true));
+        left.appendChild(makeBadge(PROBE_KIND_ZH[f.category] || f.category, 'neutral'));
+        if (f.status === 'pinned') left.appendChild(makeBadge('置顶核心事实', 'emerald'));
+        if (f.target_signature) left.appendChild(makeBadge(f.target_signature, 'neutral', true));
+        head.appendChild(left);
+        head.appendChild(makeEl('span', 'panel-subtitle mono', `${f.created_by || '--'} · ${fmtRelativeAge(f.created_at)}`));
+        row.appendChild(head);
+        row.appendChild(makeEl('div', 'harness-row-body', f.fact_text));
+
+        if (isContributorOrAbove()) {
+          const actions = makeEl('div', 'node-controls');
+          if (state.isCaptain) {
+            const pinBtn = makeEl('button', 'btn btn-ghost btn-xs', f.status === 'pinned' ? '取消置顶' : '标星置顶');
+            pinBtn.type = 'button';
+            pinBtn.addEventListener('click', () =>
+              withBusyButton(pinBtn, async () => {
+                try {
+                  await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ status: f.status === 'pinned' ? 'verified' : 'pinned' }),
+                  });
+                  await loadCommanderTab({ refreshDossier: false });
+                } catch (err) {
+                  showToast(`更新失败：${err.message}`, 'error');
+                }
+              })
+            );
+            actions.appendChild(pinBtn);
+          }
+          if (state.isCaptain || f.status !== 'pinned') {
+            const depBtn = makeEl('button', 'btn btn-ghost btn-xs', '作废');
+            depBtn.type = 'button';
+            depBtn.addEventListener('click', () =>
+              withBusyButton(depBtn, async () => {
+                try {
+                  await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(f.id)}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ status: 'deprecated' }),
+                  });
+                  showToast('已作废该探针事实', 'success');
+                  await loadCommanderTab({ refreshDossier: false });
+                } catch (err) {
+                  showToast(`作废失败：${err.message}`, 'error');
+                }
+              })
+            );
+            actions.appendChild(depBtn);
+          }
+          if (actions.childNodes.length > 0) row.appendChild(actions);
+        }
+        factsBox?.appendChild(row);
+      }
+    }
+
+    if (records.length === 0) {
+      const tr = document.createElement('tr');
+      const td = makeEl('td', 'empty-state', '暂无探针发射或回流记录');
+      td.colSpan = 7;
+      tr.appendChild(td);
+      tbody?.appendChild(tr);
+      return;
+    }
+    for (const r of records) {
+      const tr = document.createElement('tr');
+      tr.appendChild(makeEl('td', 'mono', r.op_slug));
+      tr.appendChild(makeEl('td', '', PROBE_KIND_ZH[r.probe_kind] || r.probe_kind));
+      tr.appendChild(makeEl('td', 'mono', r.target_signature));
+      const stTd = document.createElement('td');
+      const stVar = r.status === 'completed' ? 'emerald' : r.status === 'failed' ? 'crimson' : 'amber';
+      stTd.appendChild(makeBadge(PROBE_STATUS_ZH[r.status] || r.status, stVar, true));
+      if (r.is_noise_only) stTd.appendChild(makeBadge('波动噪声内', 'neutral'));
+      tr.appendChild(stTd);
+      tr.appendChild(
+        makeEl(
+          'td',
+          'mono num',
+          r.score != null ? `${fmtNum(r.score, 2)}${r.est_hid != null ? ` / 隐 ${fmtNum(r.est_hid, 2)}` : ''}` : '--'
+        )
+      );
+      tr.appendChild(makeEl('td', '', r.conclusion || r.hypothesis || '--'));
+      tr.appendChild(makeEl('td', 'mono', `${r.author_name || '--'} · ${fmtRelativeAge(r.created_at)}`));
+      tbody?.appendChild(tr);
+    }
+  }
+
+  /* ================================
+     Right Inspector: Telemetry & Live MCP Injection Preview
+     ================================ */
+  function renderInspector() {
+    const quotaLabel = byId('harness-insp-quota-val');
+    const quotaBar = byId('harness-insp-quota-bar');
+    const ctxVal = byId('harness-insp-ctx-val');
+    const handoffEl = byId('harness-insp-handoff');
+    const dirsBox = byId('harness-insp-dirs');
+    const factsBox = byId('harness-insp-facts');
+    const deadBox = byId('harness-insp-deadends');
+
+    const activeProf = hState.profiles.find((p) => p.is_enabled) || hState.profiles[0];
+    const used = Number(activeProf?.daily_calls_used || 0);
+    const limit = Math.max(1, Number(activeProf?.daily_call_limit || 40));
+    const pct = Math.min(100, Math.round((used * 100) / limit));
+
+    if (quotaLabel) quotaLabel.textContent = `${used} / ${limit} 次`;
+    if (quotaBar) {
+      quotaBar.max = 100;
+      quotaBar.value = pct;
+      quotaBar.className = `health-progress ${pct >= 90 ? 'is-crit' : pct >= 70 ? 'is-warn' : 'is-ok'}`;
+      quotaBar.setAttribute('aria-label', `今日调用额度 ${used} / ${limit}`);
+    }
+    if (ctxVal) {
+      const eff = String(activeProf?.context_config?.reasoning_effort || '').trim();
+      const effLabel = eff ? ` · 思考 ${REASONING_ZH[eff] || eff}` : '';
+      const inTok = activeProf?.context_config?.max_context_tokens || 8192;
+      const outTok = activeProf?.context_config?.max_output_tokens || 2048;
+      ctxVal.textContent = `输入 ${inTok} tok · 输出 ${outTok} tok${effLabel} · 最近 ${activeProf?.context_config?.include_recent_runs ?? 8} 次实验`;
+    }
+
+    const op = hState.selectedOp;
+    const activeDirs = hState.directives.filter(
+      (d) => d.status === 'active' && (!op || d.op_slug === op)
+    );
+    const forceHandoff = activeDirs.some((d) => d.directive_kind === 'FORCE_HANDOFF');
+    if (handoffEl) {
+      handoffEl.textContent = forceHandoff ? '强制换班已激活' : '运行正常';
+      handoffEl.className = `badge ${forceHandoff ? 'badge-crimson' : 'badge-emerald'}`;
+    }
+
+    clearChildren(dirsBox);
+    if (activeDirs.length === 0) {
+      dirsBox?.appendChild(makeEl('div', 'harness-insp-empty', '当前无生效强制指令'));
+    } else {
+      for (const d of activeDirs.slice(0, 5)) {
+        const line = makeEl('div', 'harness-insp-row');
+        line.appendChild(makeBadge(DIRECTIVE_KIND_ZH[d.directive_kind] || d.directive_kind, 'amber'));
+        line.appendChild(makeEl('span', 'harness-insp-text', `${op ? '' : `[${d.op_slug}] `}${d.title}`));
+        dirsBox?.appendChild(line);
+      }
+    }
+
+    const opFacts = (hState.probes.facts || []).filter((f) => !op || f.op_slug === op);
+    clearChildren(factsBox);
+    if (opFacts.length === 0) {
+      factsBox?.appendChild(makeEl('div', 'harness-insp-empty', '暂无探针共享事实'));
+    } else {
+      for (const f of opFacts.slice(0, 5)) {
+        const line = makeEl('div', 'harness-insp-row');
+        line.appendChild(makeBadge(f.status === 'pinned' ? '置顶' : '已证', f.status === 'pinned' ? 'emerald' : 'neutral'));
+        line.appendChild(makeEl('span', 'harness-insp-text', `${op ? '' : `[${f.op_slug}] `}${f.fact_text}`));
+        factsBox?.appendChild(line);
+      }
+    }
+
+    clearChildren(deadBox);
+    if (!op) {
+      deadBox?.appendChild(
+        makeEl('div', 'harness-insp-empty', '请在左侧选择具体算子，查看该题踩坑墓地')
+      );
+    } else {
+      const dos = hState.dossierCache.get(op);
+      const deadEnds = dos?.dossier?.dead_ends || [];
+      if (deadEnds.length === 0) {
+        deadBox?.appendChild(makeEl('div', 'harness-insp-empty', `${op} 暂无踩坑黑名单`));
+      } else {
+        for (const item of deadEnds.slice(-5).reverse()) {
+          const line = makeEl('div', 'harness-insp-row');
+          line.appendChild(makeBadge('禁用', 'crimson'));
+          line.appendChild(makeEl('span', 'harness-insp-text', item));
+          deadBox?.appendChild(line);
+        }
+      }
+    }
+  }
+
+  /* ================================
+     Center Pane 4: Settings (Providers / Profiles / Templates)
+     ================================ */
+  function fillProviderModelSelect(models, currentVal = '') {
+    const sel = byId('cmd-prov-model-select');
+    if (!sel) return;
+    clearChildren(sel);
+    const opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = models.length ? `已拉取 ${models.length} 个可用模型（选择）` : '先点「测试并拉取模型」或在右侧手填';
+    sel.appendChild(opt0);
+    for (const m of models) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      opt.textContent = m;
+      sel.appendChild(opt);
+    }
+    if (currentVal && models.includes(currentVal)) sel.value = currentVal;
+  }
+
+  function fillProfileProviderDropdown() {
+    const sel = byId('cmd-prof-provider');
+    if (!sel) return;
+    const prev = sel.value;
+    clearChildren(sel);
+    const opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = '自动使用首个启用的模型接口';
+    sel.appendChild(opt0);
+    for (const p of hState.providers) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = `${p.name} (${p.default_model || p.base_url})`;
+      sel.appendChild(opt);
+    }
+    if (prev) {
+      sel.value = prev;
+    } else if (!hState.editingProfileId) {
+      const activeWithKey = hState.providers.filter((p) => p.is_active && p.has_api_key);
+      if (activeWithKey.length === 1) sel.value = activeWithKey[0].id;
+    }
+    syncProfileModelDatalist();
+  }
+
+  function syncProfileModelDatalist() {
+    const provId = byId('cmd-prof-provider')?.value || '';
+    const dl = byId('cmd-prof-model-datalist');
+    const modelInput = byId('cmd-prof-model');
+    const activeWithKey = hState.providers.filter((p) => p.is_active && p.has_api_key);
+    const resolvedProv = (provId ? hState.providers.find((p) => p.id === provId) : null) || activeWithKey[0] || null;
+    if (modelInput) {
+      modelInput.placeholder = resolvedProv?.default_model
+        ? `留空将使用接口默认：${resolvedProv.default_model}`
+        : '指定模型（留空用接口默认）';
+    }
+    if (!dl) return;
+    clearChildren(dl);
+    const models = new Set();
+    for (const p of hState.providers) {
+      if (!provId || p.id === provId) {
+        if (p.default_model) models.add(p.default_model);
+        for (const m of p.models_cache || []) models.add(m);
+      }
+    }
+    for (const m of Array.from(models).sort()) {
+      const opt = document.createElement('option');
+      opt.value = m;
+      dl.appendChild(opt);
+    }
+  }
+
+  function resetProviderForm() {
+    hState.editingProviderId = null;
+    hState.fetchedModels = [];
+    if (byId('cmd-prov-name')) byId('cmd-prov-name').value = '';
+    if (byId('cmd-prov-url')) byId('cmd-prov-url').value = '';
+    if (byId('cmd-prov-key')) byId('cmd-prov-key').value = '';
+    if (byId('cmd-prov-model')) byId('cmd-prov-model').value = '';
+    fillProviderModelSelect([], '');
+    if (byId('cmd-prov-save-btn')) byId('cmd-prov-save-btn').textContent = '保存模型接口';
+    if (byId('cmd-prov-cancel-btn')) byId('cmd-prov-cancel-btn').hidden = true;
+  }
+
+  function resetProfileForm() {
+    hState.editingProfileId = null;
+    if (byId('cmd-prof-name')) byId('cmd-prof-name').value = '';
+    if (byId('cmd-prof-role')) byId('cmd-prof-role').value = 'commander';
+    if (byId('cmd-prof-provider')) {
+      const activeWithKey = hState.providers.filter((p) => p.is_active && p.has_api_key);
+      byId('cmd-prof-provider').value = activeWithKey.length === 1 ? activeWithKey[0].id : '';
+    }
+    if (byId('cmd-prof-model')) byId('cmd-prof-model').value = '';
+    if (byId('cmd-prof-automode')) byId('cmd-prof-automode').value = 'tiered_auto';
+    if (byId('cmd-prof-range')) byId('cmd-prof-range').value = 'global';
+    if (byId('cmd-prof-range-target')) byId('cmd-prof-range-target').value = '';
+    if (byId('cmd-prof-reasoning')) byId('cmd-prof-reasoning').value = '';
+    if (byId('cmd-prof-max-tokens')) byId('cmd-prof-max-tokens').value = 2048;
+    if (byId('cmd-prof-timeout')) byId('cmd-prof-timeout').value = 180;
+    if (byId('cmd-prof-ctx-tokens')) byId('cmd-prof-ctx-tokens').value = 8192;
+    if (byId('cmd-prof-temp')) byId('cmd-prof-temp').value = 0.2;
+    if (byId('cmd-prof-runs')) byId('cmd-prof-runs').value = 8;
+    if (byId('cmd-prof-streak')) byId('cmd-prof-streak').value = 3;
+    if (byId('cmd-prof-cooldown')) byId('cmd-prof-cooldown').value = 15;
+    if (byId('cmd-prof-daily')) byId('cmd-prof-daily').value = 40;
+    if (byId('cmd-prof-inc-dossier')) byId('cmd-prof-inc-dossier').checked = true;
+    if (byId('cmd-prof-inc-probes')) byId('cmd-prof-inc-probes').checked = true;
+    if (byId('cmd-prof-inc-dead')) byId('cmd-prof-inc-dead').checked = true;
+    if (byId('cmd-prof-inc-skills')) byId('cmd-prof-inc-skills').checked = true;
+    if (byId('cmd-prof-prompt-preset')) byId('cmd-prof-prompt-preset').value = '';
+    if (byId('cmd-prof-prompt')) byId('cmd-prof-prompt').value = '';
+    if (byId('cmd-prof-save-btn')) byId('cmd-prof-save-btn').textContent = '保存上下文配置';
+    if (byId('cmd-prof-cancel-btn')) byId('cmd-prof-cancel-btn').hidden = true;
+    syncProfileModelDatalist();
+  }
+
+  function resetTemplateForm() {
+    hState.editingTemplateId = null;
+    hState.editingTemplateKey = null;
+    if (byId('cmd-tpl-category')) byId('cmd-tpl-category').value = 'prompt';
+    if (byId('cmd-tpl-key')) byId('cmd-tpl-key').value = '';
+    if (byId('cmd-tpl-title')) byId('cmd-tpl-title').value = '';
+    if (byId('cmd-tpl-desc')) byId('cmd-tpl-desc').value = '';
+    if (byId('cmd-tpl-json')) byId('cmd-tpl-json').value = '';
+    if (byId('cmd-tpl-save-btn')) byId('cmd-tpl-save-btn').textContent = '保存 / 新增模板';
+    if (byId('cmd-tpl-cancel-btn')) byId('cmd-tpl-cancel-btn').hidden = true;
+  }
+
+  function renderProviders() {
+    const list = byId('cmd-providers-list');
+    clearChildren(list);
+    fillProfileProviderDropdown();
+    if (hState.providers.length === 0) {
+      list?.appendChild(
+        makeEl(
+          'div',
+          'empty-state',
+          state.isCaptain
+            ? '尚未配置模型 API。填入 Base URL 与 API Key 点击「测试并拉取模型」即可。'
+            : '尚未配置模型 API，请等待队长在后端接入。'
+        )
+      );
+      return;
+    }
+    for (const p of hState.providers) {
+      const row = makeEl('div', 'harness-stream-row');
+      const head = makeEl('div', 'harness-row-head');
+      const left = makeEl('div', 'op-tags-row');
+      left.appendChild(makeEl('span', 'op-name', p.name));
+      left.appendChild(makeBadge(p.is_active ? '已启用' : '已停用', p.is_active ? 'emerald' : 'neutral'));
+      if (p.default_model) left.appendChild(makeBadge(p.default_model, 'cobalt', true));
+      head.appendChild(left);
+      head.appendChild(makeEl('span', 'panel-subtitle mono', `Key: ${p.api_key_masked || '未设置'} · ${(p.models_cache || []).length} 模型`));
+      row.appendChild(head);
+      row.appendChild(makeEl('div', 'panel-subtitle mono', p.base_url));
+
+      if (state.isCaptain) {
+        const actions = makeEl('div', 'node-controls');
+        const editBtn = makeEl('button', 'btn btn-ghost btn-xs', '编辑');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          hState.editingProviderId = p.id;
+          hState.fetchedModels = [...(p.models_cache || [])];
+          if (byId('cmd-prov-name')) byId('cmd-prov-name').value = p.name;
+          if (byId('cmd-prov-url')) byId('cmd-prov-url').value = p.base_url;
+          if (byId('cmd-prov-key')) byId('cmd-prov-key').value = '';
+          if (byId('cmd-prov-model')) byId('cmd-prov-model').value = p.default_model || '';
+          fillProviderModelSelect(hState.fetchedModels, p.default_model || '');
+          if (byId('cmd-prov-save-btn')) byId('cmd-prov-save-btn').textContent = '更新模型接口';
+          if (byId('cmd-prov-cancel-btn')) byId('cmd-prov-cancel-btn').hidden = false;
+          showToast(`正在编辑「${p.name}」（API Key 留空则保持原密钥）`, 'info');
+        });
+        const fetchBtn = makeEl('button', 'btn btn-ghost btn-xs', '刷新模型列表');
+        fetchBtn.type = 'button';
+        fetchBtn.addEventListener('click', async () => {
+          fetchBtn.disabled = true;
+          try {
+            const res = await apiFetch('/api/v1/commander/providers/fetch-models', {
+              method: 'POST',
+              body: JSON.stringify({ provider_id: p.id }),
+            });
+            showToast(`拉取成功：${res.count} 个模型（${res.latency_ms}ms）`, 'success');
+            await loadCommanderTab({ refreshDossier: false });
+          } catch (err) {
+            showToast(`拉取失败：${err.message}`, 'error');
+          } finally {
+            fetchBtn.disabled = false;
+          }
+        });
+        const delBtn = makeEl('button', 'btn btn-danger btn-xs', '删除');
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', () => {
+          askConfirm('删除模型接口', `确认删除模型接口「${p.name}」？`, async () => {
+            try {
+              await apiFetch(`/api/v1/commander/providers/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+              if (hState.editingProviderId === p.id) resetProviderForm();
+              showToast(`已删除「${p.name}」`, 'success');
+              await loadCommanderTab({ refreshDossier: false });
+            } catch (err) {
+              showToast(`删除失败：${err.message}`, 'error');
+            }
+          });
+        });
+        actions.append(editBtn, fetchBtn, delBtn);
+        row.appendChild(actions);
+      }
+      list?.appendChild(row);
+    }
+  }
+
+  function renderProfiles() {
+    const list = byId('cmd-profiles-list');
+    clearChildren(list);
+    if (hState.profiles.length === 0) {
+      list?.appendChild(makeEl('div', 'empty-state', '暂无总指挥上下文配置'));
+      return;
+    }
+    for (const p of hState.profiles) {
+      const row = makeEl('div', 'harness-stream-row');
+      const head = makeEl('div', 'harness-row-head');
+      const left = makeEl('div', 'op-tags-row');
+      left.appendChild(makeEl('span', 'op-name', p.name));
+      left.appendChild(makeBadge(ROLE_KIND_ZH[p.role_kind] || p.role_kind || '总指挥', 'neutral'));
+      left.appendChild(makeBadge(p.is_enabled ? '已启用' : '已停用', p.is_enabled ? 'emerald' : 'neutral'));
+      left.appendChild(makeBadge(AUTO_MODE_ZH[p.auto_mode] || p.auto_mode, 'amber'));
+      const b = resolveProfileBinding(p, hState.providers);
+      if (b.missingProvider) {
+        left.appendChild(makeBadge('未绑可用接口', 'crimson'));
+      } else if (b.explicitProv) {
+        left.appendChild(makeBadge(`接口:${b.prov.name}`, 'neutral'));
+      } else {
+        left.appendChild(makeBadge(`回退接口:${b.prov.name}`, 'amber'));
+      }
+      if (b.model) {
+        left.appendChild(
+          makeBadge(b.explicitModel ? b.model : `默认·${b.model}`, b.explicitModel ? 'cobalt' : 'neutral', true)
+        );
+      } else {
+        left.appendChild(makeBadge('未指定模型', 'crimson'));
+      }
+      const pEffort = String(p.context_config?.reasoning_effort || '').trim();
+      if (pEffort) left.appendChild(makeBadge(`思考:${REASONING_ZH[pEffort] || pEffort}`, 'neutral', true));
+      head.appendChild(left);
+      head.appendChild(
+        makeEl(
+          'span',
+          'panel-subtitle mono num',
+          `今日 ${p.daily_calls_used || 0}/${p.daily_call_limit} · 输入 ${p.context_config?.max_context_tokens || 8192} tok / 输出 ${p.context_config?.max_output_tokens || 2048} tok`
+        )
+      );
+      row.appendChild(head);
+      const rTxt =
+        p.scope_type === 'global'
+          ? '生效范围：全局 10 题'
+          : `生效范围：${RANGE_TYPE_ZH[p.scope_type] || p.scope_type} = ${p.scope_target}`;
+      row.appendChild(
+        makeEl(
+          'div',
+          'panel-subtitle mono',
+          `${rTxt} · 连败≥${p.trigger_config?.no_gain_streak || 3} · 冷却 ${p.trigger_config?.cooldown_minutes || 15}m`
+        )
+      );
+
+      if (state.isCaptain) {
+        const actions = makeEl('div', 'node-controls');
+        const editBtn = makeEl('button', 'btn btn-ghost btn-xs', '载入编辑');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          hState.editingProfileId = p.id;
+          if (byId('cmd-prof-name')) byId('cmd-prof-name').value = p.name;
+          if (byId('cmd-prof-role')) byId('cmd-prof-role').value = p.role_kind || 'commander';
+          if (byId('cmd-prof-provider')) byId('cmd-prof-provider').value = p.provider_id || '';
+          syncProfileModelDatalist();
+          if (byId('cmd-prof-model')) byId('cmd-prof-model').value = p.model_name || '';
+          if (byId('cmd-prof-automode')) byId('cmd-prof-automode').value = p.auto_mode || 'tiered_auto';
+          if (byId('cmd-prof-range')) byId('cmd-prof-range').value = p.scope_type || 'global';
+          if (byId('cmd-prof-range-target')) byId('cmd-prof-range-target').value = p.scope_target || '';
+          if (byId('cmd-prof-reasoning')) byId('cmd-prof-reasoning').value = p.context_config?.reasoning_effort || '';
+          if (byId('cmd-prof-max-tokens')) byId('cmd-prof-max-tokens').value = p.context_config?.max_output_tokens ?? 2048;
+          if (byId('cmd-prof-timeout')) byId('cmd-prof-timeout').value = p.context_config?.timeout_sec ?? 180;
+          if (byId('cmd-prof-ctx-tokens')) byId('cmd-prof-ctx-tokens').value = p.context_config?.max_context_tokens ?? 8192;
+          if (byId('cmd-prof-temp')) byId('cmd-prof-temp').value = p.context_config?.temperature ?? 0.2;
+          if (byId('cmd-prof-runs')) byId('cmd-prof-runs').value = p.context_config?.include_recent_runs ?? 8;
+          if (byId('cmd-prof-streak')) byId('cmd-prof-streak').value = p.trigger_config?.no_gain_streak ?? 3;
+          if (byId('cmd-prof-cooldown')) byId('cmd-prof-cooldown').value = p.trigger_config?.cooldown_minutes ?? 15;
+          if (byId('cmd-prof-daily')) byId('cmd-prof-daily').value = p.daily_call_limit ?? 40;
+          if (byId('cmd-prof-prompt')) byId('cmd-prof-prompt').value = p.system_prompt || '';
+          if (byId('cmd-prof-inc-dossier')) byId('cmd-prof-inc-dossier').checked = p.context_config?.include_dossier !== false;
+          if (byId('cmd-prof-inc-probes')) byId('cmd-prof-inc-probes').checked = p.context_config?.include_probe_facts !== false;
+          if (byId('cmd-prof-inc-dead')) byId('cmd-prof-inc-dead').checked = p.context_config?.include_dead_ends !== false;
+          if (byId('cmd-prof-inc-skills')) byId('cmd-prof-inc-skills').checked = p.context_config?.include_skill_rules !== false;
+          if (byId('cmd-prof-save-btn')) byId('cmd-prof-save-btn').textContent = '更新上下文配置';
+          if (byId('cmd-prof-cancel-btn')) byId('cmd-prof-cancel-btn').hidden = false;
+          showToast(`已载入「${p.name}」`, 'info');
+        });
+        const delBtn = makeEl('button', 'btn btn-danger btn-xs', '删除');
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', () => {
+          askConfirm('删除指挥配置', `确认删除配置「${p.name}」？`, async () => {
+            try {
+              await apiFetch(`/api/v1/commander/profiles/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+              if (hState.editingProfileId === p.id) resetProfileForm();
+              showToast('配置已删除', 'success');
+              await loadCommanderTab({ refreshDossier: false });
+            } catch (err) {
+              showToast(`删除失败：${err.message}`, 'error');
+            }
+          });
+        });
+        actions.append(editBtn, delBtn);
+        row.appendChild(actions);
+      }
+      list?.appendChild(row);
+    }
+  }
+
+  function renderTemplates() {
+    const list = byId('cmd-templates-list');
+    const promptPick = byId('cmd-prof-prompt-preset');
+    clearChildren(list);
+    if (promptPick) {
+      clearChildren(promptPick);
+      const def = document.createElement('option');
+      def.value = '';
+      def.textContent = '从预置 Prompt 模板一键填入...';
+      promptPick.appendChild(def);
+    }
+
+    for (const t of hState.templates) {
+      if (t.category === 'prompt' && promptPick) {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = t.title;
+        promptPick.appendChild(opt);
+      }
+      if (hState.tplFilter !== 'all' && t.category !== hState.tplFilter) continue;
+
+      const row = makeEl('div', 'harness-stream-row');
+      const head = makeEl('div', 'harness-row-head');
+      const left = makeEl('div', 'op-tags-row');
+      const catZh = t.category === 'prompt' ? 'Prompt' : t.category === 'archetype' ? '瓶颈家族' : '单题档案';
+      left.appendChild(makeBadge(catZh, t.category === 'archetype' ? 'cobalt' : t.category === 'prompt' ? 'emerald' : 'amber'));
+      left.appendChild(makeEl('span', 'op-name', t.title));
+      if (t.is_builtin) left.appendChild(makeBadge('预置', 'neutral'));
+      head.appendChild(left);
+      head.appendChild(makeEl('span', 'panel-subtitle mono', t.template_key));
+      row.appendChild(head);
+      if (t.description) row.appendChild(makeEl('div', 'panel-subtitle', t.description));
+
+      const preview =
+        t.category === 'prompt'
+          ? String(t.content?.system_prompt || '').slice(0, 200)
+          : t.category === 'archetype'
+            ? (t.content?.checklist || []).join('；').slice(0, 200)
+            : String(t.content?.hard_constraints || '').slice(0, 200);
+      if (preview) row.appendChild(makeEl('div', 'harness-row-body mono', preview));
+
+      if (state.isCaptain) {
+        const actions = makeEl('div', 'node-controls');
+        const editBtn = makeEl('button', 'btn btn-ghost btn-xs', '编辑 / 克隆');
+        editBtn.type = 'button';
+        editBtn.addEventListener('click', () => {
+          hState.editingTemplateId = t.id;
+          hState.editingTemplateKey = t.template_key;
+          if (byId('cmd-tpl-category')) byId('cmd-tpl-category').value = t.category;
+          if (byId('cmd-tpl-key')) byId('cmd-tpl-key').value = t.template_key;
+          if (byId('cmd-tpl-title')) byId('cmd-tpl-title').value = t.title;
+          if (byId('cmd-tpl-desc')) byId('cmd-tpl-desc').value = t.description || '';
+          if (byId('cmd-tpl-json')) byId('cmd-tpl-json').value = JSON.stringify(t.content || {}, null, 2);
+          if (byId('cmd-tpl-save-btn')) byId('cmd-tpl-save-btn').textContent = '更新模板（改 key 可另存）';
+          if (byId('cmd-tpl-cancel-btn')) byId('cmd-tpl-cancel-btn').hidden = false;
+          showToast(`已载入「${t.title}」，改 key 可另存为新模板`, 'info');
+        });
+        actions.appendChild(editBtn);
+        if (!t.is_builtin) {
+          const delBtn = makeEl('button', 'btn btn-danger btn-xs', '删除');
+          delBtn.type = 'button';
+          delBtn.addEventListener('click', () => {
+            askConfirm('删除自定义模板', `确认删除模板「${t.title}」？`, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/templates/${encodeURIComponent(t.id)}`, { method: 'DELETE' });
+                if (hState.editingTemplateId === t.id) resetTemplateForm();
+                showToast('模板已删除', 'success');
+                await loadCommanderTab({ refreshDossier: false });
+              } catch (err) {
+                showToast(`删除失败：${err.message}`, 'error');
+              }
+            });
+          });
+          actions.appendChild(delBtn);
+        }
+        row.appendChild(actions);
+      }
+      list?.appendChild(row);
+    }
+  }
+
+  async function loadDossier(opSlug) {
+    if (!opSlug) return;
+    const seq = ++hState.dossierReqSeq;
+    try {
+      const res = await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}/dossier`);
+      if (seq !== hState.dossierReqSeq) return;
+      hState.dossierCache.set(opSlug, res);
+      if (byId('cmd-dossier-op')) byId('cmd-dossier-op').value = opSlug;
+      if (byId('cmd-dossier-arch')) byId('cmd-dossier-arch').value = res.archetype || 'MEMORY_BOUND';
+      if (byId('cmd-dossier-constraints')) byId('cmd-dossier-constraints').value = res.dossier?.hard_constraints || '';
+      if (byId('cmd-dossier-focus')) byId('cmd-dossier-focus').value = res.dossier?.tbe_focus || '';
+      if (byId('cmd-dossier-deadends')) byId('cmd-dossier-deadends').value = (res.dossier?.dead_ends || []).join('\n');
+      if (byId('cmd-dossier-notes')) byId('cmd-dossier-notes').value = res.dossier?.notes || '';
+      renderInspector();
+      renderStageHeader();
+    } catch (err) {
+      if (seq === hState.dossierReqSeq) {
+        showToast(`读取单题档案失败：${err.message}`, 'error');
+      }
+    }
+  }
+
+  async function loadCommanderTab({ refreshDossier = true } = {}) {
+    applyRoleVisibility();
+    populateOpSelect(byId('harness-composer-op'), hState.selectedOp);
+    populateOpSelect(byId('cmd-probe-rec-op'), hState.selectedOp);
+    populateOpSelect(byId('cmd-dossier-op'), hState.selectedOp);
+    const targetOp = hState.selectedOp || byId('cmd-dossier-op')?.value || activeOpOrDefault();
+
+    const archSel = byId('cmd-dossier-arch');
+    if (archSel && archSel.options.length === 0) {
+      for (const a of ARCHETYPE_OPTIONS) {
+        const opt = document.createElement('option');
+        opt.value = a.value;
+        opt.textContent = a.label;
+        archSel.appendChild(opt);
+      }
+    }
+
+    try {
+      const [overview, probeData] = await Promise.all([
+        apiFetch('/api/v1/commander/overview'),
+        apiFetch('/api/v1/probes'),
+      ]);
+      hState.providers = overview.providers || [];
+      hState.profiles = overview.profiles || [];
+      hState.templates = overview.templates || [];
+      hState.tickets = overview.tickets || [];
+      hState.directives = overview.directives || [];
+      hState.interactions = overview.interactions || [];
+      hState.probes = probeData || { records: [], facts: [], stats_by_op: {} };
+
+      if (hState.editingProviderId && !hState.providers.some((p) => p.id === hState.editingProviderId)) {
+        resetProviderForm();
+      }
+      if (hState.editingProfileId && !hState.profiles.some((p) => p.id === hState.editingProfileId)) {
+        resetProfileForm();
+      }
+      if (hState.editingTemplateId && !hState.templates.some((t) => t.id === hState.editingTemplateId)) {
+        resetTemplateForm();
+      }
+
+      renderTopBar();
+      renderRail();
+      renderStageHeader();
+      renderStream();
+      renderProbes();
+      renderProviders();
+      renderProfiles();
+      renderTemplates();
+      renderInspector();
+      if (refreshDossier) {
+        loadDossier(targetOp);
+      }
+    } catch (err) {
+      if (byId('harness-status-dot')) byId('harness-status-dot').className = 'dot dot-crimson';
+      if (byId('harness-status-text')) byId('harness-status-text').textContent = `总指挥加载失败：${err.message}`;
+      showToast(`加载总指挥台失败：${err.message}`, 'error');
+    }
+  }
+
+  /* ================================
+     Event Wiring
+     ================================ */
+  byId('harness-rail-search')?.addEventListener('input', (e) => {
+    hState.railQuery = e.target.value || '';
+    renderRail();
+  });
+
+  document.querySelectorAll('[data-stage-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => setStageTab(btn.dataset.stageTab));
+  });
+
+  document.querySelectorAll('[data-settings-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => setSettingsTab(btn.dataset.settingsTab));
+  });
+
+  document.querySelectorAll('[data-tpl-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      hState.tplFilter = btn.dataset.tplFilter;
+      document.querySelectorAll('[data-tpl-filter]').forEach((b) => {
+        b.classList.toggle('is-active', b.dataset.tplFilter === hState.tplFilter);
+      });
+      renderTemplates();
+    });
+  });
+
+  document.querySelectorAll('[data-composer-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setComposerMode(btn.dataset.composerMode));
+  });
+
+  byId('btn-refresh-commander')?.addEventListener('click', () => loadCommanderTab());
+  byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
+  byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
+
+  byId('btn-cmd-scan-tickets')?.addEventListener('click', () => {
+    const scanBtn = byId('btn-cmd-scan-tickets');
+    withBusyButton(scanBtn, async () => {
+      try {
+        const res = await apiFetch('/api/v1/commander/tickets/scan', { method: 'POST' });
+        showToast(res.count > 0 ? `扫描发现 ${res.count} 条新异常工单` : '扫描完成，当前无新增异常', 'success');
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`异常扫描失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  // Bottom Codex Composer submit (+ Cmd/Ctrl+Enter shortcut)
+  async function submitComposer() {
+    if (hState.composerBusy || !isContributorOrAbove() || byId('harness-composer')?.hidden) return;
+    if (!state.isCaptain && hState.composerMode !== 'fact') return;
+    const op_slug = byId('harness-composer-op')?.value || activeOpOrDefault();
+    const textVal = (byId('harness-comp-text')?.value || '').trim();
+    const sendBtn = byId('harness-comp-send');
+    hState.composerBusy = true;
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      if (hState.composerMode === 'call') {
+        await apiFetch('/api/v1/commander/tickets/manual', {
+          method: 'POST',
+          body: JSON.stringify({ op_slug, note: textVal }),
+        });
+        if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
+        showToast(`总指挥已完成 ${op_slug} 诊断`, 'success');
+      } else if (hState.composerMode === 'directive') {
+        const title = (byId('harness-comp-title')?.value || '').trim();
+        const directive_kind = byId('harness-comp-dir-kind')?.value || 'REDIRECT';
+        if (!title) {
+          showToast('请填写指令标题', 'warn');
+          return;
+        }
+        await apiFetch('/api/v1/commander/directives', {
+          method: 'POST',
+          body: JSON.stringify({ op_slug, directive_kind, title, body: textVal, risk_level: 'low' }),
+        });
+        if (byId('harness-comp-title')) byId('harness-comp-title').value = '';
+        if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
+        showToast(`已向 ${op_slug} 下发强制指令（立即注入全队 MCP）`, 'success');
+      } else {
+        const category = byId('harness-comp-fact-cat')?.value || 'hidden_score';
+        const target_signature = (byId('harness-comp-fact-sig')?.value || '').trim();
+        if (!textVal) {
+          showToast('请填写探针事实结论', 'warn');
+          return;
+        }
+        await apiFetch('/api/v1/probes/facts', {
+          method: 'POST',
+          body: JSON.stringify({ op_slug, category, target_signature, fact_text: textVal, status: 'verified' }),
+        });
+        if (byId('harness-comp-fact-sig')) byId('harness-comp-fact-sig').value = '';
+        if (byId('harness-comp-text')) byId('harness-comp-text').value = '';
+        showToast(`已沉淀 ${op_slug} 共享探针事实`, 'success');
+      }
+      await loadCommanderTab({ refreshDossier: false });
+    } catch (err) {
+      showToast(`提交失败：${err.message}`, 'error');
+    } finally {
+      hState.composerBusy = false;
+      if (sendBtn) sendBtn.disabled = false;
+    }
+  }
+
+  byId('harness-composer')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitComposer();
+  });
+  byId('harness-comp-text')?.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitComposer();
+    }
+  });
+  document.querySelectorAll('.harness-qchip[data-qprompt]').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const ta = byId('harness-comp-text');
+      if (!ta) return;
+      const snippet = chip.getAttribute('data-qprompt') || '';
+      ta.value = ta.value.trim() ? `${ta.value.trim()}\n${snippet}` : snippet;
+      ta.focus();
+    });
+  });
+
+  // Manual probe record form
+  byId('cmd-probe-record-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!isContributorOrAbove()) return;
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    const op_slug = byId('cmd-probe-rec-op')?.value || activeOpOrDefault();
+    const probe_kind = byId('cmd-probe-rec-kind')?.value || 'hidden_score';
+    const target_signature = (byId('cmd-probe-rec-sig')?.value || '').trim();
+    const scoreRaw = (byId('cmd-probe-rec-score')?.value || '').trim();
+    const estRaw = (byId('cmd-probe-rec-est')?.value || '').trim();
+    const conclusion = (byId('cmd-probe-rec-conclusion')?.value || '').trim();
+    if (!target_signature) {
+      showToast('请填写目标签名（防重键）', 'warn');
+      return;
+    }
+    withBusyButton(submitBtn, async () => {
+      try {
+        await apiFetch('/api/v1/probes/complete', {
+          method: 'POST',
+          body: JSON.stringify({
+            op_slug,
+            probe_kind,
+            target_signature,
+            score: scoreRaw ? Number(scoreRaw) : null,
+            est_hid: estRaw ? Number(estRaw) : null,
+            conclusion,
+            status: 'completed',
+          }),
+        });
+        if (byId('cmd-probe-rec-sig')) byId('cmd-probe-rec-sig').value = '';
+        if (byId('cmd-probe-rec-score')) byId('cmd-probe-rec-score').value = '';
+        if (byId('cmd-probe-rec-est')) byId('cmd-probe-rec-est').value = '';
+        if (byId('cmd-probe-rec-conclusion')) byId('cmd-probe-rec-conclusion').value = '';
+        showToast('探针结果已入账并自动提炼共享事实', 'success');
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`入账失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  // Provider form
+  byId('btn-cmd-fetch-models')?.addEventListener('click', async () => {
+    const base_url = (byId('cmd-prov-url')?.value || '').trim();
+    const api_key = (byId('cmd-prov-key')?.value || '').trim();
+    if (!base_url && !hState.editingProviderId) {
+      showToast('请先填写 Base URL', 'warn');
+      return;
+    }
+    const btn = byId('btn-cmd-fetch-models');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '拉取中...';
+    }
+    try {
+      const res = await apiFetch('/api/v1/commander/providers/fetch-models', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider_id: hState.editingProviderId || null,
+          base_url: base_url || null,
+          api_key: api_key || null,
+        }),
+      });
+      hState.fetchedModels = res.models || [];
+      fillProviderModelSelect(hState.fetchedModels, byId('cmd-prov-model')?.value || '');
+      if (hState.fetchedModels.length > 0 && !byId('cmd-prov-model')?.value) {
+        byId('cmd-prov-model').value = hState.fetchedModels[0];
+      }
+      showToast(`拉取成功：${res.count} 个可用模型（${res.latency_ms}ms）`, 'success');
+    } catch (err) {
+      showToast(`拉取失败：${err.message}`, 'error');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = '测试并拉取模型';
+      }
+    }
+  });
+
+  byId('cmd-prov-model-select')?.addEventListener('change', (e) => {
+    if (e.target.value && byId('cmd-prov-model')) {
+      byId('cmd-prov-model').value = e.target.value;
+    }
+  });
+
+  byId('cmd-provider-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!state.isCaptain) return;
+    const saveBtn = byId('cmd-prov-save-btn');
+    const name = (byId('cmd-prov-name')?.value || '').trim();
+    const base_url = (byId('cmd-prov-url')?.value || '').trim();
+    const api_key = (byId('cmd-prov-key')?.value || '').trim();
+    const default_model = (byId('cmd-prov-model')?.value || '').trim();
+    if (!name || !base_url) {
+      showToast('请填写接口名称与 Base URL', 'warn');
+      return;
+    }
+    const payload = {
+      name,
+      base_url,
+      default_model,
+      models_cache: hState.fetchedModels.length ? hState.fetchedModels : undefined,
+      is_active: true,
+    };
+    if (api_key) payload.api_key = api_key;
+    withBusyButton(saveBtn, async () => {
+      try {
+        if (hState.editingProviderId) {
+          await apiFetch(`/api/v1/commander/providers/${encodeURIComponent(hState.editingProviderId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+          showToast(`模型接口「${name}」已更新`, 'success');
+        } else {
+          await apiFetch('/api/v1/commander/providers', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          showToast(`模型接口「${name}」已保存`, 'success');
+        }
+        resetProviderForm();
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`保存失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  byId('cmd-prov-cancel-btn')?.addEventListener('click', () => {
+    resetProviderForm();
+    showToast('已退出模型接口编辑', 'info');
+  });
+
+  // Profile form
+  byId('cmd-prof-provider')?.addEventListener('change', syncProfileModelDatalist);
+  byId('cmd-prof-prompt-preset')?.addEventListener('change', (e) => {
+    const tpl = hState.templates.find((t) => t.id === e.target.value);
+    if (tpl && byId('cmd-prof-prompt')) {
+      byId('cmd-prof-prompt').value = tpl.content?.system_prompt || '';
+      showToast(`已填入预置 Prompt：${tpl.title}`, 'success');
+    }
+  });
+
+  byId('cmd-profile-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!state.isCaptain) return;
+    const saveBtn = byId('cmd-prof-save-btn');
+    const name = (byId('cmd-prof-name')?.value || '').trim();
+    if (!name) {
+      showToast('请填写指挥配置名称', 'warn');
+      return;
+    }
+    const payload = {
+      name,
+      role_kind: byId('cmd-prof-role')?.value || 'commander',
+      provider_id: byId('cmd-prof-provider')?.value || null,
+      model_name: (byId('cmd-prof-model')?.value || '').trim(),
+      auto_mode: byId('cmd-prof-automode')?.value || 'tiered_auto',
+      scope_type: byId('cmd-prof-range')?.value || 'global',
+      scope_target: (byId('cmd-prof-range-target')?.value || '').trim(),
+      daily_call_limit: Number(byId('cmd-prof-daily')?.value || 40),
+      system_prompt: byId('cmd-prof-prompt')?.value || '',
+      context_config: {
+        max_context_tokens: Number(byId('cmd-prof-ctx-tokens')?.value || 8192),
+        max_output_tokens: Number(byId('cmd-prof-max-tokens')?.value || 2048),
+        timeout_sec: Number(byId('cmd-prof-timeout')?.value || 180),
+        reasoning_effort: (byId('cmd-prof-reasoning')?.value || '').trim(),
+        temperature: Number(byId('cmd-prof-temp')?.value || 0.2),
+        include_recent_runs: Number(byId('cmd-prof-runs')?.value || 8),
+        include_dossier: Boolean(byId('cmd-prof-inc-dossier')?.checked),
+        include_probe_facts: Boolean(byId('cmd-prof-inc-probes')?.checked),
+        include_dead_ends: Boolean(byId('cmd-prof-inc-dead')?.checked),
+        include_skill_rules: Boolean(byId('cmd-prof-inc-skills')?.checked),
+      },
+      trigger_config: {
+        no_gain_streak: Number(byId('cmd-prof-streak')?.value || 3),
+        cooldown_minutes: Number(byId('cmd-prof-cooldown')?.value || 15),
+      },
+      is_enabled: true,
+    };
+    withBusyButton(saveBtn, async () => {
+      try {
+        if (hState.editingProfileId) {
+          await apiFetch(`/api/v1/commander/profiles/${encodeURIComponent(hState.editingProfileId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+          showToast(`上下文配置「${name}」已更新`, 'success');
+        } else {
+          await apiFetch('/api/v1/commander/profiles', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          showToast(`上下文配置「${name}」已保存`, 'success');
+        }
+        resetProfileForm();
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`保存失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  byId('cmd-prof-cancel-btn')?.addEventListener('click', () => {
+    resetProfileForm();
+    showToast('已退出上下文配置编辑', 'info');
+  });
+
+  // Dossier & Templates
+  byId('cmd-dossier-op')?.addEventListener('change', (e) => {
+    if (e.target.value) {
+      selectOp(e.target.value);
+    }
+  });
+
+  byId('cmd-dossier-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!state.isCaptain) return;
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+    const op_slug = byId('cmd-dossier-op')?.value || activeOpOrDefault();
+    const dead_ends = (byId('cmd-dossier-deadends')?.value || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    withBusyButton(submitBtn, async () => {
+      try {
+        const updated = await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(op_slug)}/dossier`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            archetype: byId('cmd-dossier-arch')?.value || 'MEMORY_BOUND',
+            hard_constraints: byId('cmd-dossier-constraints')?.value || '',
+            tbe_focus: byId('cmd-dossier-focus')?.value || '',
+            dead_ends,
+            notes: byId('cmd-dossier-notes')?.value || '',
+          }),
+        });
+        hState.dossierCache.set(op_slug, updated);
+        renderRail();
+        renderStageHeader();
+        renderInspector();
+        showToast(`已保存 ${op_slug} 单题战术档案`, 'success');
+      } catch (err) {
+        showToast(`保存失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  byId('cmd-template-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!state.isCaptain) return;
+    const saveBtn = byId('cmd-tpl-save-btn');
+    const category = byId('cmd-tpl-category')?.value || 'prompt';
+    const template_key = (byId('cmd-tpl-key')?.value || '').trim();
+    const title = (byId('cmd-tpl-title')?.value || '').trim();
+    const description = (byId('cmd-tpl-desc')?.value || '').trim();
+    if (!template_key || !title) {
+      showToast('请填写模板 key 与标题', 'warn');
+      return;
+    }
+    let content = {};
+    try {
+      const parsed = JSON.parse(byId('cmd-tpl-json')?.value || '{}');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('模板内容必须是 JSON 对象', 'error');
+        return;
+      }
+      content = parsed;
+    } catch {
+      showToast('模板内容必须是合法 JSON', 'error');
+      return;
+    }
+    withBusyButton(saveBtn, async () => {
+      try {
+        const isPatch =
+          Boolean(hState.editingTemplateId) && hState.editingTemplateKey === template_key;
+        if (isPatch) {
+          await apiFetch(`/api/v1/commander/templates/${encodeURIComponent(hState.editingTemplateId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ category, template_key, title, description, content }),
+          });
+          showToast(`模板「${title}」已更新`, 'success');
+        } else {
+          await apiFetch('/api/v1/commander/templates', {
+            method: 'POST',
+            body: JSON.stringify({ category, template_key, title, description, content }),
+          });
+          showToast(`模板「${title}」已保存`, 'success');
+        }
+        resetTemplateForm();
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`保存模板失败：${err.message}`, 'error');
+      }
+    });
+  });
+
+  byId('cmd-tpl-cancel-btn')?.addEventListener('click', () => {
+    resetTemplateForm();
+    showToast('已退出模板编辑', 'info');
+  });
+
+  setComposerMode('call');
+  return { loadCommanderTab };
+}

@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>加入战队 · Ascend Apex 战队工作台</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=2">
+  <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
+  <link rel="stylesheet" href="/manage/assets/platform.css?v=1">
+  <script type="module" src="/manage/assets/join.js?v=1"></script>
+</head>
+<body class="auth-body">
+  <header class="auth-topbar">
+    <a class="auth-link" href="/login">← 已有账号，直接登录</a>
+    <button class="icon-btn" id="theme-toggle" type="button" title="切换深色 / 浅色主题" aria-label="切换主题">
+      <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="4"/>
+        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+      </svg>
+    </button>
+  </header>
+
+  <main class="auth-stage">
+    <section class="auth-card" aria-labelledby="join-title">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <img src="/manage/assets/apex-icon-64.png?v=2" alt="" width="30" height="30">
+        </span>
+        <div>
+          <h1 id="join-title" class="auth-title">受邀加入战队</h1>
+          <p class="auth-subtitle">填写基础信息即可完成注册并自动登录</p>
+        </div>
+      </div>
+
+      <div class="invite-preview" id="invite-preview">
+        <div class="invite-preview-loading" id="invite-loading">正在核验邀请链接...</div>
+        <div class="invite-preview-body" id="invite-meta" hidden>
+          <div class="invite-meta-row">
+            <span class="invite-meta-label">目标战队</span>
+            <strong class="invite-team-name" id="invite-team-name">--</strong>
+          </div>
+          <div class="invite-meta-row">
+            <span class="invite-meta-label">成员身份</span>
+            <span class="badge badge-cobalt" id="invite-role-badge">队员</span>
+          </div>
+          <div class="invite-meta-row">
+            <span class="invite-meta-label">剩余可用次数</span>
+            <span class="mono num" id="invite-remaining">--</span>
+          </div>
+          <div class="invite-meta-row">
+            <span class="invite-meta-label">有效期至</span>
+            <span class="mono num" id="invite-expires">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="alert-banner alert-error" id="join-error" role="alert" hidden></div>
+
+      <form class="auth-form" id="join-form" hidden novalidate>
+        <div class="form-field">
+          <label class="form-label" for="join-username">用户名</label>
+          <input
+            class="form-input"
+            id="join-username"
+            name="username"
+            type="text"
+            minlength="2"
+            maxlength="80"
+            placeholder="小写字母、数字或 . _ @ -，例如 alice"
+            required
+            autocomplete="username"
+            spellcheck="false"
+          >
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="join-display-name">昵称</label>
+          <input
+            class="form-input"
+            id="join-display-name"
+            name="display_name"
+            type="text"
+            minlength="1"
+            maxlength="80"
+            placeholder="战队内展示名称，例如 Alice"
+            required
+            autocomplete="nickname"
+          >
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="join-password">设置密码（至少 8 位）</label>
+          <div class="input-with-action">
+            <input
+              class="form-input"
+              id="join-password"
+              name="password"
+              type="password"
+              minlength="8"
+              maxlength="128"
+              placeholder="请输入至少 8 位密码"
+              required
+              autocomplete="new-password"
+            >
+            <button class="input-action-btn" id="pw-toggle" type="button" aria-label="显示密码" title="显示或隐藏密码">
+              <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <button class="btn btn-primary btn-block" id="join-submit" type="submit">创建账号并进入战队</button>
+      </form>
+
+      <footer class="auth-footer">
+        <a class="auth-link" href="/login">返回登录页</a>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>

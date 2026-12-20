@@ -1,0 +1,3085 @@
+"""Stateful operator workflow, bucket leasing, CAS submission, and anti-loop engine (0-LLM)."""
+
+from __future__ import annotations
+
+import math
+import os
+import statistics
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import func, or_, select, text
+from sqlalchemy.orm import Session
+
+from app.errors import ApiError
+from app.platform.correlation import HEALTHY_RHO_THRESHOLD
+from app.platform.events import emit_activity, serialize_activity
+from app.platform.models import (
+    ActivityEvent,
+    BucketLease,
+    EvalJob,
+    ExperimentRun,
+    JudgeSubmission,
+    JudgeSubmitter,
+    NpuNode,
+    OpBucket,
+    OpConfig,
+    OpSnapshot,
+    OpState,
+    SkillRelease,
+)
+from app.platform.ranking import (
+    DEFAULT_CONTEST_OPS,
+    BoardMcpClient,
+    compute_bucket_priority,
+    compute_op_roi,
+    determine_route_track,
+    trim_outlier_tbest,
+)
+from app.platform.snapshots import (
+    SnapshotStore,
+    make_tarball_from_files,
+    validate_unified_diff,
+)
+
+LEVEL_ORDER: tuple[str, ...] = ("L1", "L2", "L3", "L4")
+DEFAULT_LEASE_MINUTES = 30
+
+STARTER_BUCKETS: tuple[tuple[str, str, str], ...] = (
+    ("tiny_le16k", "TINY", "Tiny shapes (<=16K)"),
+    ("med_16k_512k", "MED", "Medium shapes (16K~512K)"),
+    ("large_gt1m", "LARGE", "Large shapes (>1M)"),
+)
+
+_BAND_TIEBREAK: dict[str, int] = {"TINY": 0, "MED": 1, "LARGE": 2}
+_VALID_NEXT_ACTIONS = frozenset(
+    {
+        "continue",
+        "escalate_arch",
+        "needs_rebase",
+        "calibrate_bench",
+        "switch_bucket",
+        "halt",
+    }
+)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _snapshot_download_path(snapshot_id: UUID) -> str:
+    return f"/api/v1/platform/snapshots/{snapshot_id}/download"
+
+
+def _next_snapshot_rev(session: Session, space_id: UUID, op_slug: str) -> int:
+    max_rev = session.scalar(
+        select(func.max(OpSnapshot.rev)).where(
+            OpSnapshot.space_id == space_id,
+            OpSnapshot.op_slug == op_slug,
+        )
+    )
+    return 0 if max_rev is None else int(max_rev) + 1
+
+
+def _load_skill_overlay_and_version(
+    session: Session,
+    space_id: UUID,
+    *,
+    for_probe_exploration: bool,
+    client_skill_version: str,
+) -> tuple[dict[str, Any], list[str], list[str], str]:
+    default_overlay: dict[str, Any] = {
+        "release_seq": 0,
+        "status": "STABLE",
+        "min_supported_core_ver": "1.0.0",
+        "overlay_rules": [],
+        "applied_rule_ids": [],
+        "revoked_rule_ids": [],
+        "rendered_md": "",
+    }
+    try:
+        from app.platform import skill_engine
+    except ImportError:
+        return default_overlay, [], [], "OK"
+
+    overlay = skill_engine.get_active_overlay(
+        session,
+        space_id,
+        for_probe_exploration=for_probe_exploration,
+    )
+    applied_rule_ids = [str(r) for r in (overlay.get("applied_rule_ids") or [])]
+    revoked_rule_ids = [str(r) for r in (overlay.get("revoked_rule_ids") or [])]
+    min_supported = str(overlay.get("min_supported_core_ver") or "1.0.0")
+    upgrade_action = skill_engine.check_skill_version(
+        client_skill_version,
+        min_supported=min_supported,
+    )
+    return overlay, applied_rule_ids, revoked_rule_ids, upgrade_action
+
+
+def _fetch_kb_hits(
+    session: Session,
+    space_id: UUID,
+    *,
+    display_name: str,
+    op_slug: str,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    try:
+        from app.publisher.schemas import SearchContext, SearchRequest
+        from app.publisher.search import rank_entries
+        from app.publisher.service import get_head, load_snapshot
+
+        head = get_head(session, space_id)
+        if head.head_seq <= 0:
+            return []
+        entries = load_snapshot(session, space_id, release_seq=head.head_seq)
+        if not entries:
+            return []
+        request = SearchRequest(
+            release=head.head_seq,
+            query=display_name or op_slug,
+            context=SearchContext(operator=display_name or op_slug),
+            limit=limit,
+        )
+        result = rank_entries(entries, request)
+        hits: list[dict[str, Any]] = []
+        for hit in result.items:
+            hits.append(
+                {
+                    "entry_id": str(hit.entry.entry_id),
+                    "revision": hit.entry.revision,
+                    "grade": hit.entry.grade,
+                    "enforcement": hit.entry.enforcement,
+                    "scope_match": hit.scope_match,
+                    "payload": hit.entry.payload,
+                }
+            )
+        return hits
+    except Exception:
+        return []
+
+
+def _serialize_config(cfg: OpConfig) -> dict[str, Any]:
+    return {
+        "id": str(cfg.id),
+        "op_slug": cfg.op_slug,
+        "problem_id": cfg.problem_id,
+        "display_name": cfg.display_name,
+        "difficulty_weight": cfg.difficulty_weight,
+        "cann_version": cfg.cann_version,
+        "bench_profile_json": dict(cfg.bench_profile_json or {}),
+        "auto_promote_main": cfg.auto_promote_main,
+        "min_gain": cfg.min_gain,
+        "large_shape_threshold_ratio": cfg.large_shape_threshold_ratio,
+        "daily_reserve_count": cfg.daily_reserve_count,
+        "rollback_locked": cfg.rollback_locked,
+        "created_at": cfg.created_at.isoformat() if cfg.created_at else None,
+        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
+    }
+
+
+def _serialize_state(state: OpState) -> dict[str, Any]:
+    return {
+        "id": str(state.id),
+        "op_slug": state.op_slug,
+        "base_rev": state.base_rev,
+        "best_snapshot_id": str(state.best_snapshot_id)
+        if state.best_snapshot_id
+        else None,
+        "main_best_score": state.main_best_score,
+        "main_best_hv": state.main_best_hv,
+        "vis_mean": state.vis_mean,
+        "est_hid": state.est_hid,
+        "online_rank": state.online_rank,
+        "leader_score": state.leader_score,
+        "leader_score_clean": state.leader_score_clean,
+        "target_cutoff": state.target_cutoff,
+        "estimated_roi": state.estimated_roi,
+        "route_track": state.route_track,
+        "corr_rho": state.corr_rho,
+        "corr_tau": state.corr_tau,
+        "bench_mode": state.bench_mode,
+        "no_gain_streak": state.no_gain_streak,
+        "counterexample_streak": state.counterexample_streak,
+        "last_new_signal_at": state.last_new_signal_at.isoformat()
+        if state.last_new_signal_at
+        else None,
+        "calibration_task_json": state.calibration_task_json,
+        "halt_report_json": state.halt_report_json,
+        "last_board_sync_at": state.last_board_sync_at.isoformat()
+        if state.last_board_sync_at
+        else None,
+        "updated_at": state.updated_at.isoformat() if state.updated_at else None,
+    }
+
+
+def _serialize_run_summary(run: ExperimentRun) -> dict[str, Any]:
+    return {
+        "id": str(run.id),
+        "op_slug": run.op_slug,
+        "bucket_id": str(run.bucket_id) if run.bucket_id else None,
+        "level": run.level,
+        "base_rev": run.base_rev,
+        "snapshot_id": str(run.snapshot_id) if run.snapshot_id else None,
+        "author_name": run.author_name,
+        "agent_id": run.agent_id,
+        "hypothesis": run.hypothesis,
+        "strategy_tag": run.strategy_tag,
+        "local_proxy": run.local_proxy,
+        "guard_passed": run.guard_passed,
+        "accuracy_passed": run.accuracy_passed,
+        "sanitizer_passed": run.sanitizer_passed,
+        "probe_scores": list(run.probe_scores_json or []),
+        "probe_median_score": run.probe_median_score,
+        "est_hid": run.est_hid,
+        "hv": run.hv,
+        "decision": run.decision,
+        "next_action": run.next_action,
+        "fail_reason": run.fail_reason,
+        "is_counterexample": run.is_counterexample,
+        "pmu_summary": dict(run.pmu_summary_json or {}),
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "updated_at": run.updated_at.isoformat() if run.updated_at else None,
+    }
+
+
+def _build_halt_report(
+    op_state: OpState,
+    buckets: list[OpBucket],
+    *,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "op_slug": op_state.op_slug,
+        "reason": reason,
+        "no_gain_streak": op_state.no_gain_streak,
+        "main_best_score": op_state.main_best_score,
+        "main_best_hv": op_state.main_best_hv,
+        "base_rev": op_state.base_rev,
+        "route_track": op_state.route_track,
+        "buckets": [
+            {
+                "bucket_key": b.bucket_key,
+                "size_band": b.size_band,
+                "status": b.status,
+                "current_level": b.current_level,
+                "fail_streak": b.fail_streak,
+                "last_w_bi_ratio": b.last_w_bi_ratio,
+                "tried_count": len(b.tried_strategies_json or []),
+            }
+            for b in buckets
+        ],
+        "halted_at": _utcnow().isoformat(),
+    }
+
+
+def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
+    """Idempotently seed the 10 contest operators, initial rev-0 snapshots, states, and buckets."""
+    existing = list(
+        session.scalars(
+            select(OpConfig)
+            .where(OpConfig.space_id == space_id)
+            .order_by(OpConfig.op_slug.asc())
+        ).all()
+    )
+    if existing:
+        return existing
+
+    store = SnapshotStore()
+    created: list[OpConfig] = []
+
+    for item in DEFAULT_CONTEST_OPS:
+        op_slug = str(item["op_slug"])
+        display_name = str(item["display_name"])
+        weight = int(item.get("difficulty_weight", 1))
+
+        cfg = OpConfig(
+            space_id=space_id,
+            op_slug=op_slug,
+            problem_id=str(item["problem_id"])
+            if item.get("problem_id") is not None
+            else None,
+            display_name=display_name,
+            difficulty_weight=weight,
+            cann_version="9.1.0",
+            bench_profile_json={
+                "problem_object_id": item.get("problem_object_id"),
+                "canonical_name": item.get("canonical_name"),
+                "testcase_count": int(item.get("testcase_count", 50)),
+                "counterexamples": [],
+            },
+        )
+        session.add(cfg)
+
+        tarball = make_tarball_from_files(
+            {
+                "README.md": (
+                    f"# {display_name} ({op_slug})\n\n"
+                    "Initial baseline placeholder snapshot rev 0.\n"
+                ).encode("utf-8")
+            }
+        )
+        archive_path, archive_sha256 = store.save_snapshot(
+            str(space_id),
+            op_slug,
+            0,
+            tarball_bytes=tarball,
+        )
+        snap = OpSnapshot(
+            space_id=space_id,
+            op_slug=op_slug,
+            rev=0,
+            parent_rev=None,
+            patch_text="",
+            archive_path=archive_path,
+            archive_sha256=archive_sha256,
+            is_golden=True,
+            summary="Initial baseline rev 0",
+        )
+        session.add(snap)
+        session.flush()
+
+        initial_roi = compute_op_roi(
+            main_best_score=0.0,
+            leader_score_clean=None,
+            target_cutoff=None,
+            difficulty_weight=weight,
+            online_rank=None,
+        )
+        from app.platform.commander import DEFAULT_OP_DOSSIERS
+
+        def_arch = DEFAULT_OP_DOSSIERS.get(op_slug, {}).get("archetype", "MEMORY_BOUND")
+        state = OpState(
+            space_id=space_id,
+            op_slug=op_slug,
+            archetype=def_arch,
+            base_rev=0,
+            best_snapshot_id=snap.id,
+            main_best_score=0.0,
+            main_best_hv=0.0,
+            estimated_roi=initial_roi,
+            route_track="BASIC_ARCH",
+            bench_mode="NORMAL",
+        )
+        session.add(state)
+
+        for bucket_key, size_band, label in STARTER_BUCKETS:
+            session.add(
+                OpBucket(
+                    space_id=space_id,
+                    op_slug=op_slug,
+                    bucket_key=bucket_key,
+                    size_band=size_band,
+                    label=label,
+                    status="OPEN",
+                    current_level="L1",
+                    fail_streak=0,
+                    tried_strategies_json=[],
+                    pmu_summary_json={},
+                    priority_weight=1.0,
+                )
+            )
+
+        created.append(cfg)
+
+    session.flush()
+    created.sort(key=lambda c: c.op_slug)
+    return created
+
+
+def reap_expired_leases(session: Session, space_id: UUID | None = None) -> int:
+    """Delete expired bucket leases and emit a ``lease.expired`` activity event per space."""
+    now = _utcnow()
+    stmt = select(BucketLease).where(BucketLease.expires_at <= now)
+    if space_id is not None:
+        stmt = stmt.where(BucketLease.space_id == space_id)
+
+    expired = list(session.scalars(stmt).all())
+    if not expired:
+        return 0
+
+    by_space: dict[UUID, list[dict[str, Any]]] = {}
+    for lease in expired:
+        by_space.setdefault(lease.space_id, []).append(
+            {
+                "bucket_id": str(lease.bucket_id),
+                "op_slug": lease.op_slug,
+                "holder_name": lease.holder_name,
+                "holder_agent_id": lease.holder_agent_id,
+            }
+        )
+        session.delete(lease)
+
+    session.flush()
+
+    for sp_id, items in by_space.items():
+        op_slugs = sorted({item["op_slug"] for item in items})
+        emit_activity(
+            session,
+            space_id=sp_id,
+            op_slug=op_slugs[0] if len(op_slugs) == 1 else None,
+            actor_name="系统",
+            kind="lease.expired",
+            severity="warn",
+            summary=f"已回收 {len(items)} 个过期租约（{', '.join(op_slugs)}）",
+            payload={"expired_count": len(items), "leases": items},
+        )
+
+    return len(expired)
+
+
+def get_op_overview(
+    session: Session, space_id: UUID, op_slug: str | None = None
+) -> dict[str, Any]:
+    """Return workspace KPI summary, ROI-sorted operator cards, and recent activity feed."""
+    ensure_default_ops(session, space_id)
+    reap_expired_leases(session, space_id)
+
+    now = _utcnow()
+
+    cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
+    state_stmt = select(OpState).where(OpState.space_id == space_id)
+    bucket_stmt = select(OpBucket).where(OpBucket.space_id == space_id)
+    lease_stmt = select(BucketLease).where(BucketLease.space_id == space_id)
+    if op_slug is not None:
+        cfg_stmt = cfg_stmt.where(OpConfig.op_slug == op_slug)
+        state_stmt = state_stmt.where(OpState.op_slug == op_slug)
+        bucket_stmt = bucket_stmt.where(OpBucket.op_slug == op_slug)
+        lease_stmt = lease_stmt.where(BucketLease.op_slug == op_slug)
+
+    configs = list(session.scalars(cfg_stmt).all())
+    states_by_op = {s.op_slug: s for s in session.scalars(state_stmt).all()}
+
+    # First-visit auto-pull: when no op has ever synced with the live board yet,
+    # automatically pull once so the war-room opens with real standings immediately.
+    if (
+        op_slug is None
+        and states_by_op
+        and all(st.last_board_sync_at is None for st in states_by_op.values())
+        and os.getenv("APEX_AUTO_INITIAL_BOARD_SYNC", "1") != "0"
+        and not os.getenv("PYTEST_CURRENT_TEST")
+    ):
+        try:
+            sync_board_for_space(session, space_id, actor_name="首次自动拉取")
+            configs = list(session.scalars(cfg_stmt).all())
+            states_by_op = {s.op_slug: s for s in session.scalars(state_stmt).all()}
+        except Exception:
+            pass
+
+    buckets = list(session.scalars(bucket_stmt).all())
+    leases = list(session.scalars(lease_stmt).all())
+
+    buckets_by_id = {b.id: b for b in buckets}
+    buckets_by_op: dict[str, list[OpBucket]] = {}
+    for b in buckets:
+        buckets_by_op.setdefault(b.op_slug, []).append(b)
+
+    leases_by_op: dict[str, list[BucketLease]] = {}
+    for lease in leases:
+        leases_by_op.setdefault(lease.op_slug, []).append(lease)
+
+    # KPI: agents (active MCP connections + active leases + recent experiment agents in last 30 min)
+    recent_cutoff = now - timedelta(minutes=DEFAULT_LEASE_MINUTES)
+    recent_agents = {
+        agent
+        for agent in session.scalars(
+            select(ExperimentRun.agent_id).where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.created_at >= recent_cutoff,
+                ExperimentRun.agent_id != "",
+            )
+        ).all()
+        if agent
+    }
+    lease_agents = {lease.holder_agent_id for lease in leases if lease.holder_agent_id}
+    leases_by_holder: dict[str, list[dict[str, str]]] = {}
+    for lease in leases:
+        if lease.holder_agent_id:
+            b = buckets_by_id.get(lease.bucket_id)
+            leases_by_holder.setdefault(lease.holder_agent_id, []).append(
+                {
+                    "op_slug": lease.op_slug,
+                    "bucket_key": b.bucket_key if b else str(lease.bucket_id),
+                }
+            )
+
+    mcp_online_ids: set[str] = set()
+    connected_agents: list[dict[str, Any]] = []
+    try:
+        from app.mcp_remote import get_active_mcp_stream_agent_ids
+
+        active_stream_ids = get_active_mcp_stream_agent_ids(space_id)
+    except Exception:
+        active_stream_ids = set()
+
+    mcp_cutoff = now - timedelta(minutes=15)
+    try:
+        with session.begin_nested():
+            conn_rows = session.execute(
+                text("SELECT hub_list_active_connections()")
+            ).scalar()
+        if isinstance(conn_rows, list):
+            for item in conn_rows:
+                if not isinstance(item, dict) or item.get("kind") != "token":
+                    continue
+                if item.get("status") in {"revoked", "expired"}:
+                    continue
+                endpoint = str(item.get("last_endpoint") or "")
+                cid = str(item.get("id") or "")
+                has_stream = cid in active_stream_ids
+                is_mcp = "/api/mcp" in endpoint or has_stream
+                if not is_mcp or not cid:
+                    continue
+                online_state = str(item.get("online_state") or "offline")
+                seen_raw = item.get("last_seen_at")
+                seen_recent = False
+                if isinstance(seen_raw, str) and seen_raw:
+                    try:
+                        seen_dt = datetime.fromisoformat(
+                            seen_raw.replace("Z", "+00:00")
+                        )
+                        if seen_dt.tzinfo is None:
+                            seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+                        seen_recent = seen_dt >= mcp_cutoff
+                    except ValueError:
+                        seen_recent = False
+                is_online = has_stream or online_state == "online" or seen_recent
+                if is_online:
+                    mcp_online_ids.add(cid)
+                    connected_agents.append(
+                        {
+                            "id": cid,
+                            "label": str(item.get("label") or "未命名 Agent"),
+                            "owner_name": str(
+                                item.get("owner_name")
+                                or item.get("owner_username")
+                                or "队员"
+                            ),
+                            "user_agent": str(item.get("user_agent") or "MCP Client"),
+                            "last_seen_at": seen_raw,
+                            "last_endpoint": endpoint or "GET /api/mcp",
+                            "request_count": int(item.get("request_count") or 0),
+                            "online_state": "online",
+                            "has_active_stream": has_stream,
+                            "leases": leases_by_holder.get(cid, []),
+                        }
+                    )
+    except Exception:
+        pass
+
+    connected_agents.sort(
+        key=lambda a: (
+            1 if a.get("has_active_stream") else 0,
+            str(a.get("last_seen_at") or ""),
+        ),
+        reverse=True,
+    )
+    online_agents = len(recent_agents | lease_agents | mcp_online_ids)
+
+    # KPI: NPUs
+    nodes = list(
+        session.scalars(select(NpuNode).where(NpuNode.space_id == space_id)).all()
+    )
+    total_npus = len(nodes)
+    active_npus = sum(1 for n in nodes if n.status in ("online", "busy"))
+
+    # KPI: main submitter daily quota
+    main_submitters = list(
+        session.scalars(
+            select(JudgeSubmitter).where(
+                JudgeSubmitter.space_id == space_id,
+                JudgeSubmitter.kind == "main",
+            )
+        ).all()
+    )
+    if main_submitters:
+        main_daily_used = sum(s.daily_used for s in main_submitters)
+        main_daily_limit = sum(s.daily_limit for s in main_submitters)
+    else:
+        main_daily_used = 0
+        main_daily_limit = 50
+
+    # KPI: skill release
+    latest_skill = session.scalar(
+        select(SkillRelease)
+        .where(SkillRelease.space_id == space_id)
+        .order_by(SkillRelease.release_seq.desc())
+        .limit(1)
+    )
+    skill_release_seq = latest_skill.release_seq if latest_skill else 0
+    skill_status = latest_skill.status if latest_skill else "NONE"
+
+    # KPI: team_rank & gap_to_top10
+    all_configs = (
+        configs
+        if op_slug is None
+        else list(
+            session.scalars(select(OpConfig).where(OpConfig.space_id == space_id)).all()
+        )
+    )
+    all_states = (
+        states_by_op
+        if op_slug is None
+        else {
+            s.op_slug: s
+            for s in session.scalars(
+                select(OpState).where(OpState.space_id == space_id)
+            ).all()
+        }
+    )
+
+    team_rank: int | None = None
+    board_team_name: str | None = None
+    for c in all_configs:
+        prof = c.bench_profile_json or {}
+        if board_team_name is None:
+            btn = prof.get("board_team_name")
+            if isinstance(btn, str) and btn.strip():
+                board_team_name = btn.strip()
+        if team_rank is None:
+            tr = prof.get("team_rank")
+            if isinstance(tr, int) and tr > 0:
+                team_rank = tr
+    if board_team_name is None:
+        env_team = (os.getenv("APEX_BOARD_TEAM_NAME") or "").strip()
+        if env_team:
+            board_team_name = env_team
+    if team_rank is None:
+        weighted_ranks = [
+            (int(st.online_rank), max(1, int(c.difficulty_weight)))
+            for c in all_configs
+            if (st := all_states.get(c.op_slug)) is not None
+            and isinstance(st.online_rank, int)
+            and st.online_rank > 0
+        ]
+        if weighted_ranks:
+            total_w = sum(w for _, w in weighted_ranks)
+            team_rank = max(1, round(sum(r * w for r, w in weighted_ranks) / total_w))
+
+    stored_gap_to_top10: float | None = None
+    for c in all_configs:
+        g = (c.bench_profile_json or {}).get("team_gap_to_top10")
+        if isinstance(g, (int, float)) and not isinstance(g, bool):
+            stored_gap_to_top10 = round(float(g), 2)
+            break
+
+    cutoff_gaps: list[float] = []
+    for c in all_configs:
+        st = all_states.get(c.op_slug)
+        if st is not None and st.target_cutoff is not None:
+            gap = max(0.0, float(st.target_cutoff) - float(st.main_best_score))
+            cutoff_gaps.append(gap * max(1, int(c.difficulty_weight)))
+    gap_to_top10 = (
+        stored_gap_to_top10
+        if stored_gap_to_top10 is not None
+        else (round(sum(cutoff_gaps), 2) if cutoff_gaps else None)
+    )
+
+    ops_out: list[dict[str, Any]] = []
+    for cfg in configs:
+        st = states_by_op.get(cfg.op_slug)
+        if st is None:
+            continue
+        op_buckets = buckets_by_op.get(cfg.op_slug, [])
+        op_leases = leases_by_op.get(cfg.op_slug, [])
+
+        active_leases_list = []
+        for lease in op_leases:
+            b = buckets_by_id.get(lease.bucket_id)
+            rem_min = max(
+                0.0, round((lease.expires_at - now).total_seconds() / 60.0, 1)
+            )
+            active_leases_list.append(
+                {
+                    "bucket_key": b.bucket_key if b else str(lease.bucket_id),
+                    "holder_name": lease.holder_name,
+                    "holder_agent_id": lease.holder_agent_id,
+                    "remaining_minutes": rem_min,
+                    "expires_at": lease.expires_at.isoformat()
+                    if lease.expires_at
+                    else None,
+                }
+            )
+
+        bucket_counts = {
+            "total": len(op_buckets),
+            "OPEN": sum(1 for b in op_buckets if b.status == "OPEN"),
+            "FLOOR_LOCKED": sum(1 for b in op_buckets if b.status == "FLOOR_LOCKED"),
+            "SUFFICIENT": sum(1 for b in op_buckets if b.status == "SUFFICIENT"),
+            "SATURATED": sum(1 for b in op_buckets if b.status == "SATURATED"),
+            "leased": len(op_leases),
+        }
+
+        ops_out.append(
+            {
+                "op_slug": cfg.op_slug,
+                "display_name": cfg.display_name,
+                "problem_id": cfg.problem_id,
+                "difficulty_weight": cfg.difficulty_weight,
+                "base_rev": st.base_rev,
+                "best_snapshot_id": str(st.best_snapshot_id)
+                if st.best_snapshot_id
+                else None,
+                "main_best_score": st.main_best_score,
+                "main_best_hv": st.main_best_hv,
+                "vis_mean": st.vis_mean,
+                "est_hid": st.est_hid,
+                "online_rank": st.online_rank,
+                "leader_score": st.leader_score,
+                "leader_score_clean": st.leader_score_clean,
+                "target_cutoff": st.target_cutoff,
+                "estimated_roi": st.estimated_roi,
+                "route_track": st.route_track,
+                "corr_rho": st.corr_rho,
+                "corr_tau": st.corr_tau,
+                "bench_mode": st.bench_mode,
+                "no_gain_streak": st.no_gain_streak,
+                "rollback_locked": cfg.rollback_locked,
+                "auto_promote_main": cfg.auto_promote_main,
+                "min_gain": cfg.min_gain,
+                "daily_reserve_count": cfg.daily_reserve_count,
+                "large_shape_threshold_ratio": cfg.large_shape_threshold_ratio,
+                "active_leases": active_leases_list,
+                "bucket_counts": bucket_counts,
+            }
+        )
+
+    ops_out.sort(
+        key=lambda item: (
+            -float(item["estimated_roi"]),
+            -int(item["difficulty_weight"]),
+            str(item["op_slug"]),
+        )
+    )
+
+    ev_stmt = select(ActivityEvent).where(
+        ActivityEvent.space_id == space_id,
+        or_(
+            ActivityEvent.kind != "board.synced",
+            ActivityEvent.severity != "info",
+        ),
+    )
+    if op_slug is not None:
+        ev_stmt = ev_stmt.where(ActivityEvent.op_slug == op_slug)
+    recent_event_rows = list(
+        session.scalars(
+            ev_stmt.order_by(ActivityEvent.created_at.desc()).limit(35)
+        ).all()
+    )
+    if op_slug is None:
+        latest_sync_row = session.scalar(
+            select(ActivityEvent)
+            .where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.synced",
+                ActivityEvent.severity == "info",
+            )
+            .order_by(ActivityEvent.created_at.desc())
+            .limit(1)
+        )
+        if latest_sync_row is not None:
+            recent_event_rows.append(latest_sync_row)
+            recent_event_rows.sort(
+                key=lambda r: r.created_at or datetime.min.replace(tzinfo=timezone.utc),
+                reverse=True,
+            )
+    recent_events = [serialize_activity(row) for row in recent_event_rows]
+
+    kpi_payload = {
+        "team_rank": team_rank,
+        "board_team_name": board_team_name,
+        "gap_to_top10": gap_to_top10,
+        "online_agents": online_agents,
+        "mcp_connected_agents": len(mcp_online_ids),
+        "leased_agents": len(lease_agents),
+        "active_npus": active_npus,
+        "total_npus": total_npus,
+        "main_daily_used": main_daily_used,
+        "main_daily_limit": main_daily_limit,
+        "skill_release_seq": skill_release_seq,
+        "skill_status": skill_status,
+    }
+    try:
+        from app.platform import skill_engine
+
+        contest_kit_manifest: dict[str, Any] | None = (
+            skill_engine.evaluate_contest_kit_status()
+        )
+    except Exception:
+        contest_kit_manifest = None
+    return {
+        "kpi": kpi_payload,
+        "summary": kpi_payload,
+        "ops": ops_out,
+        "connected_agents": connected_agents,
+        "recent_events": recent_events,
+        **({"contest_kit": contest_kit_manifest} if contest_kit_manifest else {}),
+    }
+
+
+def get_op_detail(session: Session, space_id: UUID, op_slug: str) -> dict[str, Any]:
+    """Return complete operator detail drawer payload."""
+    reap_expired_leases(session, space_id)
+    now = _utcnow()
+
+    cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+        )
+    )
+    state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+    )
+    if cfg is None or state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    bucket_rows = list(
+        session.scalars(
+            select(OpBucket)
+            .where(OpBucket.space_id == space_id, OpBucket.op_slug == op_slug)
+            .order_by(OpBucket.bucket_key.asc())
+        ).all()
+    )
+    lease_rows = list(
+        session.scalars(
+            select(BucketLease).where(
+                BucketLease.space_id == space_id, BucketLease.op_slug == op_slug
+            )
+        ).all()
+    )
+    leases_by_bucket = {lease.bucket_id: lease for lease in lease_rows}
+
+    buckets_out: list[dict[str, Any]] = []
+    for b in bucket_rows:
+        lease = leases_by_bucket.get(b.id)
+        lease_dict = None
+        if lease is not None:
+            remaining_seconds = max(0, int((lease.expires_at - now).total_seconds()))
+            lease_dict = {
+                "holder_user_id": str(lease.holder_user_id)
+                if lease.holder_user_id
+                else None,
+                "holder_name": lease.holder_name,
+                "holder_agent_id": lease.holder_agent_id,
+                "base_rev": lease.base_rev,
+                "progress_note": lease.progress_note,
+                "leased_at": lease.leased_at.isoformat() if lease.leased_at else None,
+                "expires_at": lease.expires_at.isoformat()
+                if lease.expires_at
+                else None,
+                "remaining_seconds": remaining_seconds,
+            }
+        buckets_out.append(
+            {
+                "id": str(b.id),
+                "bucket_key": b.bucket_key,
+                "size_band": b.size_band,
+                "label": b.label,
+                "status": b.status,
+                "current_level": b.current_level,
+                "fail_streak": b.fail_streak,
+                "tried_strategies": list(b.tried_strategies_json or []),
+                "last_w_bi_ratio": b.last_w_bi_ratio,
+                "floor_us": b.floor_us,
+                "pmu_summary": dict(b.pmu_summary_json or {}),
+                "priority_weight": b.priority_weight,
+                "priority_score": compute_bucket_priority(
+                    b.size_band,
+                    b.last_w_bi_ratio,
+                    b.current_level,
+                    custom_weight=b.priority_weight,
+                ),
+                "lease": lease_dict,
+                "updated_at": b.updated_at.isoformat() if b.updated_at else None,
+            }
+        )
+
+    recent_run_rows = list(
+        session.scalars(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.op_slug == op_slug,
+            )
+            .order_by(ExperimentRun.created_at.desc())
+            .limit(20)
+        ).all()
+    )
+
+    corr_run_rows = list(
+        session.scalars(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.op_slug == op_slug,
+                ExperimentRun.local_proxy.is_not(None),
+            )
+            .order_by(ExperimentRun.created_at.desc())
+            .limit(50)
+        ).all()
+    )
+    corr_run_rows.reverse()
+    correlation_points = [
+        {
+            "run_id": str(r.id),
+            "base_rev": r.base_rev,
+            "local_proxy": r.local_proxy,
+            "est_hid": r.est_hid,
+            "probe_median_score": r.probe_median_score,
+            "hv": r.hv,
+            "is_counterexample": r.is_counterexample,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in corr_run_rows
+        if r.est_hid is not None or r.probe_median_score is not None
+    ]
+
+    snapshot_rows = list(
+        session.scalars(
+            select(OpSnapshot)
+            .where(OpSnapshot.space_id == space_id, OpSnapshot.op_slug == op_slug)
+            .order_by(OpSnapshot.rev.desc())
+            .limit(20)
+        ).all()
+    )
+    snapshots_out = [
+        {
+            "id": str(s.id),
+            "rev": s.rev,
+            "parent_rev": s.parent_rev,
+            "archive_sha256": s.archive_sha256,
+            "is_golden": s.is_golden,
+            "summary": s.summary,
+            "download_path": _snapshot_download_path(s.id),
+            "created_at": s.created_at.isoformat() if s.created_at else None,
+        }
+        for s in snapshot_rows
+    ]
+
+    return {
+        "config": _serialize_config(cfg),
+        "state": _serialize_state(state),
+        "buckets": buckets_out,
+        "correlation_points": correlation_points,
+        "snapshots": snapshots_out,
+        "recent_runs": [_serialize_run_summary(r) for r in recent_run_rows],
+    }
+
+
+def _extract_board_ops_map(
+    board_data: dict[str, Any], configs: list[OpConfig]
+) -> tuple[dict[str, dict[str, Any]], int | None]:
+    """Normalize flexible leaderboard JSON payloads (including ict.nerv-base.com MCP) into a dict keyed by ``op_slug``."""
+    team_rank = board_data.get("team_rank")
+    if not isinstance(team_rank, int):
+        total_block = board_data.get("total")
+        if isinstance(total_block, dict) and isinstance(total_block.get("rank"), int):
+            team_rank = total_block["rank"]
+        else:
+            team_rank = None
+
+    slug_lookup: dict[str, str] = {}
+    for cfg in configs:
+        slug_lookup[cfg.op_slug.lower()] = cfg.op_slug
+        slug_lookup[cfg.display_name.lower()] = cfg.op_slug
+        if "-" in cfg.op_slug:
+            slug_lookup[cfg.op_slug.split("-", 1)[1].lower()] = cfg.op_slug
+        if cfg.problem_id:
+            slug_lookup[str(cfg.problem_id).lower()] = cfg.op_slug
+        canonical = (cfg.bench_profile_json or {}).get("canonical_name")
+        if isinstance(canonical, str) and canonical:
+            slug_lookup[canonical.lower()] = cfg.op_slug
+
+    normalized: dict[str, dict[str, Any]] = {}
+
+    def _merge(resolved_slug: str, patch: dict[str, Any]) -> None:
+        normalized.setdefault(resolved_slug, {}).update(patch)
+
+    # 1. ict_list_boards: boards = [{boardId, kind, difficulty, leader: {score}}]
+    raw_boards = board_data.get("boards")
+    if isinstance(raw_boards, list):
+        for item in raw_boards:
+            if not isinstance(item, dict) or item.get("kind") == "total":
+                continue
+            bid = item.get("boardId") or item.get("slug") or item.get("title")
+            resolved = slug_lookup.get(str(bid or "").lower())
+            if not resolved:
+                continue
+            patch: dict[str, Any] = {}
+            leader = item.get("leader")
+            if isinstance(leader, dict) and isinstance(
+                leader.get("score"), (int, float)
+            ):
+                patch["leader_score"] = float(leader["score"])
+            if isinstance(item.get("difficulty"), int):
+                patch["difficulty_weight"] = item["difficulty"]
+            if patch:
+                _merge(resolved, patch)
+
+    # 2. ict_get_team: total.problems = {concatd: {rank, score}} + problems = [{slug, score, rank, leaderScore}]
+    total_block = board_data.get("total")
+    if isinstance(total_block, dict) and isinstance(total_block.get("problems"), dict):
+        for key, val in total_block["problems"].items():
+            if not isinstance(val, dict):
+                continue
+            resolved = slug_lookup.get(str(key).lower())
+            if not resolved:
+                continue
+            patch = {}
+            if isinstance(val.get("rank"), int):
+                patch["online_rank"] = val["rank"]
+            if isinstance(val.get("score"), (int, float)):
+                patch["main_best_score"] = float(val["score"])
+            if patch:
+                _merge(resolved, patch)
+
+    raw_problems = board_data.get("problems")
+    if isinstance(raw_problems, list):
+        for item in raw_problems:
+            if not isinstance(item, dict):
+                continue
+            for field in ("slug", "boardId", "op_slug", "title", "display_name"):
+                raw_key = item.get(field)
+                if raw_key is not None:
+                    resolved = slug_lookup.get(str(raw_key).lower())
+                    if resolved:
+                        patch = {}
+                        if isinstance(item.get("rank"), int):
+                            patch["online_rank"] = item["rank"]
+                        if isinstance(item.get("score"), (int, float)):
+                            patch["main_best_score"] = float(item["score"])
+                        if isinstance(item.get("leaderScore"), (int, float)):
+                            patch["leader_score"] = float(item["leaderScore"])
+                        if isinstance(item.get("targetScore"), (int, float)):
+                            patch["target_cutoff"] = float(item["targetScore"])
+                        if patch:
+                            _merge(resolved, patch)
+                        break
+
+    # 3. Generic / injected test payloads (ops dict/list or top-level keyed by slug)
+    raw_ops = board_data.get("ops")
+    if isinstance(raw_ops, dict):
+        for key, val in raw_ops.items():
+            if isinstance(val, dict):
+                resolved = slug_lookup.get(str(key).lower())
+                if resolved:
+                    _merge(resolved, val)
+    elif isinstance(raw_ops, list):
+        for item in raw_ops:
+            if not isinstance(item, dict):
+                continue
+            for field in (
+                "op_slug",
+                "problem_name",
+                "display_name",
+                "problem_id",
+                "name",
+                "slug",
+                "boardId",
+            ):
+                raw_key = item.get(field)
+                if raw_key is not None:
+                    resolved = slug_lookup.get(str(raw_key).lower())
+                    if resolved:
+                        _merge(resolved, item)
+                        break
+    elif not raw_boards and not raw_problems and not isinstance(total_block, dict):
+        for key, val in board_data.items():
+            if isinstance(val, dict):
+                resolved = slug_lookup.get(str(key).lower())
+                if resolved:
+                    _merge(resolved, val)
+
+    return normalized, team_rank
+
+
+def _extract_numeric_scores(raw: Any) -> list[float]:
+    if not isinstance(raw, list):
+        return []
+    out: list[float] = []
+    for item in raw:
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
+            if math.isfinite(item):
+                out.append(float(item))
+        elif isinstance(item, dict):
+            val = item.get("score")
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+            ):
+                out.append(float(val))
+    return out
+
+
+def sync_board_for_space(
+    session: Session,
+    space_id: UUID,
+    *,
+    op_slug: str | None = None,
+    board_data: dict[str, Any] | None = None,
+    actor_name: str = "榜单同步",
+    overwrite_scores: bool = False,
+) -> dict[str, Any]:
+    """Sync leaderboard data via BoardMcpClient (or injected ``board_data``), trim outliers, route track, and update ROI."""
+    ensure_default_ops(session, space_id)
+    now = _utcnow()
+
+    cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
+    if op_slug is not None:
+        cfg_stmt = cfg_stmt.where(OpConfig.op_slug == op_slug)
+    configs = list(session.scalars(cfg_stmt.order_by(OpConfig.op_slug.asc())).all())
+    if op_slug is not None and not configs:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    states_by_op = {
+        s.op_slug: s
+        for s in session.scalars(
+            select(OpState).where(OpState.space_id == space_id)
+        ).all()
+    }
+
+    errors: list[str] = []
+    ops_payload: dict[str, dict[str, Any]] = {}
+    team_rank: int | None = None
+    team_total_score: float | None = None
+    team_gap_to_top10: float | None = None
+
+    if board_data is not None:
+        ops_payload, team_rank = _extract_board_ops_map(board_data, configs)
+    else:
+        configured_team: str | None = None
+        for c in configs:
+            btn = (c.bench_profile_json or {}).get("board_team_name")
+            if isinstance(btn, str) and btn.strip():
+                configured_team = btn.strip()
+                break
+        client = BoardMcpClient(team_name=configured_team)
+
+        # 1. Fetch board metadata & leader scores across all 10 problems in 1 call
+        boards_res = client.list_boards()
+        if boards_res.ok and isinstance(boards_res.data, dict):
+            board_ops, _ = _extract_board_ops_map(boards_res.data, configs)
+            for slug, item in board_ops.items():
+                ops_payload.setdefault(slug, {}).update(item)
+        elif not boards_res.ok and boards_res.error:
+            errors.append(f"ict_list_boards: {boards_res.error}")
+
+        # 2. Fetch bound team's total rank, total score, and per-problem ranks/scores
+        if client.team_name:
+            team_res = client.get_team()
+            if team_res.ok and isinstance(team_res.data, dict):
+                if team_res.data.get("ok") is False:
+                    err_msg = (
+                        team_res.data.get("error")
+                        or team_res.data.get("message")
+                        or f"未找到队名 '{client.team_name}'"
+                    )
+                    errors.append(f"ict_get_team: {err_msg}")
+                else:
+                    extracted_team_ops, extracted_rank = _extract_board_ops_map(
+                        team_res.data, configs
+                    )
+                    for slug, item in extracted_team_ops.items():
+                        ops_payload.setdefault(slug, {}).update(item)
+                    if extracted_rank is not None:
+                        team_rank = extracted_rank
+                    elif isinstance(team_res.data.get("rank"), int):
+                        team_rank = team_res.data["rank"]
+                    total_blk = team_res.data.get("total")
+                    if isinstance(total_blk, dict) and isinstance(
+                        total_blk.get("score"), (int, float)
+                    ):
+                        team_total_score = float(total_blk["score"])
+            elif not team_res.ok and team_res.error:
+                errors.append(f"ict_get_team: {team_res.error}")
+
+        # 3. Fetch Top-10 cutoff score on total board to compute exact gap_to_top10
+        cutoff_res = client.analyze_cutoff(
+            board_id="total", rank=10, team=client.team_name
+        )
+        if cutoff_res.ok and isinstance(cutoff_res.data, dict):
+            top10_cutoff: float | None = None
+            raw_cutoffs = cutoff_res.data.get("cutoffs")
+            if isinstance(raw_cutoffs, list):
+                for entry in raw_cutoffs:
+                    if (
+                        isinstance(entry, dict)
+                        and entry.get("rank") == 10
+                        and isinstance(entry.get("score"), (int, float))
+                    ):
+                        top10_cutoff = float(entry["score"])
+                        break
+            if top10_cutoff is None and isinstance(
+                cutoff_res.data.get("cutoffScore"), (int, float)
+            ):
+                top10_cutoff = float(cutoff_res.data["cutoffScore"])
+            if top10_cutoff is not None and team_total_score is not None:
+                team_gap_to_top10 = round(max(0.0, top10_cutoff - team_total_score), 2)
+            cutoff_ops, _ = _extract_board_ops_map(cutoff_res.data, configs)
+            for slug, item in cutoff_ops.items():
+                ops_payload.setdefault(slug, {}).update(item)
+        elif not cutoff_res.ok and cutoff_res.error:
+            errors.append(f"ict_analyze_cutoff: {cutoff_res.error}")
+
+    synced_ops: list[dict[str, Any]] = []
+    any_signal_changed = False
+    for cfg in configs:
+        st = states_by_op.get(cfg.op_slug)
+        if st is None:
+            continue
+
+        profile_changed = False
+        profile = dict(cfg.bench_profile_json or {})
+        if team_rank is not None:
+            if profile.get("team_rank") != team_rank:
+                any_signal_changed = True
+            profile["team_rank"] = team_rank
+            profile_changed = True
+        if team_gap_to_top10 is not None:
+            profile["team_gap_to_top10"] = team_gap_to_top10
+            profile_changed = True
+        if profile_changed:
+            cfg.bench_profile_json = profile
+
+        incoming = ops_payload.get(cfg.op_slug, {})
+        if (
+            isinstance(incoming.get("difficulty_weight"), int)
+            and incoming["difficulty_weight"] > 0
+        ):
+            cfg.difficulty_weight = incoming["difficulty_weight"]
+        signal_changed = False
+
+        scores_list = _extract_numeric_scores(
+            incoming.get("scores")
+            or incoming.get("top_scores")
+            or incoming.get("leaderboard")
+        )
+        outliers: list[float] = []
+        if scores_list:
+            raw_leader, clean_leader, outliers = trim_outlier_tbest(scores_list)
+            if raw_leader is not None and raw_leader != st.leader_score:
+                st.leader_score = raw_leader
+                signal_changed = True
+            if clean_leader is not None and clean_leader != st.leader_score_clean:
+                st.leader_score_clean = clean_leader
+                signal_changed = True
+        else:
+            if incoming.get("leader_score") is not None:
+                val = float(incoming["leader_score"])
+                if val != st.leader_score:
+                    st.leader_score = val
+                    signal_changed = True
+                if incoming.get("leader_score_clean") is None:
+                    st.leader_score_clean = val
+            if incoming.get("leader_score_clean") is not None:
+                val = float(incoming["leader_score_clean"])
+                if val != st.leader_score_clean:
+                    st.leader_score_clean = val
+                    signal_changed = True
+
+        if incoming.get("target_cutoff") is not None:
+            val = float(incoming["target_cutoff"])
+            if val != st.target_cutoff:
+                st.target_cutoff = val
+                signal_changed = True
+        elif incoming.get("cutoff_score") is not None:
+            val = float(incoming["cutoff_score"])
+            if val != st.target_cutoff:
+                st.target_cutoff = val
+                signal_changed = True
+
+        rank_val = incoming.get("online_rank", incoming.get("rank"))
+        if isinstance(rank_val, int) and rank_val > 0:
+            if rank_val != st.online_rank:
+                st.online_rank = rank_val
+                signal_changed = True
+
+        if incoming.get("vis_mean") is not None:
+            st.vis_mean = float(incoming["vis_mean"])
+        if incoming.get("est_hid") is not None:
+            st.est_hid = float(incoming["est_hid"])
+        if incoming.get("main_best_score") is not None:
+            new_score = float(incoming["main_best_score"])
+            if overwrite_scores or new_score > st.main_best_score:
+                if new_score != st.main_best_score:
+                    signal_changed = True
+                st.main_best_score = new_score
+
+        op_buckets = list(
+            session.scalars(
+                select(OpBucket).where(
+                    OpBucket.space_id == space_id,
+                    OpBucket.op_slug == cfg.op_slug,
+                )
+            ).all()
+        )
+        ratios = [
+            float(b.last_w_bi_ratio)
+            for b in op_buckets
+            if b.last_w_bi_ratio is not None and math.isfinite(b.last_w_bi_ratio)
+        ]
+        min_w_bi = min(ratios) if ratios else None
+        med_w_bi = float(statistics.median(ratios)) if ratios else None
+
+        st.route_track = determine_route_track(
+            online_rank=st.online_rank,
+            min_w_bi_ratio=min_w_bi,
+            median_w_bi_ratio=med_w_bi,
+            vis_mean=st.vis_mean,
+            est_hid=st.est_hid,
+        )
+        st.estimated_roi = compute_op_roi(
+            main_best_score=st.main_best_score,
+            leader_score_clean=st.leader_score_clean,
+            target_cutoff=st.target_cutoff,
+            difficulty_weight=cfg.difficulty_weight,
+            online_rank=st.online_rank,
+        )
+        st.last_board_sync_at = now
+        if signal_changed:
+            any_signal_changed = True
+            st.last_new_signal_at = now
+        st.updated_at = now
+
+        synced_ops.append(
+            {
+                "op_slug": cfg.op_slug,
+                "online_rank": st.online_rank,
+                "leader_score": st.leader_score,
+                "leader_score_clean": st.leader_score_clean,
+                "outliers_trimmed": outliers,
+                "target_cutoff": st.target_cutoff,
+                "route_track": st.route_track,
+                "estimated_roi": st.estimated_roi,
+            }
+        )
+
+    session.flush()
+    should_emit_sync = bool(any_signal_changed or errors)
+    if not should_emit_sync:
+        last_sync_at = session.scalar(
+            select(ActivityEvent.created_at)
+            .where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.synced",
+            )
+            .order_by(ActivityEvent.created_at.desc())
+            .limit(1)
+        )
+        if last_sync_at is None or (now - last_sync_at) >= timedelta(minutes=30):
+            should_emit_sync = True
+
+    if should_emit_sync:
+        board_summary = f"已同步 {len(synced_ops)} 道题线上榜单"
+        if team_rank is not None:
+            board_summary += f"（总榜 #{team_rank}）"
+        if errors:
+            board_summary += f"（含 {len(errors)} 项同步告警）"
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=op_slug,
+            actor_name=actor_name or "榜单同步",
+            kind="board.synced",
+            severity="info" if not errors else "warn",
+            summary=board_summary,
+            payload={
+                "synced_count": len(synced_ops),
+                "team_rank": team_rank,
+                "signal_changed": any_signal_changed,
+                "errors": errors[:5],
+            },
+        )
+
+    return {
+        "synced_ops": synced_ops,
+        "team_rank": team_rank,
+        "errors": errors,
+        "synced_at": now.isoformat(),
+    }
+
+
+def _has_new_signal_since_halt(op_state: OpState) -> bool:
+    report = op_state.halt_report_json
+    if not isinstance(report, dict):
+        return False
+    raw_halted = report.get("halted_at")
+    if not isinstance(raw_halted, str) or not raw_halted.strip():
+        return False
+    try:
+        halted_at = datetime.fromisoformat(raw_halted)
+    except ValueError:
+        return False
+    if halted_at.tzinfo is None:
+        halted_at = halted_at.replace(tzinfo=timezone.utc)
+    if op_state.last_new_signal_at is None:
+        return False
+    last_sig = op_state.last_new_signal_at
+    if last_sig.tzinfo is None:
+        last_sig = last_sig.replace(tzinfo=timezone.utc)
+    return last_sig > halted_at
+
+
+def _enforce_anti_loop_halt(
+    session: Session,
+    space_id: UUID,
+    op_state: OpState,
+    *,
+    now: datetime,
+    actor_name: str,
+) -> bool:
+    """Anti-loop rule #3: keep halted/exhausted ops in HALT_FOR_HUMAN without new signal."""
+    if op_state.bench_mode == "HALT_FOR_HUMAN":
+        return True
+    if op_state.bench_mode == "CALIBRATE_BENCH":
+        return False
+
+    had_halt = isinstance(op_state.halt_report_json, dict) and bool(
+        op_state.halt_report_json.get("halted_at")
+    )
+    streak_exhausted = int(op_state.no_gain_streak or 0) >= 3
+    if not (had_halt or streak_exhausted):
+        return False
+    if _has_new_signal_since_halt(op_state):
+        return False
+
+    reason = "no_new_signal_since_halt" if had_halt else "no_gain_streak_reached"
+    op_state.bench_mode = "HALT_FOR_HUMAN"
+    if not had_halt:
+        all_buckets = list(
+            session.scalars(
+                select(OpBucket).where(
+                    OpBucket.space_id == space_id,
+                    OpBucket.op_slug == op_state.op_slug,
+                )
+            ).all()
+        )
+        op_state.halt_report_json = _build_halt_report(
+            op_state, all_buckets, reason=reason
+        )
+    op_state.updated_at = now
+    session.flush()
+    reason_zh = (
+        "停机后无新信号"
+        if reason == "no_new_signal_since_halt"
+        else "连续无收益次数达上限"
+    )
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_state.op_slug,
+        actor_name=actor_name or "系统",
+        kind="op.halted",
+        severity="warn",
+        summary=f"{op_state.op_slug} 保持 HALT_FOR_HUMAN 停机状态（{reason_zh}）",
+        payload={"reason": reason, "no_gain_streak": op_state.no_gain_streak},
+    )
+    return True
+
+
+def _calibration_response(op_state: OpState) -> dict[str, Any]:
+    return {
+        "status": "CALIBRATE_BENCH",
+        "task_kind": "CALIBRATE_BENCH",
+        "op_slug": op_state.op_slug,
+        "base_rev": op_state.base_rev,
+        "corr_rho": op_state.corr_rho,
+        "corr_tau": op_state.corr_tau,
+        "calibration_task": op_state.calibration_task_json or {},
+    }
+
+
+def _halt_response(op_state: OpState) -> dict[str, Any]:
+    return {
+        "status": "HALT_FOR_HUMAN",
+        "op_slug": op_state.op_slug,
+        "halt_report": op_state.halt_report_json or {},
+    }
+
+
+def _select_unleased_open_bucket(
+    session: Session, space_id: UUID, op_slug: str
+) -> OpBucket | None:
+    leased_subq = select(BucketLease.bucket_id).where(
+        BucketLease.space_id == space_id,
+        BucketLease.op_slug == op_slug,
+    )
+    candidates = list(
+        session.scalars(
+            select(OpBucket)
+            .where(
+                OpBucket.space_id == space_id,
+                OpBucket.op_slug == op_slug,
+                OpBucket.status == "OPEN",
+                ~OpBucket.id.in_(leased_subq),
+            )
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    if not candidates:
+        return None
+    candidates.sort(
+        key=lambda b: (
+            -compute_bucket_priority(
+                b.size_band,
+                b.last_w_bi_ratio,
+                b.current_level,
+                custom_weight=b.priority_weight,
+            ),
+            _BAND_TIEBREAK.get(b.size_band, 9),
+            b.bucket_key,
+        )
+    )
+    return candidates[0]
+
+
+def claim_task(
+    session: Session,
+    space_id: UUID,
+    *,
+    user_id: UUID | None,
+    actor_name: str,
+    agent_id: str,
+    op_slug: str | None = None,
+    prefer_bucket: str | None = None,
+    client_skill_version: str = "1.0.0",
+    client_contest_kit_version: str = "",
+    client_contest_kit_sha256: str = "",
+    handoff_ack: str = "",
+) -> dict[str, Any]:
+    """Claim an exclusive 30-minute bucket lease with ROI routing, calibration interception, and skill overlay."""
+    ensure_default_ops(session, space_id)
+    reap_expired_leases(session, space_id)
+    now = _utcnow()
+
+    cfg: OpConfig | None = None
+    op_state: OpState | None = None
+    chosen_bucket: OpBucket | None = None
+    existing_own_lease: BucketLease | None = None
+
+    if op_slug is not None:
+        cfg = session.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+            )
+        )
+        op_state = session.scalar(
+            select(OpState).where(
+                OpState.space_id == space_id, OpState.op_slug == op_slug
+            )
+        )
+        if cfg is None or op_state is None:
+            raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+        if _enforce_anti_loop_halt(
+            session, space_id, op_state, now=now, actor_name=actor_name
+        ):
+            return _halt_response(op_state)
+
+        if op_state.bench_mode == "CALIBRATE_BENCH":
+            return _calibration_response(op_state)
+
+        target_op_slug = cfg.op_slug
+        if prefer_bucket is not None:
+            pref_bucket = session.scalar(
+                select(OpBucket).where(
+                    OpBucket.space_id == space_id,
+                    OpBucket.op_slug == target_op_slug,
+                    OpBucket.bucket_key == prefer_bucket,
+                )
+            )
+            if pref_bucket is None:
+                raise ApiError(
+                    404,
+                    "BUCKET_NOT_FOUND",
+                    f"Bucket '{prefer_bucket}' not found for operator '{target_op_slug}'",
+                )
+            existing_lease = session.scalar(
+                select(BucketLease).where(
+                    BucketLease.space_id == space_id,
+                    BucketLease.bucket_id == pref_bucket.id,
+                )
+            )
+            if existing_lease is not None:
+                if existing_lease.holder_agent_id != agent_id:
+                    rem_sec = max(
+                        0, int((existing_lease.expires_at - now).total_seconds())
+                    )
+                    return {
+                        "status": "BUCKET_LEASED",
+                        "op_slug": target_op_slug,
+                        "bucket_key": pref_bucket.bucket_key,
+                        "holder_name": existing_lease.holder_name,
+                        "holder_agent_id": existing_lease.holder_agent_id,
+                        "remaining_seconds": rem_sec,
+                    }
+                existing_own_lease = existing_lease
+
+            if pref_bucket.status != "OPEN":
+                raise ApiError(
+                    409,
+                    "BUCKET_NOT_OPEN",
+                    f"Bucket '{prefer_bucket}' is '{pref_bucket.status}' and cannot be claimed",
+                )
+
+            locked_pref = session.scalar(
+                select(OpBucket)
+                .where(OpBucket.id == pref_bucket.id)
+                .with_for_update(skip_locked=True)
+            )
+            if locked_pref is None:
+                return {
+                    "status": "BUCKET_LEASED",
+                    "op_slug": target_op_slug,
+                    "bucket_key": pref_bucket.bucket_key,
+                    "holder_name": "concurrent_worker",
+                    "remaining_seconds": DEFAULT_LEASE_MINUTES * 60,
+                }
+            chosen_bucket = locked_pref
+        else:
+            chosen_bucket = _select_unleased_open_bucket(
+                session, space_id, target_op_slug
+            )
+            if chosen_bucket is None:
+                all_buckets = list(
+                    session.scalars(
+                        select(OpBucket).where(
+                            OpBucket.space_id == space_id,
+                            OpBucket.op_slug == target_op_slug,
+                        )
+                    ).all()
+                )
+                open_buckets = [b for b in all_buckets if b.status == "OPEN"]
+                if open_buckets:
+                    active = list(
+                        session.scalars(
+                            select(BucketLease).where(
+                                BucketLease.space_id == space_id,
+                                BucketLease.op_slug == target_op_slug,
+                            )
+                        ).all()
+                    )
+                    return {
+                        "status": "ALL_BUCKETS_LEASED",
+                        "op_slug": target_op_slug,
+                        "active_leases": [
+                            {
+                                "bucket_id": str(le.bucket_id),
+                                "holder_name": le.holder_name,
+                                "remaining_seconds": max(
+                                    0, int((le.expires_at - now).total_seconds())
+                                ),
+                            }
+                            for le in active
+                        ],
+                    }
+                op_state.bench_mode = "HALT_FOR_HUMAN"
+                op_state.halt_report_json = _build_halt_report(
+                    op_state, all_buckets, reason="no_open_buckets"
+                )
+                op_state.updated_at = now
+                session.flush()
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=target_op_slug,
+                    actor_name=actor_name,
+                    kind="op.halted",
+                    severity="warn",
+                    summary=f"{target_op_slug} 已进入 HALT_FOR_HUMAN 停机状态（已无 OPEN 桶位）",
+                    payload={"reason": "no_open_buckets"},
+                )
+                return _halt_response(op_state)
+    else:
+        pairs = list(
+            session.execute(
+                select(OpConfig, OpState)
+                .join(
+                    OpState,
+                    (OpConfig.space_id == OpState.space_id)
+                    & (OpConfig.op_slug == OpState.op_slug),
+                )
+                .where(OpConfig.space_id == space_id)
+                .order_by(
+                    OpState.estimated_roi.desc(),
+                    OpConfig.difficulty_weight.desc(),
+                    OpConfig.op_slug.asc(),
+                )
+            ).all()
+        )
+        if not pairs:
+            raise ApiError(404, "NO_OPS_CONFIGURED", "No operators found for space")
+
+        first_all_leased_slug: str | None = None
+        first_halted_state: OpState | None = None
+
+        for cand_cfg, cand_state in pairs:
+            if _enforce_anti_loop_halt(
+                session, space_id, cand_state, now=now, actor_name=actor_name
+            ):
+                if first_halted_state is None:
+                    first_halted_state = cand_state
+                continue
+
+            if cand_state.bench_mode == "CALIBRATE_BENCH":
+                return _calibration_response(cand_state)
+
+            if prefer_bucket is not None:
+                pref_bucket = session.scalar(
+                    select(OpBucket).where(
+                        OpBucket.space_id == space_id,
+                        OpBucket.op_slug == cand_cfg.op_slug,
+                        OpBucket.bucket_key == prefer_bucket,
+                        OpBucket.status == "OPEN",
+                    )
+                )
+                if pref_bucket is None:
+                    continue
+                existing_lease = session.scalar(
+                    select(BucketLease).where(
+                        BucketLease.space_id == space_id,
+                        BucketLease.bucket_id == pref_bucket.id,
+                    )
+                )
+                if (
+                    existing_lease is not None
+                    and existing_lease.holder_agent_id != agent_id
+                ):
+                    if first_all_leased_slug is None:
+                        first_all_leased_slug = cand_cfg.op_slug
+                    continue
+                locked_pref = session.scalar(
+                    select(OpBucket)
+                    .where(OpBucket.id == pref_bucket.id)
+                    .with_for_update(skip_locked=True)
+                )
+                if locked_pref is None:
+                    if first_all_leased_slug is None:
+                        first_all_leased_slug = cand_cfg.op_slug
+                    continue
+                cfg = cand_cfg
+                op_state = cand_state
+                chosen_bucket = locked_pref
+                existing_own_lease = existing_lease
+                break
+
+            picked = _select_unleased_open_bucket(session, space_id, cand_cfg.op_slug)
+            if picked is not None:
+                cfg = cand_cfg
+                op_state = cand_state
+                chosen_bucket = picked
+                break
+
+            all_buckets = list(
+                session.scalars(
+                    select(OpBucket).where(
+                        OpBucket.space_id == space_id,
+                        OpBucket.op_slug == cand_cfg.op_slug,
+                    )
+                ).all()
+            )
+            open_buckets = [b for b in all_buckets if b.status == "OPEN"]
+            if open_buckets:
+                if first_all_leased_slug is None:
+                    first_all_leased_slug = cand_cfg.op_slug
+                continue
+
+            cand_state.bench_mode = "HALT_FOR_HUMAN"
+            cand_state.halt_report_json = _build_halt_report(
+                cand_state, all_buckets, reason="no_open_buckets"
+            )
+            cand_state.updated_at = now
+            session.flush()
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=cand_cfg.op_slug,
+                actor_name=actor_name,
+                kind="op.halted",
+                severity="warn",
+                summary=f"{cand_cfg.op_slug} 已进入 HALT_FOR_HUMAN 停机状态（已无 OPEN 桶位）",
+                payload={"reason": "no_open_buckets"},
+            )
+            if first_halted_state is None:
+                first_halted_state = cand_state
+
+        if chosen_bucket is None or cfg is None or op_state is None:
+            if first_all_leased_slug is not None:
+                active = list(
+                    session.scalars(
+                        select(BucketLease).where(
+                            BucketLease.space_id == space_id,
+                            BucketLease.op_slug == first_all_leased_slug,
+                        )
+                    ).all()
+                )
+                return {
+                    "status": "ALL_BUCKETS_LEASED",
+                    "op_slug": first_all_leased_slug,
+                    "active_leases": [
+                        {
+                            "bucket_id": str(le.bucket_id),
+                            "holder_name": le.holder_name,
+                            "remaining_seconds": max(
+                                0, int((le.expires_at - now).total_seconds())
+                            ),
+                        }
+                        for le in active
+                    ],
+                }
+            fallback_state = first_halted_state or pairs[0][1]
+            return _halt_response(fallback_state)
+
+    target_op_slug = cfg.op_slug
+
+    # Enforce FORCE_HANDOFF uniformly across explicit op_slug AND auto-routed (op_slug=None) claims
+    from app.platform import commander as commander_svc
+
+    clean_handoff_ack = (handoff_ack or "").strip()[:400]
+    handoff_gate = commander_svc.check_handoff_required(
+        session,
+        space_id,
+        target_op_slug,
+        agent_id=agent_id,
+        bucket_key=chosen_bucket.bucket_key,
+        handoff_ack=clean_handoff_ack,
+    )
+    if handoff_gate is not None:
+        return {
+            "status": "HANDOFF_REQUIRED",
+            "op_slug": target_op_slug,
+            "bucket_key": chosen_bucket.bucket_key,
+            "directive": handoff_gate,
+            "message": (
+                "存在生效中的 FORCE_HANDOFF 指令，请先清理上下文/交接总结，"
+                "再在 wf_claim_task 传入 handoff_ack（>=10 字交接说明）继续。"
+            ),
+        }
+
+    expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+    if existing_own_lease is not None:
+        existing_own_lease.base_rev = op_state.base_rev
+        existing_own_lease.holder_user_id = user_id
+        existing_own_lease.holder_name = actor_name[:80]
+        existing_own_lease.expires_at = expires_at
+        if clean_handoff_ack:
+            existing_own_lease.leased_at = now
+            existing_own_lease.progress_note = f"[handoff_ack] {clean_handoff_ack}"[
+                :500
+            ]
+        lease = existing_own_lease
+    else:
+        lease = BucketLease(
+            bucket_id=chosen_bucket.id,
+            space_id=space_id,
+            op_slug=target_op_slug,
+            holder_user_id=user_id,
+            holder_name=actor_name[:80],
+            holder_agent_id=agent_id[:120],
+            base_rev=op_state.base_rev,
+            progress_note=f"[handoff_ack] {clean_handoff_ack}"[:500]
+            if clean_handoff_ack
+            else "",
+            expires_at=expires_at,
+        )
+        session.add(lease)
+    session.flush()
+
+    golden_snap: OpSnapshot | None = None
+    if op_state.best_snapshot_id is not None:
+        golden_snap = session.get(OpSnapshot, op_state.best_snapshot_id)
+    if golden_snap is None:
+        golden_snap = session.scalar(
+            select(OpSnapshot)
+            .where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == target_op_slug,
+                OpSnapshot.rev == op_state.base_rev,
+            )
+            .limit(1)
+        )
+
+    skill_overlay, applied_rule_ids, revoked_rule_ids, upgrade_action = (
+        _load_skill_overlay_and_version(
+            session,
+            space_id,
+            for_probe_exploration=(op_state.route_track != "BASIC_ARCH"),
+            client_skill_version=client_skill_version,
+        )
+    )
+    kb_hits = _fetch_kb_hits(
+        session,
+        space_id,
+        display_name=cfg.display_name,
+        op_slug=target_op_slug,
+    )
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=target_op_slug,
+        actor_name=actor_name,
+        kind="lease.claimed",
+        severity="info",
+        summary=(
+            f"已领取 {target_op_slug} / {chosen_bucket.bucket_key}"
+            f"（{chosen_bucket.size_band} {chosen_bucket.current_level}，base_rev={op_state.base_rev}）租约"
+            + (f" · handoff_ack={clean_handoff_ack[:80]}" if clean_handoff_ack else "")
+        ),
+        payload={
+            "bucket_id": str(chosen_bucket.id),
+            "bucket_key": chosen_bucket.bucket_key,
+            "size_band": chosen_bucket.size_band,
+            "current_level": chosen_bucket.current_level,
+            "base_rev": op_state.base_rev,
+            "agent_id": agent_id,
+            **({"handoff_ack": clean_handoff_ack} if clean_handoff_ack else {}),
+        },
+    )
+
+    if existing_own_lease is None or len(clean_handoff_ack) >= 10:
+        commander_svc.auto_fulfill_directives(
+            session,
+            space_id,
+            op_slug=target_op_slug,
+            bucket_key=chosen_bucket.bucket_key,
+            kinds={"FORCE_HANDOFF"},
+            created_before=now,
+            reason=(
+                f"已交接确认（{clean_handoff_ack[:60]}）"
+                if clean_handoff_ack
+                else "新会话已认领接力"
+            ),
+            actor_name=actor_name,
+        )
+
+    try:
+        from app.platform import skill_engine
+
+        contest_kit_status: dict[str, Any] | None = (
+            skill_engine.evaluate_contest_kit_status(
+                client_version=client_contest_kit_version,
+                client_sha256=client_contest_kit_sha256,
+            )
+        )
+    except Exception:
+        contest_kit_status = None
+
+    return {
+        "status": "CLAIMED",
+        "task_id": str(chosen_bucket.id),
+        "op_slug": target_op_slug,
+        "bucket_id": str(chosen_bucket.id),
+        "bucket_key": chosen_bucket.bucket_key,
+        "size_band": chosen_bucket.size_band,
+        "current_level": chosen_bucket.current_level,
+        "base_rev": op_state.base_rev,
+        "golden_snapshot": {
+            "snapshot_id": str(golden_snap.id) if golden_snap else None,
+            "rev": golden_snap.rev if golden_snap else op_state.base_rev,
+            "sha256": golden_snap.archive_sha256 if golden_snap else "",
+            "download_path": _snapshot_download_path(golden_snap.id)
+            if golden_snap
+            else None,
+        },
+        "pmu_summary": dict(chosen_bucket.pmu_summary_json or {}),
+        "tried_strategies": list(chosen_bucket.tried_strategies_json or []),
+        "kb_hits": kb_hits,
+        "skill_overlay": skill_overlay,
+        "applied_rule_ids": applied_rule_ids,
+        "revoked_rule_ids": revoked_rule_ids,
+        "upgrade_action": upgrade_action,
+        **({"contest_kit": contest_kit_status} if contest_kit_status else {}),
+        "lease_expires_at": lease.expires_at.isoformat(),
+        "route_track": op_state.route_track,
+        "allow_probe": op_state.route_track != "BASIC_ARCH",
+    }
+
+
+def heartbeat_task(
+    session: Session,
+    space_id: UUID,
+    *,
+    task_id: UUID,
+    agent_id: str,
+    progress_note: str = "",
+) -> dict[str, Any]:
+    """Extend a bucket lease by 30 minutes and detect whether ``base_rev`` advanced."""
+    lease = session.scalar(
+        select(BucketLease).where(
+            BucketLease.space_id == space_id,
+            BucketLease.bucket_id == task_id,
+        )
+    )
+    if lease is None:
+        raise ApiError(
+            404, "LEASE_NOT_FOUND", "Active bucket lease not found or already expired"
+        )
+    if lease.holder_agent_id != agent_id:
+        raise ApiError(
+            403,
+            "LEASE_OWNER_MISMATCH",
+            f"Bucket lease is held by '{lease.holder_agent_id}'",
+        )
+
+    now = _utcnow()
+    lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+    clean_note = (progress_note or "").strip()[:500]
+    prev_note = (lease.progress_note or "").strip()
+    if clean_note:
+        lease.progress_note = clean_note
+        if clean_note != prev_note:
+            bucket = session.get(OpBucket, lease.bucket_id)
+            bkey = bucket.bucket_key if bucket else str(task_id)[:8]
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=lease.op_slug,
+                actor_name=lease.holder_name or agent_id[:8],
+                kind="lease.progress",
+                severity="info",
+                summary=f"[{lease.op_slug} / {bkey}] {clean_note[:240]}",
+                payload={
+                    "bucket_id": str(task_id),
+                    "bucket_key": bkey,
+                    "agent_id": agent_id,
+                    "progress_note": clean_note[:280],
+                },
+            )
+
+    op_state = session.scalar(
+        select(OpState).where(
+            OpState.space_id == space_id,
+            OpState.op_slug == lease.op_slug,
+        )
+    )
+    current_base_rev = op_state.base_rev if op_state is not None else lease.base_rev
+    needs_rebase = lease.base_rev != current_base_rev
+    session.flush()
+
+    return {
+        "task_id": str(task_id),
+        "op_slug": lease.op_slug,
+        "needs_rebase": needs_rebase,
+        "lease_base_rev": lease.base_rev,
+        "current_base_rev": current_base_rev,
+        "expires_at": lease.expires_at.isoformat(),
+    }
+
+
+def release_task(
+    session: Session,
+    space_id: UUID,
+    *,
+    task_id: UUID,
+    agent_id: str,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Release an active bucket lease and emit ``lease.released``."""
+    lease = session.scalar(
+        select(BucketLease).where(
+            BucketLease.space_id == space_id,
+            BucketLease.bucket_id == task_id,
+        )
+    )
+    if lease is None:
+        raise ApiError(404, "LEASE_NOT_FOUND", "Active bucket lease not found")
+    if agent_id and lease.holder_agent_id != agent_id:
+        raise ApiError(
+            403,
+            "LEASE_OWNER_MISMATCH",
+            f"Bucket lease is held by '{lease.holder_agent_id}'",
+        )
+
+    op_slug = lease.op_slug
+    holder_name = lease.holder_name
+    rel_bucket_key = session.scalar(
+        select(OpBucket.bucket_key).where(OpBucket.id == task_id)
+    )
+    session.delete(lease)
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=holder_name or "系统",
+        kind="lease.released",
+        severity="info",
+        summary=f"已释放 {op_slug} 桶位租约" + (f"：{reason}" if reason else ""),
+        payload={
+            "task_id": str(task_id),
+            "bucket_key": rel_bucket_key,
+            "agent_id": agent_id,
+            "reason": reason,
+        },
+    )
+
+    from app.platform import commander as commander_svc
+
+    auto_fulfilled = commander_svc.auto_fulfill_directives(
+        session,
+        space_id,
+        op_slug=op_slug,
+        bucket_key=rel_bucket_key,
+        kinds={"FORCE_HANDOFF"},
+        reason="租约已释放完成换班",
+        actor_name=holder_name or "系统",
+    )
+
+    return {
+        "released": True,
+        "task_id": str(task_id),
+        "op_slug": op_slug,
+        "reason": reason,
+        "auto_fulfilled_directives": auto_fulfilled,
+    }
+
+
+def _is_uuid_str(value: str) -> bool:
+    try:
+        UUID(str(value))
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _caller_holds_lease(
+    lease: BucketLease,
+    *,
+    agent_id: str,
+    user_id: UUID | None,
+    actor_name: str,
+) -> bool:
+    if lease.holder_agent_id == agent_id:
+        return True
+    if (
+        user_id is not None
+        and lease.holder_user_id is not None
+        and lease.holder_user_id == user_id
+    ):
+        return True
+    if (
+        user_id is None
+        and lease.holder_user_id is None
+        and actor_name
+        and lease.holder_name == actor_name[:80]
+        and _is_uuid_str(agent_id)
+        and not _is_uuid_str(lease.holder_agent_id)
+    ):
+        return True
+    return False
+
+
+def submit_candidate(
+    session: Session,
+    space_id: UUID,
+    *,
+    user_id: UUID | None,
+    actor_name: str,
+    agent_id: str,
+    task_id: UUID,
+    base_rev: int,
+    diff_patch: str,
+    hypothesis: str,
+    strategy_tag: str = "",
+    tarball_bytes: bytes | None = None,
+    applied_rule_ids: list[str] | None = None,
+    probe_id: UUID | None = None,
+    target_signature: str = "",
+) -> dict[str, Any]:
+    """Validate diff, enforce CAS base_rev + strategy blacklist, persist snapshot, and queue EvalJob."""
+    ok, reason = validate_unified_diff(diff_patch)
+    if not ok:
+        raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
+
+    bucket = session.scalar(
+        select(OpBucket).where(OpBucket.space_id == space_id, OpBucket.id == task_id)
+    )
+    if bucket is None:
+        raise ApiError(404, "BUCKET_NOT_FOUND", f"Bucket '{task_id}' was not found")
+
+    op_state = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == bucket.op_slug)
+        .with_for_update()
+    )
+    if op_state is None:
+        raise ApiError(
+            404, "OP_NOT_FOUND", f"Operator state for '{bucket.op_slug}' was not found"
+        )
+
+    if op_state.bench_mode == "CALIBRATE_BENCH":
+        raise ApiError(
+            409,
+            "CALIBRATE_BENCH_REQUIRED",
+            f"Operator '{bucket.op_slug}' requires benchmark calibration before submitting candidates",
+        )
+    if op_state.bench_mode == "HALT_FOR_HUMAN":
+        raise ApiError(
+            409,
+            "OP_HALTED",
+            f"Operator '{bucket.op_slug}' is halted for human intervention",
+        )
+
+    if bucket.status != "OPEN":
+        raise ApiError(
+            409,
+            "BUCKET_NOT_OPEN",
+            f"Bucket '{bucket.bucket_key}' is '{bucket.status}' and cannot accept candidates",
+        )
+
+    now = _utcnow()
+    lease = session.scalar(
+        select(BucketLease).where(
+            BucketLease.space_id == space_id,
+            BucketLease.bucket_id == bucket.id,
+        )
+    )
+    if (
+        lease is not None
+        and lease.expires_at > now
+        and not _caller_holds_lease(
+            lease, agent_id=agent_id, user_id=user_id, actor_name=actor_name
+        )
+    ):
+        raise ApiError(
+            409,
+            "LEASE_NOT_HELD",
+            f"Bucket '{bucket.bucket_key}' is actively leased by '{lease.holder_name or lease.holder_agent_id}'",
+        )
+
+    # Enforce active FORCE_HANDOFF directive against stale leases that predated the directive
+    if lease is not None:
+        from app.platform.models import CommanderDirective
+
+        active_handoff = session.scalar(
+            select(CommanderDirective)
+            .where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.op_slug == bucket.op_slug,
+                CommanderDirective.directive_kind == "FORCE_HANDOFF",
+                CommanderDirective.status == "active",
+            )
+            .order_by(CommanderDirective.created_at.desc())
+            .limit(1)
+        )
+        if (
+            active_handoff is not None
+            and active_handoff.created_at is not None
+            and lease.leased_at is not None
+            and lease.leased_at < active_handoff.created_at
+        ):
+            raise ApiError(
+                409,
+                "FORCE_HANDOFF_REQUIRED",
+                (
+                    f"总指挥已对 {bucket.op_slug} 下发强制换班指令（{active_handoff.title}）："
+                    "请先整理 <=10 行精简交接单并调用 wf_release_task 释放租约，再由新会话接力"
+                ),
+            )
+
+    clean_rules = [str(r) for r in (applied_rule_ids or [])]
+
+    if base_rev != op_state.base_rev:
+        stale_run = ExperimentRun(
+            space_id=space_id,
+            op_slug=bucket.op_slug,
+            bucket_id=bucket.id,
+            level=bucket.current_level,
+            base_rev=base_rev,
+            author_user_id=user_id,
+            author_name=actor_name[:80],
+            agent_id=agent_id[:120],
+            hypothesis=hypothesis,
+            strategy_tag=strategy_tag[:80],
+            diff_patch=diff_patch,
+            applied_rule_ids_json=clean_rules,
+            decision="needs_rebase",
+            next_action="needs_rebase",
+            fail_reason=f"Stale base_rev {base_rev} != current {op_state.base_rev}",
+        )
+        session.add(stale_run)
+        session.flush()
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=bucket.op_slug,
+            actor_name=actor_name,
+            kind="run.needs_rebase",
+            severity="warn",
+            summary=(
+                f"{bucket.op_slug} 基线版本已落后"
+                f"（base_rev {base_rev} != {op_state.base_rev}），候选已标记为需要 Rebase"
+            ),
+            payload={
+                "run_id": str(stale_run.id),
+                "submitted_base_rev": base_rev,
+                "expected_base_rev": op_state.base_rev,
+            },
+        )
+        return {
+            "run_id": str(stale_run.id),
+            "op_slug": bucket.op_slug,
+            "decision": "needs_rebase",
+            "next_action": "needs_rebase",
+            "expected_base_rev": op_state.base_rev,
+        }
+
+    norm_tag = strategy_tag.strip().lower()
+    if norm_tag:
+        for entry in bucket.tried_strategies_json or []:
+            if not isinstance(entry, dict):
+                continue
+            if (
+                entry.get("level") == bucket.current_level
+                and str(entry.get("strategy_tag", "")).strip().lower() == norm_tag
+            ):
+                raise ApiError(
+                    409,
+                    "STRATEGY_BLACKLISTED",
+                    (
+                        f"Strategy '{strategy_tag}' was already falsified at "
+                        f"{bucket.current_level} on bucket '{bucket.bucket_key}'"
+                    ),
+                )
+
+    next_rev = _next_snapshot_rev(session, space_id, bucket.op_slug)
+    store = SnapshotStore()
+    archive_path, archive_sha256 = store.save_snapshot(
+        str(space_id),
+        bucket.op_slug,
+        next_rev,
+        tarball_bytes=tarball_bytes,
+        patch_text=diff_patch,
+    )
+    snap = OpSnapshot(
+        space_id=space_id,
+        op_slug=bucket.op_slug,
+        rev=next_rev,
+        parent_rev=base_rev,
+        patch_text=diff_patch,
+        archive_path=archive_path,
+        archive_sha256=archive_sha256,
+        author_user_id=user_id,
+        is_golden=False,
+        summary=(hypothesis or strategy_tag or "Candidate snapshot")[:500],
+    )
+    session.add(snap)
+    session.flush()
+
+    initial_pmu: dict[str, Any] = {}
+    if probe_id is not None or (target_signature or "").strip():
+        initial_pmu["_probe_link"] = {
+            "probe_id": str(probe_id) if probe_id is not None else None,
+            "target_signature": (target_signature or "").strip()[:160],
+        }
+    run = ExperimentRun(
+        space_id=space_id,
+        op_slug=bucket.op_slug,
+        bucket_id=bucket.id,
+        level=bucket.current_level,
+        base_rev=base_rev,
+        snapshot_id=snap.id,
+        author_user_id=user_id,
+        author_name=actor_name[:80],
+        agent_id=agent_id[:120],
+        hypothesis=hypothesis,
+        strategy_tag=strategy_tag[:80],
+        diff_patch=diff_patch,
+        pmu_summary_json=initial_pmu,
+        applied_rule_ids_json=clean_rules,
+        decision="queued_eval",
+        next_action="continue",
+    )
+    session.add(run)
+    session.flush()
+
+    eval_job = EvalJob(
+        space_id=space_id,
+        run_id=run.id,
+        job_kind="eval",
+        status="queued",
+        step="queued",
+        payload_json={
+            "op_slug": bucket.op_slug,
+            "bucket_id": str(bucket.id),
+            "bucket_key": bucket.bucket_key,
+            "size_band": bucket.size_band,
+            "level": bucket.current_level,
+            "base_rev": base_rev,
+            "snapshot_id": str(snap.id),
+            "snapshot_rev": snap.rev,
+            "snapshot_sha256": snap.archive_sha256,
+        },
+    )
+    session.add(eval_job)
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=bucket.op_slug,
+        actor_name=actor_name,
+        kind="run.submitted",
+        severity="info",
+        summary=(
+            f"已提交 {bucket.op_slug} / {bucket.bucket_key}（{bucket.current_level}）"
+            f"候选补丁 rev {snap.rev}，已入队 NPU 评测"
+        ),
+        payload={
+            "run_id": str(run.id),
+            "eval_job_id": str(eval_job.id),
+            "snapshot_id": str(snap.id),
+            "snapshot_rev": snap.rev,
+            "strategy_tag": strategy_tag,
+        },
+    )
+
+    return {
+        "run_id": str(run.id),
+        "op_slug": bucket.op_slug,
+        "eval_job_id": str(eval_job.id),
+        "snapshot_id": str(snap.id),
+        "snapshot_rev": snap.rev,
+        "decision": run.decision,
+        "next_action": run.next_action,
+        "base_rev": base_rev,
+    }
+
+
+def poll_run(session: Session, space_id: UUID, run_id: UUID) -> dict[str, Any]:
+    """Return full run status, eval job metrics/logs, judge submissions, and deterministic next_action."""
+    run = session.scalar(
+        select(ExperimentRun).where(
+            ExperimentRun.space_id == space_id,
+            ExperimentRun.id == run_id,
+        )
+    )
+    if run is None:
+        raise ApiError(404, "RUN_NOT_FOUND", f"Experiment run '{run_id}' was not found")
+
+    op_state = session.scalar(
+        select(OpState).where(
+            OpState.space_id == space_id,
+            OpState.op_slug == run.op_slug,
+        )
+    )
+    eval_job = session.scalar(
+        select(EvalJob)
+        .where(EvalJob.space_id == space_id, EvalJob.run_id == run.id)
+        .order_by(EvalJob.created_at.desc())
+        .limit(1)
+    )
+    submissions = list(
+        session.scalars(
+            select(JudgeSubmission)
+            .where(
+                JudgeSubmission.space_id == space_id,
+                JudgeSubmission.run_id == run.id,
+            )
+            .order_by(JudgeSubmission.created_at.asc())
+        ).all()
+    )
+
+    current_base_rev = op_state.base_rev if op_state is not None else run.base_rev
+    next_action = (
+        run.next_action if run.next_action in _VALID_NEXT_ACTIONS else "continue"
+    )
+    if op_state is not None:
+        if op_state.bench_mode == "CALIBRATE_BENCH":
+            next_action = "calibrate_bench"
+        elif op_state.bench_mode == "HALT_FOR_HUMAN":
+            next_action = "halt"
+        elif run.decision == "needs_rebase" or (
+            run.decision in ("queued_eval", "queued_probe", "queued_main")
+            and run.base_rev != op_state.base_rev
+        ):
+            next_action = "needs_rebase"
+
+    eval_dict = None
+    if eval_job is not None:
+        eval_dict = {
+            "id": str(eval_job.id),
+            "node_id": str(eval_job.node_id) if eval_job.node_id else None,
+            "job_kind": eval_job.job_kind,
+            "status": eval_job.status,
+            "step": eval_job.step,
+            "log_excerpt": eval_job.log_excerpt,
+            "metrics": dict(eval_job.metrics_json or {}),
+            "started_at": eval_job.started_at.isoformat()
+            if eval_job.started_at
+            else None,
+            "finished_at": eval_job.finished_at.isoformat()
+            if eval_job.finished_at
+            else None,
+        }
+
+    submissions_out = [
+        {
+            "id": str(s.id),
+            "action": s.action,
+            "target_kind": s.target_kind,
+            "queue_status": s.queue_status,
+            "submission_id": s.submission_id,
+            "status": s.status,
+            "score": s.score,
+            "est_hid": s.est_hid,
+            "hv": s.hv,
+            "attempt_no": s.attempt_no,
+            "total_attempts": s.total_attempts,
+            "error_message": s.error_message,
+            "reported_at": s.reported_at.isoformat() if s.reported_at else None,
+        }
+        for s in submissions
+    ]
+
+    return {
+        "run_id": str(run.id),
+        "op_slug": run.op_slug,
+        "bucket_id": str(run.bucket_id) if run.bucket_id else None,
+        "level": run.level,
+        "base_rev": run.base_rev,
+        "current_base_rev": current_base_rev,
+        "snapshot_id": str(run.snapshot_id) if run.snapshot_id else None,
+        "decision": run.decision,
+        "next_action": next_action,
+        "fail_reason": run.fail_reason,
+        "local_proxy": run.local_proxy,
+        "guard_passed": run.guard_passed,
+        "accuracy_passed": run.accuracy_passed,
+        "sanitizer_passed": run.sanitizer_passed,
+        "pmu_summary": dict(run.pmu_summary_json or {}),
+        "probe_scores": list(run.probe_scores_json or []),
+        "probe_median_score": run.probe_median_score,
+        "est_hid": run.est_hid,
+        "hv": run.hv,
+        "is_counterexample": run.is_counterexample,
+        "eval_job": eval_dict,
+        "judge_submissions": submissions_out,
+        "created_at": run.created_at.isoformat() if run.created_at else None,
+        "updated_at": run.updated_at.isoformat() if run.updated_at else None,
+    }
+
+
+def report_calibration(
+    session: Session,
+    space_id: UUID,
+    *,
+    op_slug: str,
+    actor_name: str,
+    counterexample_spec: dict[str, Any],
+    verified_rho: float,
+    verified_tau: float | None = None,
+) -> dict[str, Any]:
+    """Unlock ``CALIBRATE_BENCH`` mode once local benchmark achieves verified ``rho >= 0.50``."""
+    if not math.isfinite(verified_rho) or float(verified_rho) < HEALTHY_RHO_THRESHOLD:
+        raise ApiError(
+            422,
+            "CALIBRATION_RHO_TOO_LOW",
+            (
+                f"Benchmark calibration requires verified Spearman rho >= "
+                f"{HEALTHY_RHO_THRESHOLD:.2f}, got {verified_rho}"
+            ),
+        )
+
+    cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+        )
+    )
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+    )
+    if cfg is None or op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    now = _utcnow()
+    op_state.bench_mode = "NORMAL"
+    op_state.corr_rho = float(verified_rho)
+    if verified_tau is not None and math.isfinite(verified_tau):
+        op_state.corr_tau = float(verified_tau)
+    op_state.counterexample_streak = 0
+    op_state.calibration_task_json = None
+    op_state.last_new_signal_at = now
+    op_state.updated_at = now
+
+    profile = dict(cfg.bench_profile_json or {})
+    existing_ces = list(profile.get("counterexamples") or [])
+    existing_ces.append(
+        {
+            **dict(counterexample_spec or {}),
+            "calibrated_by": actor_name,
+            "verified_rho": float(verified_rho),
+            "verified_tau": float(verified_tau) if verified_tau is not None else None,
+            "recorded_at": now.isoformat(),
+        }
+    )
+    profile["counterexamples"] = existing_ces
+    cfg.bench_profile_json = profile
+    cfg.updated_at = now
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=actor_name,
+        kind="bench.calibrated",
+        severity="success",
+        summary=(
+            f"{op_slug} 本地 Bench 校准通过（验证 ρ={verified_rho:.3f}），已恢复 NORMAL 模式"
+        ),
+        payload={
+            "verified_rho": float(verified_rho),
+            "verified_tau": verified_tau,
+            "counterexamples_count": len(existing_ces),
+        },
+    )
+
+    return {
+        "op_slug": op_slug,
+        "bench_mode": op_state.bench_mode,
+        "corr_rho": op_state.corr_rho,
+        "corr_tau": op_state.corr_tau,
+        "counterexamples_count": len(existing_ces),
+    }
+
+
+def update_board_config(
+    session: Session,
+    space_id: UUID,
+    *,
+    board_team_name: str,
+    sync_now: bool = True,
+    actor_name: str = "队长",
+) -> dict[str, Any]:
+    """Persist per-team leaderboard team name and optionally trigger an immediate sync."""
+    ensure_default_ops(session, space_id)
+    clean_name = board_team_name.strip()[:120]
+    configs = list(
+        session.scalars(
+            select(OpConfig)
+            .where(OpConfig.space_id == space_id)
+            .order_by(OpConfig.op_slug.asc())
+        ).all()
+    )
+    now = _utcnow()
+    prev_team = ""
+    for cfg in configs:
+        old_name = (cfg.bench_profile_json or {}).get("board_team_name")
+        if isinstance(old_name, str) and old_name.strip():
+            prev_team = old_name.strip()
+            break
+
+    team_changed = clean_name != prev_team
+    for cfg in configs:
+        profile = dict(cfg.bench_profile_json or {})
+        if clean_name:
+            profile["board_team_name"] = clean_name
+            if team_changed:
+                profile.pop("team_rank", None)
+                profile.pop("team_gap_to_top10", None)
+        else:
+            profile.pop("board_team_name", None)
+            profile.pop("team_rank", None)
+            profile.pop("team_gap_to_top10", None)
+        cfg.bench_profile_json = profile
+        cfg.updated_at = now
+
+    if team_changed:
+        all_states = list(
+            session.scalars(select(OpState).where(OpState.space_id == space_id)).all()
+        )
+        for st in all_states:
+            st.online_rank = None
+            st.main_best_score = 0.0
+            st.updated_at = now
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        actor_name=actor_name,
+        kind="board.team_bound",
+        severity="info",
+        summary=(
+            f"已绑定线上榜单队名：{clean_name}"
+            if clean_name
+            else "已清除线上榜单队名绑定"
+        ),
+        payload={"board_team_name": clean_name or None},
+    )
+
+    sync_result: dict[str, Any] | None = None
+    if sync_now and clean_name:
+        sync_result = sync_board_for_space(
+            session, space_id, actor_name=actor_name, overwrite_scores=True
+        )
+
+    return {
+        "board_team_name": clean_name or None,
+        "sync_result": sync_result,
+    }
+
+
+def update_op_config(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    actor_name: str = "系统",
+    auto_promote_main: bool | None = None,
+    min_gain: float | None = None,
+    large_shape_threshold_ratio: float | None = None,
+    daily_reserve_count: int | None = None,
+    bench_profile_json: dict[str, Any] | None = None,
+    difficulty_weight: int | None = None,
+    problem_id: str | None = None,
+) -> dict[str, Any]:
+    """Update mutable operator configuration knobs and recompute ROI if needed."""
+    cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+        )
+    )
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+    )
+    if cfg is None or op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    changed: dict[str, Any] = {}
+    if auto_promote_main is not None:
+        cfg.auto_promote_main = bool(auto_promote_main)
+        changed["auto_promote_main"] = cfg.auto_promote_main
+    if min_gain is not None:
+        if min_gain < 0.0:
+            raise ApiError(422, "INVALID_CONFIG", "min_gain must be >= 0")
+        cfg.min_gain = float(min_gain)
+        changed["min_gain"] = cfg.min_gain
+    if large_shape_threshold_ratio is not None:
+        if large_shape_threshold_ratio <= 0.0:
+            raise ApiError(
+                422, "INVALID_CONFIG", "large_shape_threshold_ratio must be > 0"
+            )
+        cfg.large_shape_threshold_ratio = float(large_shape_threshold_ratio)
+        changed["large_shape_threshold_ratio"] = cfg.large_shape_threshold_ratio
+    if daily_reserve_count is not None:
+        if daily_reserve_count < 0:
+            raise ApiError(422, "INVALID_CONFIG", "daily_reserve_count must be >= 0")
+        cfg.daily_reserve_count = int(daily_reserve_count)
+        changed["daily_reserve_count"] = cfg.daily_reserve_count
+    if bench_profile_json is not None:
+        cfg.bench_profile_json = dict(bench_profile_json)
+        changed["bench_profile_json"] = True
+    if difficulty_weight is not None:
+        if difficulty_weight < 1:
+            raise ApiError(422, "INVALID_CONFIG", "difficulty_weight must be >= 1")
+        cfg.difficulty_weight = int(difficulty_weight)
+        changed["difficulty_weight"] = cfg.difficulty_weight
+        op_state.estimated_roi = compute_op_roi(
+            main_best_score=op_state.main_best_score,
+            leader_score_clean=op_state.leader_score_clean,
+            target_cutoff=op_state.target_cutoff,
+            difficulty_weight=cfg.difficulty_weight,
+            online_rank=op_state.online_rank,
+        )
+    if problem_id is not None:
+        cfg.problem_id = str(problem_id)
+        changed["problem_id"] = cfg.problem_id
+
+    now = _utcnow()
+    cfg.updated_at = now
+    op_state.updated_at = now
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=actor_name,
+        kind="op.config_updated",
+        severity="info",
+        summary=f"已更新 {op_slug} 算子配置",
+        payload={"changed": changed},
+    )
+
+    if os.getenv("APEX_AUTO_INITIAL_BOARD_SYNC", "1") != "0" and not os.getenv(
+        "PYTEST_CURRENT_TEST"
+    ):
+        try:
+            sync_board_for_space(
+                session, space_id, op_slug=op_slug, actor_name=actor_name
+            )
+        except Exception:
+            pass
+
+    return _serialize_config(cfg)
+
+
+def unlock_rollback(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    actor_name: str = "系统",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Manually clear ``rollback_locked`` (and resume from ``HALT_FOR_HUMAN`` if halted)."""
+    cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+        )
+    )
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+    )
+    if cfg is None or op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    now = _utcnow()
+    cfg.rollback_locked = False
+    cfg.updated_at = now
+    if op_state.bench_mode == "HALT_FOR_HUMAN":
+        op_state.bench_mode = "NORMAL"
+        op_state.halt_report_json = None
+        op_state.no_gain_streak = 0
+        op_state.updated_at = now
+    session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=actor_name,
+        kind="op.rollback_unlocked",
+        severity="info",
+        summary=f"已解除 {op_slug} 回滚保护锁" + (f"（{reason}）" if reason else ""),
+        payload={"reason": reason, "bench_mode": op_state.bench_mode},
+    )
+
+    return {
+        "op_slug": op_slug,
+        "rollback_locked": False,
+        "bench_mode": op_state.bench_mode,
+    }
+
+
+def create_baseline_snapshot(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    user_id: UUID | None = None,
+    actor_name: str = "系统",
+    tarball_bytes: bytes,
+    summary: str = "Baseline golden snapshot",
+    mark_golden: bool = True,
+    main_best_score: float | None = None,
+    main_best_hv: float | None = None,
+) -> dict[str, Any]:
+    """Persist a snapshot tarball and, when ``mark_golden=True``, advance ``base_rev`` + ``best_snapshot_id``."""
+    cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+        )
+    )
+    op_state = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+        .with_for_update()
+    )
+    if cfg is None or op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
+
+    is_golden = bool(mark_golden)
+    next_rev = _next_snapshot_rev(session, space_id, op_slug)
+    store = SnapshotStore()
+    archive_path, archive_sha256 = store.save_snapshot(
+        str(space_id),
+        op_slug,
+        next_rev,
+        tarball_bytes=tarball_bytes,
+    )
+    snap = OpSnapshot(
+        space_id=space_id,
+        op_slug=op_slug,
+        rev=next_rev,
+        parent_rev=op_state.base_rev,
+        patch_text="",
+        archive_path=archive_path,
+        archive_sha256=archive_sha256,
+        author_user_id=user_id,
+        is_golden=is_golden,
+        summary=(summary or "Baseline golden snapshot")[:500],
+    )
+    session.add(snap)
+    session.flush()
+
+    now = _utcnow()
+    if is_golden:
+        op_state.base_rev = snap.rev
+        op_state.best_snapshot_id = snap.id
+        if main_best_score is not None:
+            op_state.main_best_score = float(main_best_score)
+        if main_best_hv is not None:
+            op_state.main_best_hv = float(main_best_hv)
+        op_state.estimated_roi = compute_op_roi(
+            main_best_score=op_state.main_best_score,
+            leader_score_clean=op_state.leader_score_clean,
+            target_cutoff=op_state.target_cutoff,
+            difficulty_weight=cfg.difficulty_weight,
+            online_rank=op_state.online_rank,
+        )
+        op_state.last_new_signal_at = now
+        op_state.updated_at = now
+        session.flush()
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=actor_name,
+        kind="snapshot.baseline_created",
+        severity="success" if is_golden else "info",
+        summary=(
+            f"已上传 {op_slug} 金基线快照 rev {next_rev}"
+            if is_golden
+            else f"已上传 {op_slug} 快照 rev {next_rev}"
+        ),
+        payload={
+            "snapshot_id": str(snap.id),
+            "rev": next_rev,
+            "sha256": archive_sha256,
+            "is_golden": is_golden,
+        },
+    )
+
+    return {
+        "snapshot_id": str(snap.id),
+        "op_slug": op_slug,
+        "rev": next_rev,
+        "base_rev": op_state.base_rev,
+        "is_golden": is_golden,
+        "sha256": archive_sha256,
+        "download_path": _snapshot_download_path(snap.id),
+    }
+
+
+def escalate_bucket_on_failure(
+    session: Session,
+    space_id: UUID,
+    bucket: OpBucket | None,
+    op_state: OpState,
+    *,
+    strategy_tag: str,
+    fail_reason: str,
+) -> str:
+    """Enforce the 4 deterministic anti-loop rules: blacklist, L1->L4 escalation, saturation, and HALT_FOR_HUMAN."""
+    now = _utcnow()
+    next_action = "continue"
+
+    if bucket is not None:
+        tried = list(bucket.tried_strategies_json or [])
+        tried.append(
+            {
+                "level": bucket.current_level,
+                "strategy_tag": strategy_tag,
+                "fail_reason": (fail_reason or "")[:300],
+                "at": now.isoformat(),
+            }
+        )
+        bucket.tried_strategies_json = tried
+        bucket.fail_streak = int(bucket.fail_streak) + 1
+
+        if bucket.fail_streak >= 2:
+            try:
+                cur_idx = LEVEL_ORDER.index(bucket.current_level)
+            except ValueError:
+                cur_idx = 0
+            if cur_idx < len(LEVEL_ORDER) - 1:
+                prev_level = bucket.current_level
+                bucket.current_level = LEVEL_ORDER[cur_idx + 1]
+                bucket.fail_streak = 0
+                next_action = "escalate_arch"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=op_state.op_slug,
+                    actor_name="系统",
+                    kind="bucket.level_escalated",
+                    severity="warn",
+                    summary=(
+                        f"{op_state.op_slug} / {bucket.bucket_key} 连续 2 次未达标，"
+                        f"已自动升档 {prev_level} → {bucket.current_level}"
+                    ),
+                    payload={
+                        "bucket_key": bucket.bucket_key,
+                        "from_level": prev_level,
+                        "to_level": bucket.current_level,
+                    },
+                )
+            else:
+                bucket.status = "SATURATED"
+                next_action = "switch_bucket"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=op_state.op_slug,
+                    actor_name="系统",
+                    kind="bucket.saturated",
+                    severity="warn",
+                    summary=(
+                        f"{op_state.op_slug} / {bucket.bucket_key} 在 L4 仍未突破，已标记为 SATURATED"
+                    ),
+                    payload={"bucket_key": bucket.bucket_key},
+                )
+        bucket.updated_at = now
+
+    all_buckets = list(
+        session.scalars(
+            select(OpBucket).where(
+                OpBucket.space_id == space_id,
+                OpBucket.op_slug == op_state.op_slug,
+            )
+        ).all()
+    )
+    open_buckets = [b for b in all_buckets if b.status == "OPEN"]
+    if (all_buckets and not open_buckets) or op_state.no_gain_streak >= 3:
+        reason = (
+            "no_open_buckets"
+            if (all_buckets and not open_buckets)
+            else "no_gain_streak_reached"
+        )
+        reason_zh = (
+            "已无 OPEN 桶位" if reason == "no_open_buckets" else "连续无收益次数达上限"
+        )
+        op_state.bench_mode = "HALT_FOR_HUMAN"
+        op_state.halt_report_json = _build_halt_report(
+            op_state, all_buckets, reason=reason
+        )
+        op_state.updated_at = now
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=op_state.op_slug,
+            actor_name="系统",
+            kind="op.halted",
+            severity="warn",
+            summary=f"{op_state.op_slug} 已进入 HALT_FOR_HUMAN 停机状态（{reason_zh}）",
+            payload={
+                "reason": reason,
+                "no_gain_streak": op_state.no_gain_streak,
+                "open_buckets": len(open_buckets),
+            },
+        )
+        session.flush()
+        return "halt"
+
+    session.flush()
+    return next_action

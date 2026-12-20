@@ -2,6 +2,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -79,10 +80,63 @@ class AgentCredential(Base):
     space_id: Mapped[UUID]
     team_id: Mapped[UUID]
     label: Mapped[str | None] = mapped_column(String(80))
+    owner_user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     scopes: Mapped[list[str]] = mapped_column(ARRAY(String(48)))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_client_ip: Mapped[str | None] = mapped_column(String(64))
+    last_user_agent: Mapped[str | None] = mapped_column(String(200))
+    last_endpoint: Mapped[str | None] = mapped_column(String(120))
+    request_count: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, server_default=text("0")
+    )
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class UserMembership(Base):
+    __tablename__ = "user_memberships"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["space_id", "team_id"],
+            ["memberships.space_id", "memberships.team_id"],
+            name="fk_user_memberships_team",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "role IN ('reader', 'contributor', 'maintainer')",
+            name="ck_user_memberships_role",
+        ),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    space_id: Mapped[UUID] = mapped_column(primary_key=True)
+    team_id: Mapped[UUID] = mapped_column(primary_key=True)
+    role: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default=text("'contributor'")
+    )
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    __table_args__ = (Index("ix_user_sessions_user_id", "user_id"),)
+
+    id: Mapped[UUID] = uuid_primary_key()
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    active_space_id: Mapped[UUID | None]
+    active_team_id: Mapped[UUID | None]
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_client_ip: Mapped[str | None] = mapped_column(String(64))
+    last_user_agent: Mapped[str | None] = mapped_column(String(200))
     created_at: Mapped[datetime] = created_timestamp()
 
 

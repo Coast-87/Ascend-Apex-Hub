@@ -303,6 +303,106 @@ def process_one(
     return True
 
 
+BOARD_SYNC_INTERVAL_SEC = 150.0
+SKILL_EVOLVE_INTERVAL_SEC = 60.0
+COMMANDER_SCAN_INTERVAL_SEC = 60.0
+
+
+def run_platform_maintenance(
+    engine,
+    *,
+    sync_board: bool = False,
+    evolve_skills_flag: bool = True,
+    scan_commander: bool = False,
+) -> dict:
+    """Run deterministic platform maintenance across all spaces.
+
+    Reaps expired bucket leases, reaps offline NPU nodes, reaps stale judge
+    submissions, optionally evolves skills, synchronizes leaderboard metrics,
+    and runs anomaly/commander ticket scans.
+    """
+    from app.platform import commander, compute, judge, probes, skill_engine, workflow
+
+    summary: dict[str, int] = {
+        "spaces": 0,
+        "expired_leases_reaped": 0,
+        "offline_nodes_reaped": 0,
+        "stale_submissions_reaped": 0,
+        "expired_probes_reaped": 0,
+        "skills_evolved": 0,
+        "boards_synced": 0,
+        "commander_tickets_opened": 0,
+        "commander_tickets_executed": 0,
+    }
+    with Session(engine) as session:
+        space_ids = list(session.scalars(select(Space.id)).all())
+
+    summary["spaces"] = len(space_ids)
+    for space_id in space_ids:
+        try:
+            with Session(engine) as session, session.begin():
+                reap_leases_fn = getattr(workflow, "reap_expired_leases", None)
+                if callable(reap_leases_fn):
+                    reaped = reap_leases_fn(session, space_id)
+                    if isinstance(reaped, int):
+                        summary["expired_leases_reaped"] += reaped
+
+                reap_nodes_fn = getattr(compute, "reap_offline_nodes", None) or getattr(
+                    compute, "reap_stale_nodes", None
+                )
+                if callable(reap_nodes_fn):
+                    offline = reap_nodes_fn(session, space_id)
+                    if isinstance(offline, int):
+                        summary["offline_nodes_reaped"] += offline
+
+                reap_judge_fn = getattr(judge, "reap_stale_judge_submissions", None)
+                if callable(reap_judge_fn):
+                    stale_subs = reap_judge_fn(session, space_id)
+                    if isinstance(stale_subs, int):
+                        summary["stale_submissions_reaped"] += stale_subs
+                    elif isinstance(stale_subs, dict):
+                        summary["stale_submissions_reaped"] += int(
+                            stale_subs.get("requeued_submissions", 0)
+                        )
+
+                reap_probes_fn = getattr(probes, "reap_expired_probes", None)
+                if callable(reap_probes_fn):
+                    reaped_p = reap_probes_fn(session, space_id)
+                    if isinstance(reaped_p, int):
+                        summary["expired_probes_reaped"] += reaped_p
+
+                if evolve_skills_flag:
+                    evolve_fn = getattr(skill_engine, "evolve_skills", None)
+                    if callable(evolve_fn):
+                        res = evolve_fn(session, space_id)
+                        if res:
+                            summary["skills_evolved"] += 1
+
+                if sync_board:
+                    sync_fn = getattr(workflow, "sync_board_for_space", None)
+                    if callable(sync_fn):
+                        sync_fn(session, space_id)
+                        summary["boards_synced"] += 1
+        except Exception:
+            logger.exception("Platform maintenance failed for space %s", space_id)
+
+        # Isolate commander anomaly scan + LLM calls outside deterministic maintenance transaction
+        if scan_commander:
+            try:
+                with Session(engine, expire_on_commit=False) as cmd_session:
+                    cmd_res = commander.run_commander_maintenance(cmd_session, space_id)
+                    summary["commander_tickets_opened"] += int(
+                        cmd_res.get("tickets_opened", 0)
+                    )
+                    summary["commander_tickets_executed"] += int(
+                        cmd_res.get("tickets_executed", 0)
+                    )
+            except Exception:
+                logger.exception("Commander maintenance failed for space %s", space_id)
+
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Process durable knowledge governance jobs"
@@ -321,6 +421,9 @@ def main() -> None:
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     engine = create_database_engine()
+    last_board_sync: float | None = None
+    last_skill_evolve: float | None = None
+    last_commander_scan: float | None = None
     try:
         while True:
             processed = process_one(
@@ -328,6 +431,34 @@ def main() -> None:
                 publish=args.publish,
                 auto_verify_evidence=args.auto_verify_evidence,
             )
+            now = time.monotonic()
+            should_sync_board = (
+                args.once
+                or last_board_sync is None
+                or (now - last_board_sync) >= BOARD_SYNC_INTERVAL_SEC
+            )
+            should_evolve_skills = (
+                args.once
+                or last_skill_evolve is None
+                or (now - last_skill_evolve) >= SKILL_EVOLVE_INTERVAL_SEC
+            )
+            should_scan_commander = (
+                args.once
+                or last_commander_scan is None
+                or (now - last_commander_scan) >= COMMANDER_SCAN_INTERVAL_SEC
+            )
+            run_platform_maintenance(
+                engine,
+                sync_board=should_sync_board,
+                evolve_skills_flag=should_evolve_skills,
+                scan_commander=should_scan_commander,
+            )
+            if should_sync_board:
+                last_board_sync = now
+            if should_evolve_skills:
+                last_skill_evolve = now
+            if should_scan_commander:
+                last_commander_scan = now
             if args.once:
                 return
             if not processed:

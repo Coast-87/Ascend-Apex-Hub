@@ -1,884 +1,1424 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
-  <title>工作台 · Ascend Apex Hub</title>
-  <link rel="stylesheet" href="/manage/assets/dashboard.css?v=15">
-  <link rel="stylesheet" href="/manage/assets/flow.css?v=15">
-  <script type="module" src="/manage/assets/dashboard.js?v=15"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f6fa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#090a0e" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <title>Ascend Apex 战队工作台</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=2">
+  <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
+  <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
+  <link rel="stylesheet" href="/manage/assets/platform.css?v=19">
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=4">
+  <script type="module" src="/manage/assets/platform.js?v=27"></script>
 </head>
 <body>
-  <div class="ambient-bg" aria-hidden="true">
-    <div class="ambient-orb ambient-orb-teal"></div>
-    <div class="ambient-orb ambient-orb-indigo"></div>
-  </div>
-  <a class="skip-link" href="#main">跳到主要内容</a>
-
-  <header class="topbar">
-    <div class="shell topbar-inner">
+  <div class="app-shell">
+    <!-- Topbar -->
+    <header class="topbar">
       <div class="topbar-left">
-        <a class="brand" href="/" title="返回首页">
-          <span class="apex-mark" aria-hidden="true"></span>
-          <span class="brand-text">Ascend Apex Hub</span>
-        </a>
-        <button class="space-pill" id="connection-button" type="button" aria-haspopup="dialog" data-connected="false">
-          <span class="space-pill-dot" aria-hidden="true"></span>
-          <span id="space-label">加载工作区...</span>
-          <span class="space-pill-count" id="space-count-badge" hidden></span>
-        </button>
+        <span class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <img src="/manage/assets/apex-icon-64.png?v=2" alt="" width="30" height="30">
+          </span>
+          <span>Ascend Apex</span>
+        </span>
+        <span class="topbar-sep" aria-hidden="true">/</span>
+        <span class="team-name-static" id="team-name-static">加载中...</span>
+        <select class="team-switcher" id="team-switcher" aria-label="切换战队" hidden></select>
       </div>
 
-      <nav class="view-tabs" aria-label="主视图切换" role="tablist">
-        <button class="view-tab" type="button" role="tab" id="tab-overview" data-view="overview" aria-selected="true" aria-controls="view-overview">概览</button>
-        <button class="view-tab" type="button" role="tab" id="tab-proposals" data-view="proposals" aria-selected="false" aria-controls="view-proposals">审批中心 <span class="tab-badge tab-badge-warn" id="proposals-tab-badge" hidden>0</span></button>
-        <button class="view-tab" type="button" role="tab" id="tab-knowledge" data-view="knowledge" aria-selected="false" aria-controls="view-knowledge">知识库</button>
-        <button class="view-tab" type="button" role="tab" id="tab-members" data-view="members" aria-selected="false" aria-controls="view-members">成员与连接 <span class="tab-badge" id="members-tab-badge" hidden>0</span></button>
-        <button class="view-tab" type="button" role="tab" id="tab-families" data-view="families" aria-selected="false" aria-controls="view-families">算子族与版本</button>
-        <button class="view-tab" type="button" role="tab" id="tab-teams" data-view="teams" aria-selected="false" aria-controls="view-teams" hidden>多团队 <span class="tab-badge" id="teams-tab-badge" hidden>0</span></button>
+      <nav class="topbar-tabs" role="tablist" aria-label="工作台主导航">
+        <button class="nav-tab is-active" id="tab-btn-progress" role="tab" aria-selected="true" data-tab="progress" type="button">冲榜进度</button>
+        <button class="nav-tab" id="tab-btn-compute" role="tab" aria-selected="false" data-tab="compute" type="button">算力与提测</button>
+        <button class="nav-tab" id="tab-btn-commander" role="tab" aria-selected="false" data-tab="commander" type="button">总指挥与探针</button>
+        <button class="nav-tab" id="tab-btn-team" role="tab" aria-selected="false" data-tab="team" type="button">战队与知识库</button>
       </nav>
 
       <div class="topbar-right">
-        <time class="refreshed-time" id="refreshed-at" hidden>等待同步</time>
-
-        <button class="icon-button" id="refresh-button" type="button" title="刷新数据" aria-label="刷新数据">
-          <span class="refresh-icon" aria-hidden="true"></span>
+        <button class="btn btn-primary" id="btn-open-onboard" type="button">+ 接入节点 / Agent</button>
+        <button class="icon-btn" id="theme-toggle" type="button" title="切换深色 / 浅色主题" aria-label="切换主题">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
         </button>
-
-        <button class="icon-button" id="theme-toggle" type="button" title="切换浅色 / 深色主题" aria-label="切换明暗主题" aria-pressed="true">
-          <span class="theme-icon" aria-hidden="true"></span>
-        </button>
-
-        <button class="user-pill" id="user-pill" type="button" hidden aria-haspopup="dialog" title="账号设置、切换团队与退出登录">
-          <span class="user-pill-avatar" id="user-pill-avatar">A</span>
-          <span class="user-pill-name" id="user-pill-name">未登录</span>
-        </button>
+        <div class="user-chip">
+          <span class="user-avatar" id="user-avatar">--</span>
+          <span class="user-name" id="user-name">--</span>
+          <span class="badge badge-neutral" id="user-role-badge">队员</span>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="btn-logout" type="button">退出</button>
       </div>
-    </div>
-  </header>
+    </header>
 
-  <main class="shell dashboard" id="main">
-    <p class="notice" id="page-message" role="status" hidden></p>
-
-    <!-- VIEW 1: CLEAN WORKSPACE OVERVIEW & LIVE CONNECTIONS -->
-    <div class="view-panel" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
-      <section class="ws-header">
-        <div>
-          <h1 class="ws-greeting" id="ws-greeting">运行概览</h1>
-          <p class="ws-context" id="ws-context">正在同步当前团队空间...</p>
-        </div>
-        <div class="ws-header-actions">
-          <button class="button button-ghost" id="ws-my-token-btn" type="button">+ 生成 API Token</button>
-          <button class="button button-glow" id="ws-add-account-btn" type="button" hidden>+ 添加成员账号</button>
-        </div>
-      </section>
-
-      <section class="ws-stats-grid" aria-label="工作区关键指标">
-        <button class="ws-stat-card ws-stat-card-live" type="button" id="ws-jump-connections">
-          <span class="ws-stat-label">在线连接</span>
-          <strong class="ws-stat-value" id="ws-stat-online">—</strong>
-          <span class="ws-stat-sub" id="ws-stat-online-sub">正在检测网页与 Agent 连接</span>
-        </button>
-        <button class="ws-stat-card" type="button" data-jump-view="proposals">
-          <span class="ws-stat-label">待我审批</span>
-          <strong class="ws-stat-value" id="ws-stat-pending">—</strong>
-          <span class="ws-stat-sub" id="ws-stat-pending-sub">提案与待核验证据</span>
-        </button>
-        <button class="ws-stat-card" type="button" data-jump-view="knowledge">
-          <span class="ws-stat-label">知识库版本</span>
-          <strong class="ws-stat-value" id="ws-stat-release">—</strong>
-          <span class="ws-stat-sub" id="ws-stat-release-sub">点击浏览已发布知识</span>
-        </button>
-        <button class="ws-stat-card" type="button" data-jump-view="members">
-          <span class="ws-stat-label">成员与 Token</span>
-          <strong class="ws-stat-value" id="ws-stat-accounts">—</strong>
-          <span class="ws-stat-sub" id="ws-stat-tokens">活跃凭据统计</span>
-        </button>
-      </section>
-
-      <!-- LIVE CONNECTIONS PANEL: WHO IS CONNECTED RIGHT NOW -->
-      <section class="panel ws-card conn-panel" id="ws-connections-panel" aria-labelledby="conn-panel-title">
-        <div class="conn-panel-head">
-          <div>
-            <h2 id="conn-panel-title">谁正连着我 · 实时连接监控</h2>
-            <p class="panel-lead" id="conn-panel-subtitle">展示当前团队所有网页登录会话及 Skill / MCP / NPU 的 API Token 连接状态。</p>
-          </div>
-          <div class="filter-bar" id="conn-filter-pills" role="group" aria-label="按连接状态筛选">
-            <button type="button" class="filter-pill" data-conn-filter="" aria-pressed="true">全部</button>
-            <button type="button" class="filter-pill" data-conn-filter="online" aria-pressed="false">在线</button>
-            <button type="button" class="filter-pill" data-conn-filter="token" aria-pressed="false">Agent / Skill</button>
-            <button type="button" class="filter-pill" data-conn-filter="web" aria-pressed="false">网页登录</button>
-          </div>
-        </div>
-        <div class="conn-list" id="ws-connections-list"></div>
-        <p class="ws-card-empty" id="ws-connections-empty" hidden>暂无活跃连接记录。成员登录网页或用 Token 调用 API 后会立即显示在这里。</p>
-      </section>
-
-      <div class="ws-bottom-grid">
-        <section class="panel ws-card">
-          <div class="ws-card-head">
-            <h2>最近提案与审批</h2>
-            <button class="inline-action" type="button" data-jump-view="proposals">进入审批中心 →</button>
-          </div>
-          <ul class="ws-recent-list" id="ws-recent-list" hidden></ul>
-          <p class="ws-card-empty" id="ws-recent-empty">当前没有待处理提案，知识库运行正常。</p>
-        </section>
-
-        <section class="panel ws-card">
-          <div class="ws-card-head">
-            <h2>接入本地 Skill / NPU</h2>
-          </div>
-          <p class="ws-connect-note">在 NPU 容器或本地终端配置下方地址与 <code>apx_...</code> Token 即可接入，连上后会立刻出现在上方连接列表。</p>
-          <div class="ws-endpoint-row">
-            <span>服务地址</span>
-            <code id="ws-origin-code">...</code>
-          </div>
-          <div class="ws-card-actions">
-            <button class="button button-glow button-sm" id="ws-card-token-btn" type="button">签发我的 Token</button>
-            <button class="button button-ghost button-sm" id="ws-copy-env-btn" type="button">复制接入命令</button>
-          </div>
-        </section>
-      </div>
-    </div>
-
-    <!-- VIEW 2: APPROVAL CENTER (ONE-STOP APPROVAL + HISTORY + COLLAPSED TELEMETRY) -->
-    <div class="view-panel" id="view-proposals" role="tabpanel" aria-labelledby="tab-proposals" hidden>
-      <div class="team-switcher-strip" id="overview-team-switcher" hidden aria-label="快速切换当前聚焦团队"></div>
-
-      <section class="panel approval-guide-bar" aria-label="审批流程说明">
-        <div class="approval-step"><span class="step-num">1</span><span><strong>默认由 Agent 自动审核发布</strong>（后台常驻自动核验合规实测与冲突）</span></div>
-        <span class="step-arrow" aria-hidden="true">→</span>
-        <div class="approval-step"><span class="step-num">2</span><span>仅冲突 / 算子族 / 存疑提案会留到下方待办</span></div>
-        <span class="step-arrow" aria-hidden="true">→</span>
-        <div class="approval-step"><span class="step-num">3</span><span>维护者随时可手动 <strong>直接通过 / 拒绝 / 强制发布</strong></span></div>
-      </section>
-
-      <section class="panel approval-inbox-panel" id="approval-inbox-panel" aria-labelledby="approval-inbox-title">
-        <div class="subview-header">
-          <div>
-            <h2 id="approval-inbox-title">人工接管 / 待办审批</h2>
-            <p class="panel-lead" id="approval-inbox-subtitle">正常合规提案会由 Agent 自动审批入库；当自动审不过或需要你人工干预时，可直接在此手动放行或拒绝。</p>
-          </div>
-          <span class="count-pill" id="approval-inbox-count">0 项待办</span>
-        </div>
-        <div class="approval-card-list" id="approval-inbox-list"></div>
-        <div class="empty-state empty-state-calm" id="approval-inbox-empty">
-          <p>太清爽了！当前没有待审批的提案。</p>
-        </div>
-      </section>
-
-      <section class="panel subview-panel maintainer-panel" id="maintainer-evidence-panel" hidden>
-        <div class="subview-header">
-          <div>
-            <h2>实测证据核验</h2>
-            <p class="panel-lead">核验成员上传的 <code>msprof</code> / 精度实测记录（在上方点「通过并发布」时也会自动核验关联证据）。</p>
-          </div>
-          <span class="count-pill" id="evidence-count">0 条</span>
-        </div>
-        <div class="evidence-grid" id="evidence-list"></div>
-        <div class="empty-state" id="evidence-empty">
-          <p>当前团队暂无实测证据记录。</p>
-        </div>
-      </section>
-
-      <section class="panel candidates-panel" id="candidates" aria-labelledby="candidates-title">
-        <div class="candidate-heading">
-          <div>
-            <h2 id="candidates-title">全部提案记录</h2>
-            <p class="panel-lead" id="candidate-count">连接后查看全部历史提案与处理结果。</p>
-          </div>
-          <form class="lookup-form" id="lookup-form">
-            <label class="visually-hidden" for="proposal-id">提案 UUID</label>
-            <div class="search-field">
-              <span class="search-icon" aria-hidden="true"></span>
-              <input id="proposal-id" type="search" placeholder="按完整 UUID 查找提案..." required autocomplete="off" spellcheck="false" disabled>
-            </div>
-            <button class="button button-ghost button-sm" type="submit" id="lookup-button" disabled>查找</button>
-          </form>
-        </div>
-
-        <div class="filter-bar" id="status-pills" role="group" aria-label="按审批状态筛选">
-          <button type="button" class="filter-pill" data-status="" aria-pressed="true" disabled>全部</button>
-          <button type="button" class="filter-pill" data-status="pending" aria-pressed="false" disabled>待审</button>
-          <button type="button" class="filter-pill" data-status="needs_evidence" aria-pressed="false" disabled>待核验证据</button>
-          <button type="button" class="filter-pill" data-status="disputed" aria-pressed="false" disabled>有冲突</button>
-          <button type="button" class="filter-pill" data-status="accepted" aria-pressed="false" disabled>已通过</button>
-          <button type="button" class="filter-pill" data-status="rejected" aria-pressed="false" disabled>已拒绝</button>
-        </div>
-
-        <p class="lookup-message" id="lookup-message" role="status" hidden></p>
-
-        <div class="records" id="records" hidden>
-          <table>
-            <caption class="visually-hidden">当前团队的最近提案记录</caption>
-            <thead>
-              <tr>
-                <th scope="col">提案内容 / 提交者</th>
-                <th scope="col">状态</th>
-                <th scope="col">说明</th>
-                <th scope="col">提交时间</th>
-              </tr>
-            </thead>
-            <tbody id="proposal-rows"></tbody>
-          </table>
-        </div>
-        <div class="empty-state" id="candidate-empty">
-          <p id="candidate-empty-text">暂无提案记录。</p>
-        </div>
-      </section>
-
-      <details class="advanced-fold" id="advanced-telemetry-fold">
-        <summary class="advanced-fold-summary">展开高级监控：知识流转全景图、发布快照回滚与后台队列</summary>
-        <div class="advanced-fold-body">
-          <section class="panel flow-panel" id="flow" aria-labelledby="flow-title">
-            <div class="flow-header">
-              <div class="flow-title-group">
-                <div class="section-title-row">
-                  <h2 id="flow-title">知识流转全景</h2>
-                  <span class="live-badge" id="flow-live-badge" data-state="idle">
-                    <span class="live-dot" aria-hidden="true"></span>
-                    <span id="flow-live-text">待接入</span>
-                  </span>
+    <!-- Main Workspace -->
+    <main class="workspace-main">
+      <!-- Tab 1: 冲榜进度 -->
+      <section class="tab-panel" id="panel-progress" role="tabpanel" aria-labelledby="tab-btn-progress">
+        <!-- V2 Spatial Titanium × Liquid Glass Bento Hero -->
+        <div class="bento-hero">
+          <!-- Left Anchor: Titanium Rank & Sprint Arc -->
+          <div class="hero-titanium-card">
+            <div class="hero-tit-top">
+              <div>
+                <div class="hero-tit-eyebrow">团队总榜排名 · LIVE</div>
+                <div class="hero-tit-rank-row">
+                  <span class="kpi-value mono num" id="kpi-rank">--</span>
+                  <span class="hero-tit-target">目标 TOP 10</span>
+                </div>
+                <div class="hero-tit-sub">
+                  <span class="mono num" id="kpi-gap">距前10 --</span>
+                  <span class="hero-tit-sep">·</span>
+                  <span>10/10 金基线已锁定</span>
                 </div>
               </div>
-              <div class="flow-tools">
-                <div class="probe-group" aria-label="服务健康探针">
-                  <span class="probe-chip" id="api-status" data-state="neutral" title="API 存活探针 /health/live">
-                    <span class="probe-dot" aria-hidden="true"></span>
-                    <span class="probe-name">API</span>
-                    <span class="probe-value">检测中</span>
-                  </span>
-                  <span class="probe-chip" id="database-status" data-state="neutral" title="数据库就绪探针 /health/ready">
-                    <span class="probe-dot" aria-hidden="true"></span>
-                    <span class="probe-name">DB</span>
-                    <span class="probe-value">检测中</span>
-                  </span>
+              <div class="hero-arc-wrap" aria-hidden="true">
+                <svg viewBox="0 0 120 120" class="hero-arc-svg">
+                  <defs>
+                    <linearGradient id="heroArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stop-color="#38bdf8"/>
+                      <stop offset="55%" stop-color="#0a84ff"/>
+                      <stop offset="100%" stop-color="#8b5cf6"/>
+                    </linearGradient>
+                  </defs>
+                  <circle cx="60" cy="60" r="46" class="hero-arc-track" stroke-dasharray="216 290" stroke-dashoffset="0"/>
+                  <circle cx="60" cy="60" r="46" class="hero-arc-fill" id="hero-rank-arc" stroke="url(#heroArcGrad)" stroke-dasharray="216 290" stroke-dashoffset="72"/>
+                </svg>
+                <div class="hero-arc-center">
+                  <span class="hero-arc-pct mono num" id="hero-rank-pct">--</span>
+                  <span class="hero-arc-lbl">冲刺度</span>
                 </div>
-                <ul class="flow-legend" aria-label="连线说明">
-                  <li><span class="legend-main" aria-hidden="true"></span>主流程</li>
-                  <li><span class="legend-loop" aria-hidden="true"></span>复验与回流</li>
-                </ul>
-                <button class="button button-ghost button-sm" id="flow-motion-toggle" type="button" aria-pressed="true">运转动效</button>
               </div>
             </div>
+            <div class="hero-spark-wrap">
+              <svg viewBox="0 0 420 56" preserveAspectRatio="none" class="hero-spark-svg" id="hero-score-spark" aria-hidden="true">
+                <defs>
+                  <linearGradient id="sparkAreaGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                    <stop offset="0%" stop-color="#0a84ff" stop-opacity="0.38"/>
+                    <stop offset="100%" stop-color="#0a84ff" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path id="hero-spark-area" fill="url(#sparkAreaGrad)" d="M0,56 L420,56 Z"/>
+                <path id="hero-spark-line" fill="none" stroke="#64d2ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M0,40 L420,40"/>
+              </svg>
+              <div class="hero-tit-foot">
+                <span class="hero-live-agents"><span class="dot dot-cobalt" aria-hidden="true"></span>在线 Agent <strong class="mono num" id="kpi-agents">0</strong> <span id="kpi-agents-sub">活跃认领中</span></span>
+                <button class="btn btn-ghost btn-xs hero-bind-btn" id="btn-kpi-board-action" type="button" hidden>绑定队名</button>
+              </div>
+            </div>
+          </div>
 
-            <div class="flow-map" id="flow-map" data-motion="on">
-              <canvas id="flow-lines" aria-hidden="true"></canvas>
-              <canvas id="flow-motion" aria-hidden="true"></canvas>
-              <div class="flow-zones" id="flow-zones">
-                <div class="flow-zone flow-zone-client" aria-label="本地客户端域">
-                  <span class="zone-label">本地客户端</span>
-                  <div class="zone-grid zone-grid-client" id="flow-nodes-client"></div>
-                </div>
-                <div class="flow-zone flow-zone-hub" aria-label="Hub 治理中枢域">
-                  <span class="zone-label">Hub 治理中枢</span>
-                  <div class="zone-grid zone-grid-hub" id="flow-nodes-hub"></div>
+          <!-- Right 2x2 Liquid Glass Bento Grid -->
+          <div class="hero-bento-grid">
+            <!-- Tile 1: 910B Silicon Die Thermal Matrix -->
+            <div class="kpi-card bento-tile bento-die-tile">
+              <div class="kpi-label">
+                <span>910B 芯片热力 Die 阵列</span>
+                <span class="dot dot-emerald" id="kpi-npu-dot" aria-hidden="true"></span>
+              </div>
+              <div class="bento-die-body">
+                <div class="npu-die-grid" id="kpi-npu-die-strip" aria-hidden="true"></div>
+                <div class="bento-die-meta">
+                  <span class="kpi-value mono num" id="kpi-npu">0 / 0</span>
+                  <span class="kpi-sub" id="kpi-npu-sub">在线 / 总计</span>
                 </div>
               </div>
             </div>
 
-            <div class="flow-detail" id="flow-detail" aria-live="polite" tabindex="-1">
-              <div class="flow-detail-primary">
-                <div class="flow-detail-head">
-                  <h3 id="flow-detail-title">团队知识库</h3>
-                  <span class="flow-detail-pill" id="flow-detail-status">连接后查看知识库</span>
-                </div>
-                <p id="flow-detail-description"></p>
+            <!-- Tile 2: Main Auto-Promote Quota Ring -->
+            <div class="kpi-card bento-tile">
+              <div class="kpi-label">
+                <span>主号自动晋升盾</span>
+                <span class="dot dot-muted" id="kpi-quota-dot" aria-hidden="true"></span>
               </div>
-              <div class="flow-detail-meta">
-                <p id="flow-detail-route"></p>
-                <div class="flow-detail-actions">
-                  <a class="inline-action" id="flow-detail-link" hidden></a>
-                  <button class="button button-ghost button-sm" id="flow-detail-back" type="button">返回节点</button>
+              <div class="bento-ring-row">
+                <div class="bento-mini-ring" aria-hidden="true">
+                  <svg viewBox="0 0 56 56">
+                    <circle cx="28" cy="28" r="22" class="bento-ring-track"/>
+                    <circle cx="28" cy="28" r="22" class="bento-ring-arc" id="hero-quota-arc" stroke-dasharray="138.2" stroke-dashoffset="138.2"/>
+                  </svg>
+                  <span class="bento-ring-icon">🛡</span>
+                </div>
+                <div class="bento-ring-meta">
+                  <span class="kpi-value mono num" id="kpi-quota">0 / 50</span>
+                  <span class="kpi-sub mono num" id="kpi-quota-sub">剩余 50 · 6条件就绪</span>
                 </div>
               </div>
             </div>
-          </section>
 
-          <div class="telemetry-grid-2">
-            <section class="panel release-panel" id="release-panel" aria-labelledby="release-title">
-              <div class="panel-heading">
-                <div>
-                  <h2 id="release-title">当前发布快照</h2>
-                  <p id="release-caption"></p>
-                </div>
-                <span class="release-signature" id="release-signature" data-signed="false">未连接</span>
+            <!-- Tile 3: Skill Hot-Update Core -->
+            <div class="kpi-card bento-tile">
+              <div class="kpi-label">
+                <span>Skill 热更新核心</span>
+                <span class="dot dot-emerald" id="kpi-skill-dot" aria-hidden="true"></span>
               </div>
-
-              <div class="release-hero">
-                <div class="release-number" id="release-number">—</div>
-                <span class="release-parent" id="release-parent" hidden></span>
-              </div>
-
-              <dl class="release-metrics">
-                <div>
-                  <dt>知识条目</dt>
-                  <dd id="release-entries">—</dd>
+              <div class="bento-skill-row">
+                <div class="skill-prism-badge" aria-hidden="true">
+                  <span></span>
                 </div>
-                <div>
-                  <dt>撤销序号</dt>
-                  <dd id="release-epoch">—</dd>
-                </div>
-                <div>
-                  <dt>算子族</dt>
-                  <dd id="release-families">—</dd>
-                </div>
-              </dl>
-
-              <div class="hash-strip">
-                <span class="hash-label">MANIFEST</span>
-                <code class="hash-value" id="release-hash">—</code>
-                <button class="copy-chip" id="copy-hash-button" type="button" hidden>复制</button>
-                <button class="copy-chip copy-chip-danger" id="rollback-button" type="button" hidden>版本回滚</button>
-              </div>
-            </section>
-
-            <section class="panel queue-panel" id="queue-panel" aria-labelledby="queue-title">
-              <div class="panel-heading">
-                <div>
-                  <h2 id="queue-title">后台治理队列</h2>
-                  <p id="queue-description">连接后显示当前团队任务。</p>
-                </div>
-                <div class="queue-total">
-                  <strong id="queue-total">—</strong>
-                  <span>总任务</span>
+                <div class="bento-ring-meta">
+                  <div class="kpi-value-row">
+                    <span class="kpi-value mono num" id="kpi-skill-ver">v0</span>
+                    <span class="badge badge-neutral" id="kpi-skill-status">未发布</span>
+                  </div>
+                  <span class="kpi-sub">Ed25519 已签名 · 主战包 v2.5.1</span>
                 </div>
               </div>
+            </div>
 
-              <div class="segmented-bar" id="queue-segmented-bar" aria-hidden="true">
-                <span class="seg seg-completed" data-seg="completed"></span>
-                <span class="seg seg-running" data-seg="running"></span>
-                <span class="seg seg-pending" data-seg="pending"></span>
-                <span class="seg seg-dead" data-seg="dead"></span>
+            <!-- Tile 4: Apple Intelligence Commander Pulse -->
+            <div class="kpi-card bento-tile bento-ai-card">
+              <div class="kpi-label">
+                <span>AI 总指挥神经中枢</span>
+                <span class="ai-live-chip"><i class="ai-pulse-dot"></i>在线</span>
               </div>
-
-              <div class="queue-grid">
-                <div class="queue-stat" data-job="pending">
-                  <span class="stat-label"><i class="dot dot-pending"></i>待处理</span>
-                  <output aria-live="off">—</output>
+              <div class="bento-ai-body">
+                <div class="ai-waveform" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
                 </div>
-                <div class="queue-stat" data-job="running">
-                  <span class="stat-label"><i class="dot dot-running"></i>执行中</span>
-                  <output aria-live="off">—</output>
-                </div>
-                <div class="queue-stat" data-job="completed">
-                  <span class="stat-label"><i class="dot dot-completed"></i>已结束</span>
-                  <output aria-live="off">—</output>
-                </div>
-                <div class="queue-stat" data-job="dead">
-                  <span class="stat-label"><i class="dot dot-dead"></i>失败</span>
-                  <output aria-live="off">—</output>
+                <div class="bento-ring-meta">
+                  <span class="bento-ai-title">6.3Astra</span>
+                  <span class="kpi-sub">SSE 流式 · 240s · 审核门禁</span>
                 </div>
               </div>
-            </section>
+            </div>
           </div>
         </div>
-      </details>
-    </div>
 
-    <!-- VIEW 2: MULTI-TEAM COMMAND WALL & WHO'S DOING WHAT -->
-    <div class="view-panel" id="view-teams" role="tabpanel" aria-labelledby="tab-teams" hidden>
-      <section class="teams-wall-section">
-        <div class="wall-header">
-          <div>
-            <h2>多团队态势</h2>
-            <p id="teams-wall-subtitle"></p>
-          </div>
-          <div class="connect-banner-actions">
-            <button class="button button-ghost button-sm" id="global-admin-button" type="button">全局管理员汇总</button>
-            <button class="button button-ghost button-sm" id="admin-create-space-btn" type="button" hidden>+ 新建团队空间</button>
-            <button class="button button-glow button-sm" id="teams-add-button" type="button">+ 接入团队</button>
-          </div>
-        </div>
-        <div class="team-cards-grid" id="team-cards-grid"></div>
-      </section>
+        <!-- 2-Column Battle Board + SSE Feed -->
+        <div class="progress-grid">
+          <div class="panel-card">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2 class="panel-title">10 题战局矩阵</h2>
+                <span class="panel-subtitle">按题号 01–10 排列 · 点击题目查看分桶阶梯与相关性</span>
+              </div>
+              <div class="panel-actions">
+                <button class="btn btn-sm" id="btn-refresh-progress" type="button">刷新战局</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="ops-matrix" id="ops-active-matrix"></div>
+              <div class="empty-state" id="ops-empty" hidden>暂无算子战局数据，请先同步看板或初始化题目配置。</div>
 
-      <div class="activity-bento">
-        <section class="panel subview-panel">
-          <div class="subview-header">
-            <div>
-              <h2>谁在干什么</h2>
+              <details class="sealed-ops-details" id="ops-sealed-wrap" hidden>
+                <summary class="sealed-ops-summary" id="ops-sealed-summary">已稳居前 5 / 已封口题目 (0)</summary>
+                <div class="sealed-ops-body">
+                  <div class="ops-matrix" id="ops-sealed-matrix"></div>
+                </div>
+              </details>
             </div>
           </div>
-          <div class="filter-bar" id="activity-team-filter" role="group" aria-label="按团队筛选动态"></div>
 
-          <div class="activity-block">
-            <h3 class="block-label">进行中任务</h3>
-            <div class="work-list" id="active-work-list"></div>
-            <p class="block-empty" id="active-work-empty">暂无进行中任务。</p>
-          </div>
-
-          <div class="activity-block">
-            <h3 class="block-label">活跃成员</h3>
-            <div class="agents-grid" id="active-agents-list"></div>
-            <p class="block-empty" id="active-agents-empty">暂无活跃成员。</p>
-          </div>
-        </section>
-
-        <section class="panel subview-panel">
-          <div class="subview-header">
-            <div>
-              <h2>实时动态</h2>
+          <aside class="panel-card feed-panel" aria-label="团队实时动态">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2 class="panel-title">团队实时动态</h2>
+              </div>
+              <span class="sse-status" id="sse-status">
+                <span class="dot dot-amber" id="sse-dot" aria-hidden="true"></span>
+                <span id="sse-label">连接中</span>
+              </span>
             </div>
-            <span class="count-pill" id="activity-feed-count">0 条</span>
-          </div>
-          <ol class="activity-feed" id="activity-feed"></ol>
-          <div class="empty-state" id="activity-feed-empty">
-            <p>接入团队空间后，这里会实时汇聚各团队最新操作记录。</p>
-          </div>
-        </section>
-      </div>
-    </div>
-
-    <!-- VIEW 3: FLAGSHIP KNOWLEDGE VAULT & READER -->
-    <div class="view-panel" id="view-knowledge" role="tabpanel" aria-labelledby="tab-knowledge" hidden>
-      <div class="kb-shell">
-        <section class="panel kb-toolbar">
-          <form class="kb-search-row" id="knowledge-search-form">
-            <div class="kb-search-box">
-              <span class="search-icon" aria-hidden="true"></span>
-              <input id="knowledge-query" type="search" placeholder="检索算子定律、优化策略、错误码或硬件边界..." autocomplete="off" disabled>
-              <kbd class="kb-kbd" aria-hidden="true">/</kbd>
-            </div>
-            <div class="kb-context-inputs">
-              <input id="kb-soc-filter" type="search" placeholder="SoC (如 Ascend910B)" autocomplete="off" disabled>
-              <input id="kb-op-filter" type="search" placeholder="算子名" autocomplete="off" disabled>
-            </div>
-            <button class="button button-glow" id="knowledge-search-btn" type="submit" disabled>检索</button>
-          </form>
-
-          <div class="kb-facets-row">
-            <div class="kb-facet-group" id="kb-grade-pills" role="group" aria-label="按验证等级筛选">
-              <button type="button" class="filter-pill" data-kb-grade="" aria-pressed="true" disabled>全部等级</button>
-              <button type="button" class="filter-pill" data-kb-grade="L2" aria-pressed="false" disabled>L2 跨题验证</button>
-              <button type="button" class="filter-pill" data-kb-grade="L1" aria-pressed="false" disabled>L1 实测验证</button>
-            </div>
-            <div class="kb-facet-group" id="kb-enforcement-pills" role="group" aria-label="按约束级别筛选">
-              <button type="button" class="filter-pill" data-kb-enf="" aria-pressed="true" disabled>全部规则</button>
-              <button type="button" class="filter-pill" data-kb-enf="protected_rule" aria-pressed="false" disabled>受保护</button>
-              <button type="button" class="filter-pill" data-kb-enf="hard_ban" aria-pressed="false" disabled>硬性禁止</button>
-              <button type="button" class="filter-pill" data-kb-enf="conditional_warn" aria-pressed="false" disabled>条件告警</button>
-              <button type="button" class="filter-pill" data-kb-enf="advice" aria-pressed="false" disabled>优化建议</button>
-            </div>
-            <span class="kb-stats-pill" id="knowledge-subtitle">未接入快照</span>
-          </div>
-        </section>
-
-        <section class="panel kb-workspace">
-          <aside class="kb-nav-pane" aria-label="知识目录">
-            <div class="kb-list" id="knowledge-list"></div>
-            <div class="kb-list-empty" id="knowledge-empty">
-              <p id="knowledge-empty-text">接入团队空间后可浏览已发布知识库。</p>
+            <div class="feed-list" id="activity-feed">
+              <div class="empty-state">等待实时事件...</div>
             </div>
           </aside>
+        </div>
+      </section>
 
-          <article class="kb-reader-pane" id="kb-reader" aria-live="polite">
-            <div class="kb-reader-empty" id="kb-reader-empty">
-              <div class="kb-empty-glyph" aria-hidden="true">◇</div>
-              <h3>选择一条知识条目阅读</h3>
-              <p>左侧支持键盘 ↑ / ↓ 快速切换，右侧自动结构化呈现适用条件、边界与实测证据。</p>
+      <!-- Tab 2: 算力与提测 -->
+      <section class="tab-panel" id="panel-compute" role="tabpanel" aria-labelledby="tab-btn-compute" hidden>
+        <!-- V2 Creative Silicon Cluster & Dual-Channel Isolation Hero -->
+        <div class="compute-hero">
+          <div class="compute-titanium-card">
+            <div class="compute-tit-head">
+              <div>
+                <div class="hero-tit-eyebrow">ASCEND 910B 算力拓扑 · EXCLUSIVE LOCK</div>
+                <div class="compute-tit-metrics">
+                  <span class="compute-tit-big mono num" id="compute-hero-online">0 / 0</span>
+                  <span class="compute-tit-pill mono num" id="compute-hero-aicore">均载 --%</span>
+                  <span class="compute-tit-pill is-quiet mono num" id="compute-hero-queue-stat">队列 0</span>
+                </div>
+              </div>
+              <span class="ai-live-chip compute-bus-chip"><i class="ai-pulse-dot"></i>物理卡锁护航</span>
             </div>
-            <div class="kb-article" id="kb-article" hidden></div>
-          </article>
-        </section>
+            <div class="silicon-bus-track" aria-hidden="true">
+              <span class="silicon-bus-pulse"></span>
+              <span class="silicon-bus-pulse is-delay"></span>
+            </div>
+            <div class="compute-die-rack" id="compute-die-rack" aria-label="NPU 刀片阵列实时状态"></div>
+          </div>
+
+          <div class="kpi-card compute-gate-card">
+            <div class="kpi-label">
+              <span>双通道提测隔离闸门</span>
+              <span class="badge badge-emerald">Cookie 零上云</span>
+            </div>
+            <div class="isolation-flow" aria-label="探针与主号隔离流程">
+              <div class="iso-node is-probe">
+                <span class="iso-dot"></span>
+                <span class="iso-title">探针隔离池</span>
+                <span class="iso-sub mono num" id="compute-gate-probes">0 在线</span>
+              </div>
+              <div class="iso-link" aria-hidden="true"><span></span></div>
+              <div class="iso-node is-gate">
+                <span class="iso-dot"></span>
+                <span class="iso-title">6条件闸门</span>
+                <span class="iso-sub mono">自动核验</span>
+              </div>
+              <div class="iso-link is-emerald" aria-hidden="true"><span></span></div>
+              <div class="iso-node is-main">
+                <span class="iso-dot"></span>
+                <span class="iso-title">主号冲榜盾</span>
+                <span class="iso-sub mono num" id="compute-gate-remain">剩 --</span>
+              </div>
+            </div>
+            <div class="compute-gate-foot">
+              <span class="panel-subtitle">探针先探 · 去噪复验 · 达标自动晋升主号</span>
+              <span class="mono num panel-subtitle" id="compute-gate-cookie">主号 Cookie --</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 1: NPU 算力池 -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2 class="panel-title">NPU 算力池</h2>
+              <span class="panel-subtitle mono num" id="nodes-count-sub">0 台节点</span>
+            </div>
+            <div class="panel-actions">
+              <button class="btn btn-sm" id="btn-mount-npu" type="button">+ 挂载 NPU</button>
+              <button class="btn btn-sm" id="btn-refresh-compute" type="button">刷新状态</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="alert-banner alert-info">
+              <span>排他防挤占：按物理卡（host:devN）全局加锁，同一张卡同时严格仅跑 1 个任务；共享池按成员公平轮转，防止单人挤满全队算力。</span>
+            </div>
+            <div class="nodes-grid" id="npu-nodes-grid"></div>
+            <div class="empty-state" id="npu-nodes-empty" hidden>
+              <span>当前战队还没有在线 NPU 算力节点。</span>
+              <button class="btn btn-primary btn-sm" id="btn-empty-mount-npu" type="button">立即挂载本地 910B 算力</button>
+            </div>
+
+            <div class="compute-queue-wrap" id="compute-queue-wrap" hidden>
+              <div class="drawer-section-head">
+                <h3 class="drawer-section-title">算力排队队列（串行防挤占）</h3>
+                <span class="badge badge-amber mono num" id="compute-queue-count">0 个排队</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>任务</th>
+                      <th>题目</th>
+                      <th>提交人</th>
+                      <th>类型</th>
+                      <th>已等待</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="compute-queue-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 2: 本地提测端与仲裁队列 -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2 class="panel-title">本地提测端与仲裁队列</h2>
+            </div>
+            <div class="panel-actions">
+              <button class="btn btn-sm" id="btn-mount-submitter" type="button">+ 挂载本地提测端</button>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="alert-banner alert-info">
+              <span>安全声明：CANNJudge Cookie 仅存本地提测端，绝不上云、绝不入库；控制面仅做队列仲裁与状态统计。</span>
+            </div>
+
+            <div class="judge-split">
+              <div class="sub-card">
+                <h3 class="sub-card-title">
+                  <span>主号提测端</span>
+                  <span class="badge badge-neutral" id="judge-main-status">离线</span>
+                </h3>
+                <div class="judge-vault-row">
+                  <div class="bento-mini-ring judge-vault-ring" aria-hidden="true">
+                    <svg viewBox="0 0 56 56">
+                      <circle cx="28" cy="28" r="22" class="judge-ring-track"/>
+                      <circle cx="28" cy="28" r="22" class="bento-ring-arc" id="judge-main-ring-arc" stroke-dasharray="138.2" stroke-dashoffset="138.2"/>
+                    </svg>
+                    <span class="bento-ring-icon">🛡</span>
+                  </div>
+                  <div class="judge-vault-meta">
+                    <div class="node-kv">
+                      <span>今日已用 / 上限</span>
+                      <span class="mono num" id="judge-main-quota">0 / 50</span>
+                    </div>
+                    <progress class="meter-progress" id="judge-main-progress" max="50" value="0"></progress>
+                  </div>
+                </div>
+                <div class="node-kv">
+                  <span>Cookie 剩余有效</span>
+                  <span class="mono num" id="judge-main-cookie">--</span>
+                </div>
+                <div class="node-kv">
+                  <span>最近心跳</span>
+                  <span class="mono num" id="judge-main-heartbeat">--</span>
+                </div>
+                <div class="alert-banner alert-warn" id="judge-cookie-warn" hidden>
+                  <span>主号 Cookie 剩余不足 2 天，请及时在本地提测机重新登录刷新。</span>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h3 class="sub-card-title">
+                  <span>探针提测端与实时仲裁队列</span>
+                  <span class="badge badge-cobalt mono num" id="judge-probe-count">0 在线探针</span>
+                </h3>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>题目</th>
+                        <th>动作</th>
+                        <th>通道</th>
+                        <th>尝试</th>
+                        <th>状态</th>
+                        <th>冷却 / 排队</th>
+                      </tr>
+                    </thead>
+                    <tbody id="judge-queue-tbody">
+                      <tr><td colspan="6" class="empty-state">当前无排队提测任务</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section 3: 实验与提测流水 -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2 class="panel-title">实验与提测流水</h2>
+              <span class="panel-subtitle mono num" id="runs-count-sub">0 条记录</span>
+            </div>
+            <div class="filter-bar">
+              <select class="form-select form-select-sm" id="filter-run-op" aria-label="按题目筛选">
+                <option value="">全部题目</option>
+              </select>
+              <select class="form-select form-select-sm" id="filter-run-decision" aria-label="按裁决筛选">
+                <option value="">全部裁决</option>
+                <option value="promoted">已晋升主号</option>
+                <option value="queued_main">排队冲榜</option>
+                <option value="queued_probe">排队探针</option>
+                <option value="gate_failed">门禁失败</option>
+                <option value="probe_rejected">探针驳回</option>
+                <option value="no_gain">无显著增益</option>
+                <option value="needs_rebase">需重基线</option>
+                <option value="calibrate_bench">需校准基准</option>
+                <option value="rolled_back">已回滚</option>
+              </select>
+              <input class="form-input form-input-sm" id="filter-run-author" type="search" placeholder="按成员筛选...">
+              <button class="btn btn-sm" id="btn-refresh-runs" type="button">筛选</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Run</th>
+                  <th>题目</th>
+                  <th>桶 / 级</th>
+                  <th>提交人</th>
+                  <th>本地代理</th>
+                  <th>回传分 (h/v)</th>
+                  <th>裁决</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="runs-tbody">
+                <tr><td colspan="8" class="empty-state">加载实验流水中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 3: 战队与知识库 -->
+      <section class="tab-panel" id="panel-team" role="tabpanel" aria-labelledby="tab-btn-team" hidden>
+        <!-- V2 Creative Knowledge Evolution Flywheel & Team Constellation -->
+        <div class="kb-flywheel-hero">
+          <div class="kb-titanium-card">
+            <div class="kb-tit-top">
+              <div class="kb-orb-wrap" aria-hidden="true">
+                <span class="kb-orb-ring r1"></span>
+                <span class="kb-orb-ring r2"></span>
+                <span class="kb-orb-core"></span>
+              </div>
+              <div class="kb-tit-info">
+                <div class="hero-tit-eyebrow">SKILL 进化飞轮 · ED25519 SIGNED</div>
+                <div class="kb-tit-title-row">
+                  <span class="kb-tit-ver mono num" id="kb-hero-kit-ver">v2.5.1</span>
+                  <span class="compute-tit-pill mono num" id="kb-hero-dyn-ver">动态规则 v0</span>
+                </div>
+                <div class="kb-tit-sub">证据自动提炼 → LLM 候选提案 → 队长审核门禁 → 全员热更新</div>
+              </div>
+            </div>
+            <div class="kb-pipeline" aria-label="知识库演化流水线">
+              <div class="kb-stage is-review">
+                <span class="kb-stage-num mono num" id="kb-stage-review">0</span>
+                <span class="kb-stage-lbl">待审核提案</span>
+              </div>
+              <span class="kb-stage-arrow" aria-hidden="true">›</span>
+              <div class="kb-stage is-canary">
+                <span class="kb-stage-num mono num" id="kb-stage-canary">0</span>
+                <span class="kb-stage-lbl">灰度验证</span>
+              </div>
+              <span class="kb-stage-arrow" aria-hidden="true">›</span>
+              <div class="kb-stage is-active">
+                <span class="kb-stage-num mono num" id="kb-stage-active">0</span>
+                <span class="kb-stage-lbl">已生效规则</span>
+              </div>
+              <span class="kb-stage-arrow" aria-hidden="true">›</span>
+              <div class="kb-stage is-audit">
+                <span class="kb-stage-num mono num" id="kb-stage-audit">0</span>
+                <span class="kb-stage-lbl">仲裁 / 审计</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="kpi-card kb-team-card">
+            <div class="kpi-label">
+              <span>战队协作星图</span>
+              <span class="ai-live-chip"><i class="ai-pulse-dot"></i>MCP 同步</span>
+            </div>
+            <div class="kb-avatar-stack" id="kb-avatar-stack" aria-label="战队成员头像阵列"></div>
+            <div class="kb-team-stats">
+              <div class="kb-stat-pill">
+                <span class="kb-stat-val mono num" id="kb-stat-members">0</span>
+                <span class="kb-stat-lbl">队员</span>
+              </div>
+              <div class="kb-stat-pill">
+                <span class="kb-stat-val mono num" id="kb-stat-mcp">0</span>
+                <span class="kb-stat-lbl">在线 Agent</span>
+              </div>
+              <div class="kb-stat-pill">
+                <span class="kb-stat-val mono num" id="kb-stat-active-cap">0/25</span>
+                <span class="kb-stat-lbl">规则槽位</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="team-grid">
+          <!-- Card 1: 成员与邀请 -->
+          <div class="panel-card">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2 class="panel-title">成员与邀请</h2>
+                <span class="panel-subtitle mono num" id="members-count-sub">0 名成员</span>
+              </div>
+              <div class="panel-actions">
+                <button class="btn btn-primary btn-sm" id="btn-toggle-add-member" type="button" hidden>+ 添加成员</button>
+                <button class="btn btn-sm" id="btn-refresh-team" type="button">刷新</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <form class="member-add-form" id="member-add-form" hidden>
+                <div class="member-add-grid">
+                  <div class="form-field">
+                    <label class="form-label" for="add-member-username">登录账号</label>
+                    <input class="form-input form-input-sm mono" id="add-member-username" type="text" minlength="2" maxlength="80" placeholder="小写字母/数字，如 alice" required>
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="add-member-display">成员昵称</label>
+                    <input class="form-input form-input-sm" id="add-member-display" type="text" minlength="1" maxlength="80" placeholder="如 Alice" required>
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="add-member-password">初始密码（≥8位）</label>
+                    <input class="form-input form-input-sm" id="add-member-password" type="password" minlength="8" maxlength="128" placeholder="至少 8 位" required>
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="add-member-role">身份</label>
+                    <select class="form-select form-select-sm" id="add-member-role">
+                      <option value="contributor">队员</option>
+                      <option value="maintainer">队长</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="panel-actions">
+                  <button class="btn btn-primary btn-sm" id="btn-submit-add-member" type="submit">确认添加</button>
+                  <button class="btn btn-ghost btn-sm" id="btn-cancel-add-member" type="button">取消</button>
+                </div>
+              </form>
+
+              <div id="captain-invite-section" hidden>
+                <form class="invite-builder" id="invite-create-form">
+                  <div class="form-field">
+                    <label class="form-label" for="invite-role-select">新成员身份</label>
+                    <select class="form-select form-select-sm" id="invite-role-select">
+                      <option value="contributor">队员</option>
+                      <option value="maintainer">队长</option>
+                    </select>
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="invite-max-uses">名额上限</label>
+                    <input class="form-input form-input-sm mono num" id="invite-max-uses" type="number" min="1" max="100" value="10">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="invite-days">有效天数</label>
+                    <input class="form-input form-input-sm mono num" id="invite-days" type="number" min="1" max="90" value="7">
+                  </div>
+                  <button class="btn btn-primary btn-sm" id="btn-create-invite" type="submit">生成并复制邀请链接</button>
+                </form>
+
+                <div class="invite-result-box" id="invite-result-box" hidden>
+                  <code class="invite-result-url mono" id="invite-result-url"></code>
+                  <button class="btn btn-sm" id="btn-copy-invite-url" type="button">复制</button>
+                </div>
+              </div>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>成员</th>
+                      <th>身份</th>
+                      <th>状态</th>
+                      <th>活跃凭证</th>
+                      <th id="members-actions-th" hidden>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="members-tbody">
+                    <tr><td colspan="5" class="empty-state">加载成员列表...</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="drawer-section">
+                <div class="drawer-section-head">
+                  <h3 class="drawer-section-title">在线 MCP Agent</h3>
+                  <span class="panel-subtitle mono num" id="mcp-agents-count-sub">0 个在线</span>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Agent / 所属成员</th>
+                        <th>客户端</th>
+                        <th>连接状态</th>
+                        <th>最近心跳</th>
+                        <th>请求数</th>
+                      </tr>
+                    </thead>
+                    <tbody id="mcp-agents-tbody">
+                      <tr><td colspan="5" class="empty-state">暂无在线 MCP Agent</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div id="invites-list-wrap" hidden>
+                <div class="drawer-section-head">
+                  <h3 class="drawer-section-title">有效邀请链接</h3>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>身份</th>
+                        <th>已用 / 上限</th>
+                        <th>有效期至</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="invites-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Card 2: 自动化策略 -->
+          <div class="panel-card">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2 class="panel-title">自动化策略</h2>
+                <span class="panel-subtitle" id="policy-mode-hint">队员只读 · 队长可编辑</span>
+              </div>
+              <span class="badge badge-neutral" id="policy-lock-badge">保护锁正常</span>
+            </div>
+            <div class="panel-body">
+              <form class="board-bind-form" id="board-config-form">
+                <div class="form-field">
+                  <label class="form-label" for="board-team-name">线上榜单队名（ict.nerv-base.com 自动同步总榜排名与目标线）</label>
+                  <div class="board-bind-row">
+                    <input class="form-input" id="board-team-name" type="text" maxlength="120" placeholder="输入在赛事榜单上显示的队名，如：我的战队名">
+                    <button class="btn btn-primary btn-sm" id="btn-save-board-team" type="submit" hidden>保存并同步</button>
+                  </div>
+                </div>
+              </form>
+
+              <form class="policy-form" id="policy-form">
+                <div class="form-field">
+                  <label class="form-label" for="policy-op-select">选择题目</label>
+                  <select class="form-select" id="policy-op-select"></select>
+                </div>
+
+                <label class="toggle-row" for="policy-auto-promote">
+                  <div>
+                    <div class="op-name">主号自动冲榜晋升</div>
+                    <div class="rule-trigger">探针多次复验达标后自动触发主号提测</div>
+                  </div>
+                  <input class="toggle-check" id="policy-auto-promote" type="checkbox">
+                </label>
+
+                <div class="policy-row-2">
+                  <div class="form-field">
+                    <label class="form-label" for="policy-min-gain">最小晋升增益 (min_gain)</label>
+                    <input class="form-input mono num" id="policy-min-gain" type="number" step="0.1" min="0" max="100" value="0.8">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="policy-daily-reserve">每日主号保底预留次数</label>
+                    <input class="form-input mono num" id="policy-daily-reserve" type="number" step="1" min="0" max="50" value="3">
+                  </div>
+                </div>
+
+                <div class="form-field">
+                  <label class="form-label" for="policy-large-ratio">大 Shape 达标门槛比例 (large_shape_threshold_ratio)</label>
+                  <input class="form-input mono num" id="policy-large-ratio" type="number" step="0.01" min="0.5" max="1.5" value="0.95">
+                </div>
+
+                <div class="panel-actions" id="policy-captain-actions" hidden>
+                  <button class="btn btn-primary" id="btn-save-policy" type="submit">保存策略配置</button>
+                  <button class="btn btn-danger" id="btn-unlock-policy-lock" type="button" hidden>解除回滚保护锁</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 3: Skill 热更新与自动知识库 -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2 class="panel-title">Skill 热更新与自动知识库</h2>
+              <span class="badge badge-emerald mono num" id="skills-contest-kit-badge">主战 Skill v2.5.1</span>
+              <span class="badge badge-cobalt mono num" id="skills-version-badge">动态规则 v0</span>
+              <span class="badge badge-neutral" id="skills-status-badge">未发布</span>
+              <span class="panel-subtitle mono num" id="skills-active-quota">生效规则 0 / 25</span>
+            </div>
+            <div class="panel-actions">
+              <a class="btn btn-primary btn-sm" id="link-team-download-kit" href="/api/v1/skills/contest-kit.zip" download="ascendc-op-contest-kit-v2.5.1.zip">下载主战技能包 (v2.5.1)</a>
+              <div class="panel-actions" id="skills-captain-actions" hidden>
+                <button class="btn btn-primary btn-sm" id="btn-llm-propose-skill" type="button">AI 总结候选规则</button>
+                <button class="btn btn-emerald btn-sm" id="btn-trigger-evolve" type="button">立即触发演化</button>
+                <button class="btn btn-danger btn-sm" id="btn-rollback-skill" type="button">紧急回滚版本</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="drawer-section" id="skills-pending-review-section">
+              <div class="drawer-section-head">
+                <h3 class="drawer-section-title">待审核 AI Skill 规则提案（批准后才会发布热更新）</h3>
+                <span class="mono num panel-subtitle" id="skills-review-count">0 条</span>
+              </div>
+              <div class="audit-list" id="skills-review-list">
+                <div class="empty-state">暂无待审核的 AI 规则提案</div>
+              </div>
+            </div>
+
+            <div class="drawer-section">
+              <div class="drawer-section-head">
+                <h3 class="drawer-section-title">生效规则效用表</h3>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>规则 ID</th>
+                      <th>动作</th>
+                      <th>触发场景与规则摘要</th>
+                      <th>跨题 / 证据</th>
+                      <th>命中胜率</th>
+                      <th>效用分</th>
+                    </tr>
+                  </thead>
+                  <tbody id="skills-active-tbody">
+                    <tr><td colspan="6" class="empty-state">暂无生效规则</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="skills-subgrid">
+              <div class="sub-card">
+                <h3 class="sub-card-title">
+                  <span>灰度验证规则 (CANARY)</span>
+                  <span class="mono num panel-subtitle" id="skills-canary-count">0 条</span>
+                </h3>
+                <div class="canary-list" id="skills-canary-list">
+                  <div class="empty-state">当前无灰度规则</div>
+                </div>
+              </div>
+
+              <div class="sub-card">
+                <h3 class="sub-card-title">
+                  <span>NPU A/B 冲突仲裁与降级审计</span>
+                  <span class="mono num panel-subtitle" id="skills-audit-count">0 条</span>
+                </h3>
+                <div class="audit-list" id="skills-conflict-list"></div>
+                <div class="audit-list" id="skills-audit-list">
+                  <div class="empty-state">暂无冲突仲裁或自动降级记录</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: 总指挥与探针 (Codex Harness 3-Pane Command Center) -->
+      <section class="tab-panel" id="panel-commander" role="tabpanel" aria-labelledby="tab-btn-commander" hidden>
+        <div class="harness-shell">
+          <!-- Top Harness Status Bar -->
+          <div class="harness-topbar">
+            <div class="harness-status-group">
+              <span class="dot dot-amber" id="harness-status-dot" aria-hidden="true"></span>
+              <span class="harness-status-text" id="harness-status-text">总指挥初始化中...</span>
+              <span class="badge badge-amber" id="harness-mode-pill">分级自动</span>
+            </div>
+            <div class="harness-bar-actions">
+              <span class="badge badge-neutral mono num" id="harness-kpi-pending">待审 0</span>
+              <span class="badge badge-neutral mono num" id="harness-kpi-active">生效指令 0</span>
+              <span class="badge badge-neutral mono num" id="harness-kpi-facts">探针事实 0</span>
+              <button class="btn btn-ghost btn-xs" id="btn-cmd-scan-tickets" type="button">扫描异常</button>
+              <button class="btn btn-ghost btn-xs" id="btn-harness-open-settings" type="button">模型与模板</button>
+              <button class="btn btn-ghost btn-xs" id="btn-refresh-commander" type="button">刷新</button>
+            </div>
+          </div>
+
+          <!-- 3-Pane Workbench Grid -->
+          <div class="harness-grid">
+            <!-- Pane 1: Left Operator Thread Rail -->
+            <aside class="harness-rail" aria-label="算子线程导航">
+              <div class="harness-rail-search-wrap">
+                <input class="form-input form-input-sm mono" id="harness-rail-search" type="search" placeholder="筛选题目 01-10...">
+              </div>
+              <div class="harness-rail-list" id="harness-rail-list"></div>
+            </aside>
+
+            <!-- Pane 2: Center Main Stage -->
+            <div class="harness-stage">
+              <div class="harness-stage-head">
+                <div class="harness-stage-title-wrap">
+                  <h2 class="harness-stage-title mono" id="harness-stage-title">全局指挥线程 · 10 题总览</h2>
+                  <div class="panel-subtitle" id="harness-stage-sub">从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案</div>
+                </div>
+                <div class="harness-tabs" role="tablist" aria-label="工作台视图">
+                  <button class="harness-tab is-active" role="tab" aria-selected="true" data-stage-tab="stream" type="button">指挥流</button>
+                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="probes" type="button">探针账本</button>
+                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="dossier" type="button">战术档案</button>
+                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="settings" type="button">模型与模板</button>
+                </div>
+              </div>
+
+              <!-- Stage View 1: Live Command & Approval Stream + Bottom Composer -->
+              <div class="harness-stage-pane harness-stream-layout" id="harness-pane-stream">
+                <div class="harness-stream-scroll">
+                  <div class="harness-approval-gates" id="harness-approval-gates" hidden></div>
+                  <div class="harness-stream-list" id="harness-thread-stream"></div>
+                </div>
+
+                <!-- Sticky Bottom Command Composer (Codex Harness style) -->
+                <form class="harness-composer" id="harness-composer">
+                  <div class="harness-composer-bar">
+                    <div class="harness-composer-modes" role="group" aria-label="发送模式">
+                      <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">呼叫 AI 总指挥</button>
+                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">下发人工指令</button>
+                      <button class="harness-mode-btn" data-composer-mode="fact" type="button">沉淀探针事实</button>
+                    </div>
+                    <select class="form-select form-input-sm mono harness-comp-op" id="harness-composer-op" aria-label="目标题目"></select>
+                  </div>
+                  <div class="harness-quick-chips" role="group" aria-label="快捷指令建议">
+                    <button class="harness-qchip" type="button" data-qprompt="请诊断本题当前核心性能瓶颈与下一步单变量实验建议。">诊断瓶颈</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换优化方向或强制换班。">评估换方向</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请核对本题已共享探针事实，给出最省配额的下一发二分探针签名。">精准探针</button>
+                  </div>
+
+                  <div class="harness-comp-extra" id="harness-comp-dir-opts" hidden>
+                    <select class="form-select form-input-sm" id="harness-comp-dir-kind" aria-label="指令类型">
+                      <option value="REDIRECT">切方向任务卡 (REDIRECT)</option>
+                      <option value="BAN_HYPOTHESIS">拉黑死胡同 (BAN_HYPOTHESIS)</option>
+                      <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
+                      <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
+                    </select>
+                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="人工指令标题（最高优先级，立即生效）">
+                  </div>
+
+                  <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
+                    <select class="form-select form-input-sm" id="harness-comp-fact-cat" aria-label="探针分类">
+                      <option value="hidden_score">隐藏分摸底</option>
+                      <option value="shape_bisect">二分探形状</option>
+                      <option value="cold_scalar">冷热标量差</option>
+                      <option value="node_noise">节点噪声基线</option>
+                      <option value="ab_verify">平台 A/B 对照</option>
+                    </select>
+                    <input class="form-input form-input-sm mono" id="harness-comp-fact-sig" type="text" placeholder="目标防重签名（如 dim=T:256+）">
+                  </div>
+
+                  <div class="harness-composer-input-row">
+                    <textarea class="form-textarea harness-comp-textarea" id="harness-comp-text" rows="2" placeholder="输入给总指挥的补充聚焦问题（⌘+Enter 发送）..."></textarea>
+                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">呼叫总指挥</button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Stage View 2: Unified Probe Ledger -->
+              <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-probes" hidden>
+                <div class="harness-strip-bar">
+                  <span>全队探针防重共享：<strong>不设次数上限</strong>，相同目标签名自动复用历史结论或合并等待。</span>
+                  <span class="mono num panel-subtitle" id="cmd-probes-summary">0 条</span>
+                </div>
+
+                <details class="harness-fold harness-fold-pad" id="cmd-probe-record-fold">
+                  <summary class="harness-fold-summary">+ 补录一条线下探针结果（自动提炼进共享事实）</summary>
+                  <form class="cmd-stack-form harness-fold-form" id="cmd-probe-record-form">
+                    <div class="cmd-row-2">
+                      <select class="form-select form-input-sm mono" id="cmd-probe-rec-op" aria-label="探针题目"></select>
+                      <select class="form-select form-input-sm" id="cmd-probe-rec-kind" aria-label="探针类型">
+                        <option value="hidden_score">隐藏分摸底</option>
+                        <option value="shape_bisect">二分探形状</option>
+                        <option value="cold_scalar">冷热标量差</option>
+                        <option value="node_noise">节点噪声校准</option>
+                        <option value="ab_verify">平台 A/B 对照</option>
+                      </select>
+                    </div>
+                    <div class="cmd-row-3">
+                      <input class="form-input form-input-sm mono" id="cmd-probe-rec-sig" type="text" placeholder="目标签名（防重键）">
+                      <input class="form-input form-input-sm mono num" id="cmd-probe-rec-score" type="number" step="0.01" placeholder="探针得分（选填）">
+                      <input class="form-input form-input-sm mono num" id="cmd-probe-rec-est" type="number" step="0.01" placeholder="隐藏估算（选填）">
+                    </div>
+                    <input class="form-input form-input-sm" id="cmd-probe-rec-conclusion" type="text" placeholder="核心结论（填后自动提炼进永久共享事实）">
+                    <div>
+                      <button class="btn btn-emerald btn-sm" type="submit">写入探针账本</button>
+                    </div>
+                  </form>
+                </details>
+
+                <div class="harness-section-head">
+                  <span>永久共享探针事实（自动注入所有 Agent 与总指挥）</span>
+                </div>
+                <div class="harness-stream-list" id="cmd-probe-facts-list"></div>
+
+                <div class="harness-section-head">
+                  <span>探针发射与回流明细</span>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>题目</th>
+                        <th>类型</th>
+                        <th>目标签名</th>
+                        <th>状态 / 去噪</th>
+                        <th>得分 / 隐藏</th>
+                        <th>结论 / 假设</th>
+                        <th>提交人 / 时间</th>
+                      </tr>
+                    </thead>
+                    <tbody id="cmd-probe-records-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- Stage View 3: Per-Op Tactical Dossier -->
+              <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-dossier" hidden>
+                <div class="harness-strip-bar">
+                  <span>每道题独立维护一份 ~2 KB 战术档案，随左侧切题自动加载，仅队长可编辑保存。</span>
+                  <span class="badge badge-neutral" id="cmd-dossier-readonly-hint" hidden>只读视图</span>
+                </div>
+                <form class="cmd-stack-form harness-doc-form" id="cmd-dossier-form">
+                  <div class="cmd-row-2">
+                    <label class="cmd-mini-field"><span>目标题目</span><select class="form-select form-input-sm mono" id="cmd-dossier-op"></select></label>
+                    <label class="cmd-mini-field"><span>昇腾 910B 瓶颈家族</span><select class="form-select form-input-sm" id="cmd-dossier-arch"></select></label>
+                  </div>
+                  <label class="cmd-mini-field"><span>本题硬约束（不可破坏的语义/同步红线）</span><textarea class="form-textarea" id="cmd-dossier-constraints" rows="3"></textarea></label>
+                  <label class="cmd-mini-field"><span>TBE 对标与主攻重点</span><textarea class="form-textarea" id="cmd-dossier-focus" rows="2"></textarea></label>
+                  <label class="cmd-mini-field"><span>踩坑墓地（每行一条，已证伪方向禁止后续 Agent 重踩）</span><textarea class="form-textarea mono" id="cmd-dossier-deadends" rows="4"></textarea></label>
+                  <label class="cmd-mini-field"><span>队长补充战术备注</span><textarea class="form-textarea" id="cmd-dossier-notes" rows="2"></textarea></label>
+                  <div id="cmd-dossier-save-row">
+                    <button class="btn btn-primary btn-sm" type="submit">保存单题战术档案</button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Stage View 4: Server-side LLM Providers, Context & Preset Templates -->
+              <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-settings" hidden>
+                <div class="harness-subtabs-bar" role="tablist" aria-label="配置子视图">
+                  <button class="harness-tab is-active" role="tab" aria-selected="true" data-settings-tab="providers" type="button">模型接口 API</button>
+                  <button class="harness-tab" role="tab" aria-selected="false" data-settings-tab="profiles" type="button">上下文与触发策略</button>
+                  <button class="harness-tab" role="tab" aria-selected="false" data-settings-tab="templates" type="button">预置模板库 (17+)</button>
+                </div>
+
+                <!-- Settings 1: Providers -->
+                <div class="harness-settings-pane" id="harness-set-providers">
+                  <form class="cmd-stack-form harness-doc-form" id="cmd-provider-form">
+                    <div class="cmd-row-2">
+                      <input class="form-input form-input-sm" id="cmd-prov-name" type="text" placeholder="名称（如 DeepSeek / OpenRouter）">
+                      <input class="form-input form-input-sm mono" id="cmd-prov-url" type="text" placeholder="OpenAI 兼容 Base URL（如 api.deepseek.com/v1）">
+                    </div>
+                    <div class="cmd-row-2">
+                      <input class="form-input form-input-sm mono" id="cmd-prov-key" type="password" autocomplete="off" placeholder="API Key（加密落库，编辑留空保留原密钥）">
+                      <button class="btn btn-sm" id="btn-cmd-fetch-models" type="button">测试并拉取模型</button>
+                    </div>
+                    <div class="cmd-row-2">
+                      <select class="form-select form-input-sm mono" id="cmd-prov-model-select" aria-label="拉取的模型列表">
+                        <option value="">点击上方按钮拉取模型列表...</option>
+                      </select>
+                      <input class="form-input form-input-sm mono" id="cmd-prov-model" type="text" placeholder="默认模型名（选择或手动填写）">
+                    </div>
+                    <div class="node-controls">
+                      <button class="btn btn-primary btn-sm" id="cmd-prov-save-btn" type="submit">保存模型接口</button>
+                      <button class="btn btn-ghost btn-sm" id="cmd-prov-cancel-btn" type="button" hidden>取消编辑</button>
+                    </div>
+                  </form>
+                  <div class="harness-section-head"><span>已接入服务端模型接口</span></div>
+                  <div class="harness-stream-list" id="cmd-providers-list"></div>
+                </div>
+
+                <!-- Settings 2: Context Profiles -->
+                <div class="harness-settings-pane" id="harness-set-profiles" hidden>
+                  <form class="cmd-stack-form harness-doc-form" id="cmd-profile-form">
+                    <div class="cmd-row-3">
+                      <input class="form-input form-input-sm" id="cmd-prof-name" type="text" placeholder="配置名（如 默认总指挥）">
+                      <select class="form-select form-input-sm" id="cmd-prof-role">
+                        <option value="commander">总指挥 (架构破壁)</option>
+                        <option value="supervisor">督察 (防幻觉纠偏)</option>
+                        <option value="probe_analyst">探针分析师</option>
+                      </select>
+                      <select class="form-select form-input-sm" id="cmd-prof-automode">
+                        <option value="tiered_auto">分级自动（推荐）</option>
+                        <option value="full_auto">全自动生效</option>
+                        <option value="manual_approval">全部人工审批</option>
+                      </select>
+                    </div>
+                    <div class="cmd-row-2">
+                      <select class="form-select form-input-sm" id="cmd-prof-provider"></select>
+                      <input class="form-input form-input-sm mono" id="cmd-prof-model" list="cmd-prof-model-datalist" type="text" placeholder="指定模型（留空用接口默认）">
+                      <datalist id="cmd-prof-model-datalist"></datalist>
+                    </div>
+                    <div class="cmd-row-2">
+                      <select class="form-select form-input-sm" id="cmd-prof-range">
+                        <option value="global">生效范围：全局 10 题</option>
+                        <option value="archetype">按瓶颈家族生效</option>
+                        <option value="op">仅对单题生效</option>
+                      </select>
+                      <input class="form-input form-input-sm mono" id="cmd-prof-range-target" type="text" placeholder="家族名或 op_slug（全局留空）">
+                    </div>
+                    <div class="cmd-row-3">
+                      <label class="cmd-mini-field"><span>思考等级 (reasoning)</span><select class="form-select form-input-sm" id="cmd-prof-reasoning">
+                        <option value="">默认（遵循模型）</option>
+                        <option value="none">关闭思考 (none)</option>
+                        <option value="minimal">极简思考 (minimal)</option>
+                        <option value="low">低思考 (low)</option>
+                        <option value="medium">中思考 (medium)</option>
+                        <option value="high">高思考 (high · 破壁推荐)</option>
+                        <option value="xhigh">超高思考 (xhigh · 深水攻难)</option>
+                      </select></label>
+                      <label class="cmd-mini-field"><span>最大输出 Token</span><input class="form-input form-input-sm mono num" id="cmd-prof-max-tokens" type="number" min="200" max="32768" step="256" value="2048"></label>
+                      <label class="cmd-mini-field"><span>超时上限(秒)</span><input class="form-input form-input-sm mono num" id="cmd-prof-timeout" type="number" min="15" max="600" value="180"></label>
+                    </div>
+                    <div class="cmd-row-3">
+                      <label class="cmd-mini-field"><span>输入上下文上限 (Token)</span><input class="form-input form-input-sm mono num" id="cmd-prof-ctx-tokens" type="number" min="1024" max="128000" step="1024" value="8192"></label>
+                      <label class="cmd-mini-field"><span>温度</span><input class="form-input form-input-sm mono num" id="cmd-prof-temp" type="number" step="0.05" min="0" max="1" value="0.2"></label>
+                      <label class="cmd-mini-field"><span>附带实验条数</span><input class="form-input form-input-sm mono num" id="cmd-prof-runs" type="number" min="0" max="16" value="8"></label>
+                    </div>
+                    <div class="cmd-row-3">
+                      <label class="cmd-mini-field"><span>连败触发次数</span><input class="form-input form-input-sm mono num" id="cmd-prof-streak" type="number" min="1" max="20" value="3"></label>
+                      <label class="cmd-mini-field"><span>单题冷却(分)</span><input class="form-input form-input-sm mono num" id="cmd-prof-cooldown" type="number" min="1" max="180" value="15"></label>
+                      <label class="cmd-mini-field"><span>每日调用上限</span><input class="form-input form-input-sm mono num" id="cmd-prof-daily" type="number" min="1" max="500" value="40"></label>
+                    </div>
+                    <div class="cmd-check-row">
+                      <label><input type="checkbox" id="cmd-prof-inc-dossier" checked> 单题硬约束</label>
+                      <label><input type="checkbox" id="cmd-prof-inc-probes" checked> 探针共享事实</label>
+                      <label><input type="checkbox" id="cmd-prof-inc-dead" checked> 踩坑墓地</label>
+                      <label><input type="checkbox" id="cmd-prof-inc-skills" checked> 生效 Skill</label>
+                    </div>
+                    <select class="form-select form-input-sm" id="cmd-prof-prompt-preset" aria-label="预置 Prompt 模板"></select>
+                    <textarea class="form-textarea mono" id="cmd-prof-prompt" rows="4" placeholder="System Prompt（可从上方一键套用预置模板后微调）"></textarea>
+                    <div class="node-controls">
+                      <button class="btn btn-primary btn-sm" id="cmd-prof-save-btn" type="submit">保存上下文配置</button>
+                      <button class="btn btn-ghost btn-sm" id="cmd-prof-cancel-btn" type="button" hidden>取消编辑</button>
+                    </div>
+                  </form>
+                  <div class="harness-section-head"><span>已保存上下文策略</span></div>
+                  <div class="harness-stream-list" id="cmd-profiles-list"></div>
+                </div>
+
+                <!-- Settings 3: Preset & Custom Templates -->
+                <div class="harness-settings-pane" id="harness-set-templates" hidden>
+                  <form class="cmd-stack-form harness-doc-form" id="cmd-template-form">
+                    <div class="cmd-row-3">
+                      <select class="form-select form-input-sm" id="cmd-tpl-category">
+                        <option value="prompt">Prompt 模板</option>
+                        <option value="archetype">瓶颈家族模板</option>
+                        <option value="dossier">单题档案模板</option>
+                      </select>
+                      <input class="form-input form-input-sm mono" id="cmd-tpl-key" type="text" placeholder="模板 key（改 key 可另存）">
+                      <input class="form-input form-input-sm" id="cmd-tpl-title" type="text" placeholder="模板标题">
+                    </div>
+                    <input class="form-input form-input-sm" id="cmd-tpl-desc" type="text" placeholder="简短说明">
+                    <textarea class="form-textarea mono" id="cmd-tpl-json" rows="4" placeholder='{"system_prompt": "..."}'></textarea>
+                    <div class="node-controls">
+                      <button class="btn btn-emerald btn-sm" id="cmd-tpl-save-btn" type="submit">保存 / 新增模板</button>
+                      <button class="btn btn-ghost btn-sm" id="cmd-tpl-cancel-btn" type="button" hidden>取消编辑</button>
+                    </div>
+                  </form>
+                  <div class="harness-section-head">
+                    <span>模板列表</span>
+                    <div class="harness-filter-pills">
+                      <button class="harness-pill is-active" data-tpl-filter="all" type="button">全部</button>
+                      <button class="harness-pill" data-tpl-filter="prompt" type="button">Prompt</button>
+                      <button class="harness-pill" data-tpl-filter="archetype" type="button">瓶颈家族</button>
+                      <button class="harness-pill" data-tpl-filter="dossier" type="button">单题档案</button>
+                    </div>
+                  </div>
+                  <div class="harness-stream-list" id="cmd-templates-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pane 3: Right Context & Telemetry Inspector -->
+            <aside class="harness-inspector" aria-label="实时上下文检查器">
+              <div class="harness-insp-section harness-insp-titanium">
+                <div class="harness-insp-head">
+                  <span class="insp-tit-title">6.3Astra · 流式在线</span>
+                  <button class="btn btn-ghost btn-xs insp-tit-btn" id="btn-insp-open-settings" type="button">配置</button>
+                </div>
+                <div class="ai-waveform ai-waveform-dark" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
+                </div>
+                <div class="health-meter-row">
+                  <div class="health-meter-head">
+                    <span>今日 LLM 调用</span>
+                    <span class="mono num" id="harness-insp-quota-val">0 / 40 次</span>
+                  </div>
+                  <progress class="health-progress is-ok" id="harness-insp-quota-bar" max="100" value="0"></progress>
+                </div>
+                <div class="panel-subtitle mono insp-tit-sub" id="harness-insp-ctx-val">输入 8192 tok · 输出 2048 tok · 最近 8 次实验</div>
+              </div>
+
+              <div class="harness-insp-section">
+                <div class="harness-insp-head">
+                  <span>MCP 实时注入状态</span>
+                  <span class="badge badge-emerald" id="harness-insp-handoff">运行正常</span>
+                </div>
+                <div class="harness-insp-sub">生效强制指令</div>
+                <div class="harness-insp-list" id="harness-insp-dirs"></div>
+              </div>
+
+              <div class="harness-insp-section">
+                <div class="harness-insp-head">
+                  <span>已共享探针事实</span>
+                </div>
+                <div class="harness-insp-list" id="harness-insp-facts"></div>
+              </div>
+
+              <div class="harness-insp-section">
+                <div class="harness-insp-head">
+                  <span>踩坑墓地（禁止重踩）</span>
+                </div>
+                <div class="harness-insp-list" id="harness-insp-deadends"></div>
+              </div>
+            </aside>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Right Slide-Over Op Detail Drawer -->
+  <div class="drawer-backdrop" id="op-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-op-title" hidden>
+    <div class="drawer-sheet">
+      <div class="drawer-header">
+        <div>
+          <div class="op-name-wrap">
+            <h2 class="modal-title" id="drawer-op-title">--</h2>
+            <span class="badge badge-neutral mono num" id="drawer-op-diff">×1</span>
+            <span class="badge badge-cobalt mono num" id="drawer-op-rank">#--</span>
+            <span class="mono num op-rev" id="drawer-op-rev">rev#0</span>
+          </div>
+          <div class="panel-subtitle mono" id="drawer-op-slug">--</div>
+        </div>
+        <div class="panel-actions">
+          <button class="btn btn-sm" id="btn-sync-board" type="button">立即同步看板</button>
+          <button class="icon-btn" id="btn-close-drawer" type="button" aria-label="关闭详情抽屉">
+            <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="drawer-body">
+        <div class="alert-banner alert-error" id="drawer-calibrate-banner" hidden></div>
+
+        <div class="drawer-kpi-row">
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">主号最高分</span>
+            <span class="drawer-stat-val mono num" id="drawer-main-score">--</span>
+          </div>
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">可见均值 / 隐藏估算</span>
+            <span class="drawer-stat-val mono num" id="drawer-vis-hid">-- / --</span>
+          </div>
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">原始榜首</span>
+            <span class="drawer-stat-val mono num" id="drawer-leader-raw">--</span>
+          </div>
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">去噪榜首</span>
+            <span class="drawer-stat-val mono num" id="drawer-leader-clean">--</span>
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h3 class="drawer-section-title">分桶优化阶梯 (L1 → L4)</h3>
+            <span class="panel-subtitle mono num" id="drawer-bucket-count">0 个桶</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>桶标识</th>
+                  <th>尺寸段</th>
+                  <th>W/BI</th>
+                  <th>层级</th>
+                  <th>状态</th>
+                  <th>当前认领与剩余</th>
+                </tr>
+              </thead>
+              <tbody id="drawer-buckets-tbody">
+                <tr><td colspan="6" class="empty-state">加载分桶数据...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="drawer-section">
+          <div class="drawer-section-head">
+            <h3 class="drawer-section-title">本地代理 vs 线上隐藏分相关性散点</h3>
+            <div class="panel-actions">
+              <span class="badge badge-neutral mono num" id="drawer-rho-badge">ρ = --</span>
+              <span class="badge badge-neutral mono num" id="drawer-tau-badge">τ = --</span>
+            </div>
+          </div>
+          <div class="scatter-box" id="drawer-scatter-container"></div>
+        </div>
+
+        <div class="captain-controls" id="drawer-captain-controls" hidden>
+          <div class="drawer-section-head">
+            <h3 class="drawer-section-title">队长紧急控制</h3>
+            <span class="badge badge-neutral" id="drawer-lock-status">保护锁未激活</span>
+          </div>
+          <div class="captain-controls-row">
+            <button class="btn btn-danger btn-sm" id="btn-drawer-unlock" type="button" hidden>解除回滚保护锁</button>
+            <button class="btn btn-sm" id="btn-drawer-toggle-promote" type="button">切换主号自动晋升</button>
+            <button class="btn btn-sm" id="btn-drawer-download-golden" type="button">下载当前基线快照</button>
+          </div>
+        </div>
       </div>
     </div>
+  </div>
 
-    <!-- VIEW 4: FAMILIES & INVALIDATIONS -->
-    <div class="view-panel" id="view-families" role="tabpanel" aria-labelledby="tab-families" hidden>
-      <div class="families-layout">
-        <section class="panel subview-panel">
-          <div class="subview-header">
+  <!-- Global Onboarding Modal: 30 秒一键接入 -->
+  <div class="modal-backdrop" id="onboard-modal" role="dialog" aria-modal="true" aria-labelledby="onboard-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="onboard-title">30 秒一键接入 · 节点 / Agent</h2>
+          <div class="panel-subtitle">无需勾选复杂权限，按当前战队成员身份自动签发接入凭证</div>
+        </div>
+        <button class="icon-btn" id="btn-close-onboard" type="button" aria-label="关闭接入弹窗">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="token-strip">
+          <div class="token-strip-top">
             <div>
-              <h2>算子族注册表</h2>
-              <p id="families-subtitle">当前发布快照中已获维护者批准的算子族与模板。</p>
+              <div class="op-name">接入凭证</div>
+              <div class="rule-trigger" id="onboard-token-hint">点击右侧按钮立即生成，并自动回填到下方全部接入配置中</div>
             </div>
-            <span class="count-pill" id="families-count">0 族</span>
+            <button class="btn btn-primary btn-sm" id="btn-issue-quick-token" type="button">生成我的接入凭证</button>
           </div>
-          <div class="family-cards" id="family-cards"></div>
-          <div class="empty-state" id="families-empty">
-            <p id="families-empty-text">连接空间后查看当前版本注册的算子族。</p>
+          <div class="token-output-row" id="onboard-token-row" hidden>
+            <code class="token-output-code mono" id="onboard-token-value"></code>
+            <button class="btn btn-sm" id="btn-copy-quick-token" type="button">复制凭证</button>
           </div>
-        </section>
+        </div>
 
-        <section class="panel subview-panel">
-          <div class="subview-header">
-            <div>
-              <h2>撤销事件时间线</h2>
-              <p id="invalidations-subtitle">按撤销序号追踪历史条目失效记录。</p>
+        <div class="seg-tabs" role="tablist" aria-label="接入类型">
+          <button class="seg-tab is-active" data-onboard-tab="mcp" type="button">AI Agent (MCP)</button>
+          <button class="seg-tab" data-onboard-tab="npu" type="button">挂载 NPU 算力</button>
+          <button class="seg-tab" data-onboard-tab="submitter" type="button">挂载本地提测端</button>
+        </div>
+
+        <!-- Sub-tab 1: AI Agent (MCP) -->
+        <div id="onboard-pane-mcp">
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span>MCP 客户端配置 (JSON)</span>
+              <button class="btn btn-sm" id="btn-copy-mcp-json" type="button">一键复制</button>
             </div>
-            <span class="count-pill" id="invalidations-count">Epoch 0</span>
+            <pre class="code-pre mono" id="onboard-mcp-code"></pre>
           </div>
-          <ol class="invalidation-timeline" id="invalidation-timeline"></ol>
-          <div class="empty-state" id="invalidations-empty">
-            <p id="invalidations-empty-text">暂无撤销事件记录。</p>
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span>主战竞赛技能自动同步（首次未装自动安装 · 已装仅在发版时自动更新）</span>
+              <button class="btn btn-sm" id="btn-copy-skill-sync-cmd" type="button">一键复制</button>
+            </div>
+            <pre class="code-pre mono" id="onboard-skill-sync-code"></pre>
           </div>
-        </section>
-      </div>
-    </div>
-
-    <!-- VIEW 5: MEMBER ACCOUNTS & API TOKEN MANAGEMENT -->
-    <div class="view-panel" id="view-members" role="tabpanel" aria-labelledby="tab-members" hidden>
-      <section class="members-header-bar">
-        <div>
-          <h2>成员账号与 API Token 管理</h2>
-          <p id="members-subtitle">成员用账号密码登录工作台；下方 API Token 专供 Skill <code>query-dir</code>、MCP 与 NPU 容器调用并绑定到具体成员名下。</p>
-        </div>
-        <div class="connect-banner-actions">
-          <button class="button button-ghost button-sm" id="members-refresh-btn" type="button" disabled>刷新</button>
-          <button class="button button-ghost button-sm" id="my-token-issue-btn" type="button" hidden>+ 签发我的 API Token</button>
-          <button class="button button-glow button-sm" id="account-create-btn" type="button" disabled>+ 添加成员账号</button>
-        </div>
-      </section>
-
-      <div class="members-kpi-grid" id="members-kpi-grid">
-        <article class="panel kpi-card">
-          <span class="kpi-label">成员账号</span>
-          <strong class="kpi-value" id="kpi-accounts-total">—</strong>
-          <span class="kpi-sub" id="kpi-accounts-sub">本团队绑定成员</span>
-        </article>
-        <article class="panel kpi-card kpi-card-teal">
-          <span class="kpi-label">活跃 API Token</span>
-          <strong class="kpi-value" id="kpi-members-active">—</strong>
-          <span class="kpi-sub">有效且未吊销（总计 <span id="kpi-members-total">—</span>）</span>
-        </article>
-        <article class="panel kpi-card kpi-card-amber">
-          <span class="kpi-label">72h 内到期 Token</span>
-          <strong class="kpi-value" id="kpi-members-expiring">—</strong>
-          <span class="kpi-sub">建议提前轮换续期</span>
-        </article>
-        <article class="panel kpi-card kpi-card-muted">
-          <span class="kpi-label">已过期 / 吊销</span>
-          <strong class="kpi-value" id="kpi-members-inactive">—</strong>
-          <span class="kpi-sub">失效凭据审计留痕</span>
-        </article>
-      </div>
-
-      <!-- SECTION A: REAL USER ACCOUNTS -->
-      <section class="panel subview-panel members-table-panel accounts-section-panel">
-        <div class="subview-header">
-          <div>
-            <h3>团队成员账号</h3>
-            <p class="member-sub-meta">网页控制台登录账户 · 停用账号将同时自动吊销其会话与名下全部 API Token</p>
-          </div>
-          <span class="count-pill" id="accounts-count-pill">0 人</span>
-        </div>
-
-        <p class="notice" id="accounts-permission-notice" role="status" hidden></p>
-
-        <div class="records members-records" id="accounts-table-wrap" hidden>
-          <table>
-            <caption class="visually-hidden">当前团队成员账号清单</caption>
-            <thead>
-              <tr>
-                <th scope="col">成员 / 登录账号</th>
-                <th scope="col">团队角色</th>
-                <th scope="col">账号状态</th>
-                <th scope="col">名下活跃 Token</th>
-                <th scope="col">最近登录</th>
-                <th scope="col">管理操作</th>
-              </tr>
-            </thead>
-            <tbody id="accounts-tbody"></tbody>
-          </table>
-        </div>
-        <div class="empty-state" id="accounts-empty">
-          <p id="accounts-empty-text">以维护者身份登录后可查看和添加团队成员账号。</p>
-        </div>
-      </section>
-
-      <!-- SECTION B: API TOKENS FOR SKILL / MCP / NPU -->
-      <section class="panel subview-panel members-table-panel">
-        <div class="subview-header">
-          <div>
-            <h3>API Token（Skill / MCP / NPU 容器专用）</h3>
-            <p class="member-sub-meta">供命令行与 AI Agent 无交互访问；每把 Token 均绑定创建人并可随时单独吊销或轮换</p>
-          </div>
-          <button class="button button-ghost button-sm" id="member-issue-btn" type="button" disabled>+ 签发团队 API Token</button>
-        </div>
-
-        <div class="members-toolbar">
-          <div class="filter-bar" id="member-status-pills" role="group" aria-label="按 Token 状态筛选">
-            <button type="button" class="filter-pill" data-member-status="" aria-pressed="true" disabled>全部</button>
-            <button type="button" class="filter-pill" data-member-status="active" aria-pressed="false" disabled>活跃</button>
-            <button type="button" class="filter-pill" data-member-status="expiring_soon" aria-pressed="false" disabled>即将过期</button>
-            <button type="button" class="filter-pill" data-member-status="expired" aria-pressed="false" disabled>已过期</button>
-            <button type="button" class="filter-pill" data-member-status="revoked" aria-pressed="false" disabled>已吊销</button>
-          </div>
-          <div class="search-field member-search-field">
-            <span class="search-icon" aria-hidden="true"></span>
-            <input id="member-search-input" type="search" placeholder="按备注、归属人、UUID 或权限筛选..." autocomplete="off" disabled>
+          <div class="inline-options">
+            <a class="btn btn-emerald btn-sm" id="link-download-contest-kit" href="/api/v1/skills/contest-kit.zip" download="ascendc-op-contest-kit-v2.5.1.zip">下载主战竞赛技能包 (v2.5.1 ZIP · 含脚本/模板)</a>
+            <a class="btn btn-ghost btn-sm" id="link-download-skill-core" href="/api/v1/skills/core.md" download="SKILL.md">仅下载极薄协议 SKILL.md</a>
+            <span class="panel-subtitle">含 Stage 3.5 七招与工具脚本；已挂载的 NPU / 提测端后台每 5 分钟也会自动检测并热更新</span>
           </div>
         </div>
 
-        <p class="notice" id="members-permission-notice" role="status" hidden></p>
-
-        <div class="records members-records" id="members-table-wrap" hidden>
-          <table>
-            <caption class="visually-hidden">当前团队 API Token 凭据清单</caption>
-            <thead>
-              <tr>
-                <th scope="col">Token 备注 / 归属人</th>
-                <th scope="col">状态</th>
-                <th scope="col">权限范围</th>
-                <th scope="col">贡献与活跃</th>
-                <th scope="col">有效期</th>
-                <th scope="col">管理操作</th>
-              </tr>
-            </thead>
-            <tbody id="members-tbody"></tbody>
-          </table>
+        <!-- Sub-tab 2: 挂载 NPU 算力 -->
+        <div id="onboard-pane-npu" hidden>
+          <div class="alert-banner alert-info">
+            <span>请在<strong>有昇腾 910B 卡的服务器（如 npu5 / npu6）</strong>粘贴运行。命令会自动下载脚本并放后台常驻，关终端或断 SSH 不会掉线。</span>
+          </div>
+          <div class="inline-options">
+            <div class="seg-tabs" role="group" aria-label="算力共享方式">
+              <button class="seg-tab is-active" id="npu-vis-shared" type="button">共享给战队</button>
+              <button class="seg-tab" id="npu-vis-personal" type="button">仅自己用</button>
+            </div>
+            <label class="form-label" for="onboard-npu-device">Device ID</label>
+            <input class="form-input form-input-sm mono num" id="onboard-npu-device" type="number" min="0" max="15" value="0">
+            <label class="form-label" for="onboard-npu-name">节点名</label>
+            <input class="form-input form-input-sm mono" id="onboard-npu-name" type="text" value="npu-910b-0">
+          </div>
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span>一行后台挂载命令（自动下载 + 断线自愈）</span>
+              <button class="btn btn-sm" id="btn-copy-npu-cmd" type="button">一键复制</button>
+            </div>
+            <pre class="code-pre mono" id="onboard-npu-code"></pre>
+          </div>
+          <div class="panel-subtitle mono">查看状态：python3 ~/.apex-edge/apex_edge.py status　｜　停止：python3 ~/.apex-edge/apex_edge.py stop</div>
         </div>
 
-        <div class="empty-state" id="members-empty">
-          <p id="members-empty-text">接入团队维护者凭据后查看和管理团队 API Token。</p>
+        <!-- Sub-tab 3: 挂载本地提测端 -->
+        <div id="onboard-pane-submitter" hidden>
+          <div class="alert-banner alert-info">
+            <span>请在<strong>本地电脑</strong>（含 CANNJudge 会话文件）粘贴运行。自动后台常驻，Cookie 仅本地读取、绝不上传云端。</span>
+          </div>
+          <div class="inline-options">
+            <div class="seg-tabs" role="group" aria-label="提测通道">
+              <button class="seg-tab is-active" id="sub-kind-probe" type="button">探针端 (probe)</button>
+              <button class="seg-tab" id="sub-kind-main" type="button">主号端 (main)</button>
+            </div>
+            <label class="form-label" for="onboard-session-path">本地会话路径</label>
+            <input class="form-input form-input-sm mono" id="onboard-session-path" type="text" value="~/.cannjudge/session.json">
+          </div>
+          <div class="code-block-wrap">
+            <div class="code-block-head">
+              <span>一行后台挂载命令（自动下载 + 断线自愈）</span>
+              <button class="btn btn-sm" id="btn-copy-sub-cmd" type="button">一键复制</button>
+            </div>
+            <pre class="code-pre mono" id="onboard-sub-code"></pre>
+          </div>
+          <div class="panel-subtitle mono">查看状态：python3 ~/.apex-edge/apex_edge.py status　｜　停止：python3 ~/.apex-edge/apex_edge.py stop</div>
         </div>
-      </section>
+      </div>
     </div>
-  </main>
+  </div>
 
-  <!-- ADD / EDIT USER ACCOUNT DIALOG -->
-  <dialog id="account-dialog" aria-labelledby="account-dialog-title">
-    <div class="dialog-head">
-      <span class="eyebrow" id="account-dialog-eyebrow">TEAM ACCOUNT</span>
-      <h2 id="account-dialog-title">添加成员账号</h2>
-    </div>
-    <p class="dialog-description" id="account-dialog-desc">创建团队内部成员登录账号（用户名或邮箱均可），账号关闭公开注册，仅维护者可添加。</p>
-
-    <form id="account-form">
-      <input type="hidden" id="account-edit-id" value="">
-
-      <div class="two-col-fields">
-        <div id="account-username-group">
-          <label class="field-label" for="account-username-input">登录账号（用户名或邮箱）</label>
-          <input id="account-username-input" type="text" maxlength="80" placeholder="例如：zhangsan 或 zhang@lab.cn" required autocomplete="off">
-        </div>
+  <!-- Diff Preview Modal -->
+  <div class="modal-backdrop" id="diff-modal" role="dialog" aria-modal="true" aria-labelledby="diff-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
         <div>
-          <label class="field-label" for="account-display-input">成员显示名</label>
-          <input id="account-display-input" type="text" maxlength="80" placeholder="例如：张三" required autocomplete="off">
+          <h2 class="modal-title" id="diff-modal-title">实验改动详情</h2>
+          <div class="panel-subtitle mono" id="diff-modal-sub">--</div>
         </div>
+        <button class="icon-btn" id="btn-close-diff" type="button" aria-label="关闭改动详情">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
       </div>
-
-      <label class="field-label" for="account-role-select">团队角色</label>
-      <select id="account-role-select" class="select-input">
-        <option value="contributor">算子研发（contributor — 读写知识、传证据、领复验）</option>
-        <option value="reader">只读成员（reader — 检索与浏览知识库）</option>
-        <option value="maintainer">团队维护者（maintainer — 成员管理、核验证据与发布）</option>
-      </select>
-
-      <div id="account-password-group">
-        <label class="field-label" for="account-password-input" id="account-password-label">初始密码（至少 8 位）</label>
-        <div class="days-row">
-          <input id="account-password-input" class="input-grow" type="text" maxlength="128" placeholder="至少 8 位密码（编辑时留空表示不修改）" autocomplete="new-password">
-          <button type="button" class="copy-chip" id="account-gen-password-btn">随机生成</button>
+      <div class="modal-body">
+        <div class="node-kv">
+          <span>优化假设</span>
+          <span id="diff-hypothesis">--</span>
         </div>
-      </div>
-
-      <p id="account-form-error" class="dialog-error" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="button button-ghost" data-close="account-dialog">取消</button>
-        <button type="submit" class="button button-glow" id="account-form-submit">创建账号</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- CURRENT USER PROFILE / SWITCH WORKSPACE / PASSWORD / LOGOUT DIALOG -->
-  <dialog id="user-account-dialog" aria-labelledby="user-account-title">
-    <div class="dialog-head">
-      <span class="eyebrow">MY ACCOUNT</span>
-      <h2 id="user-account-title">个人账户</h2>
-    </div>
-    <p class="dialog-description" id="user-account-summary"></p>
-
-    <div class="connected-list-box" id="user-workspaces-box">
-      <div class="connected-list-head">
-        <span>我的团队空间（点击切换）</span>
-      </div>
-      <ul class="connected-list" id="user-workspaces-list"></ul>
-    </div>
-
-    <form id="change-password-form" class="change-pw-form">
-      <span class="field-label">修改登录密码</span>
-      <div class="two-col-fields change-pw-fields">
-        <input id="cp-current" type="password" maxlength="128" placeholder="当前密码" required autocomplete="current-password">
-        <input id="cp-new" type="password" minlength="8" maxlength="128" placeholder="新密码（至少 8 位）" required autocomplete="new-password">
-      </div>
-      <p id="cp-error" class="dialog-error" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="button button-ghost" id="logout-button">退出登录</button>
-        <button type="submit" class="button button-glow" id="cp-submit">更新密码</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- ISSUE / EDIT MEMBER DIALOG -->
-  <dialog id="member-dialog" aria-labelledby="member-dialog-title">
-    <div class="dialog-head">
-      <span class="eyebrow" id="member-dialog-eyebrow">MEMBER CREDENTIAL</span>
-      <h2 id="member-dialog-title">签发新成员 Token</h2>
-    </div>
-    <p class="dialog-description" id="member-dialog-desc">为团队成员或 NPU 节点分配最小必要权限。明文 Token 仅在签发完成后展示一次。</p>
-
-    <form id="member-form">
-      <input type="hidden" id="member-edit-id" value="">
-
-      <label class="field-label" for="member-label-input">成员 / 节点备注名</label>
-      <input id="member-label-input" type="text" maxlength="80" placeholder="例如：张三 · npu5 / 复验守护节点" required autocomplete="off">
-
-      <div class="preset-block">
-        <span class="field-label">快捷角色预设</span>
-        <div class="role-presets" id="member-role-presets">
-          <button type="button" class="preset-chip" data-preset="reader">只读成员</button>
-          <button type="button" class="preset-chip" data-preset="contributor">算子研发</button>
-          <button type="button" class="preset-chip" data-preset="verifier">NPU 复验节点</button>
-          <button type="button" class="preset-chip" data-preset="maintainer">团队维护者</button>
-        </div>
-      </div>
-
-      <fieldset class="scope-fieldset">
-        <legend class="field-label">权限范围（Scopes）</legend>
-        <div class="scope-checkbox-grid" id="member-scopes-grid">
-          <label class="scope-option"><input type="checkbox" value="knowledge:read" checked><span><strong>knowledge:read</strong><em>检索与同步快照</em></span></label>
-          <label class="scope-option"><input type="checkbox" value="proposals:write"><span><strong>proposals:write</strong><em>提交候选与四问批次</em></span></label>
-          <label class="scope-option"><input type="checkbox" value="evidence:write"><span><strong>evidence:write</strong><em>上传 msprof 实测证据</em></span></label>
-          <label class="scope-option"><input type="checkbox" value="verification:claim"><span><strong>verification:claim</strong><em>认领与提交复验任务</em></span></label>
-          <label class="scope-option scope-option-warn"><input type="checkbox" value="maintainer:write"><span><strong>maintainer:write</strong><em>审批证据、成员管理与回滚</em></span></label>
-        </div>
-      </fieldset>
-
-      <div id="member-days-group">
-        <label class="field-label" for="member-days-input">有效天数（1–30 天）</label>
-        <div class="days-row">
-          <input id="member-days-input" type="number" min="1" max="30" value="30" required>
-          <button type="button" class="copy-chip" data-days="7">7 天</button>
-          <button type="button" class="copy-chip" data-days="14">14 天</button>
-          <button type="button" class="copy-chip" data-days="30">30 天</button>
-        </div>
-      </div>
-
-      <p id="member-form-error" class="dialog-error" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="button button-ghost" data-close="member-dialog">取消</button>
-        <button type="submit" class="button button-glow" id="member-form-submit">立即签发</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- ONE-TIME TOKEN REVEAL DIALOG -->
-  <dialog id="token-reveal-dialog" aria-labelledby="token-reveal-title">
-    <div class="dialog-head">
-      <span class="eyebrow">ONE-TIME CREDENTIAL</span>
-      <h2 id="token-reveal-title">成员凭据已签发</h2>
-    </div>
-    <p class="dialog-description token-warning-banner">服务端仅保存 SHA-256 摘要，此明文 Token <strong>关闭弹窗后无法再次查看</strong>，请立即复制并发送给对应成员。</p>
-
-    <div class="token-meta-strip" id="token-reveal-meta"></div>
-
-    <div class="token-secret-box">
-      <code id="token-reveal-value"></code>
-      <button type="button" class="button button-glow button-sm" id="token-reveal-copy">复制 Token</button>
-    </div>
-
-    <div class="snippet-block">
-      <div class="snippet-head">
-        <span>一键环境接入命令（本地终端 / NPU 容器）</span>
-        <button type="button" class="copy-chip" id="token-snippet-env-copy">复制</button>
-      </div>
-      <pre class="snippet-code" id="token-snippet-env"></pre>
-    </div>
-
-    <div class="dialog-actions">
-      <button type="button" class="button button-glow" data-close="token-reveal-dialog">我已保存，关闭</button>
-    </div>
-  </dialog>
-
-  <!-- GLOBAL ADMIN CREATE SPACE DIALOG -->
-  <dialog id="admin-space-dialog" aria-labelledby="admin-space-title">
-    <div class="dialog-head">
-      <span class="eyebrow">GLOBAL ADMIN · BOOTSTRAP SPACE</span>
-      <h2 id="admin-space-title">新建团队私有空间</h2>
-    </div>
-    <p class="dialog-description">使用服务端配置的 <code>APEX_GLOBAL_ADMIN_TOKEN</code> 创建新私有空间与团队，并直接签发首个团队维护者 Token。</p>
-
-    <form id="admin-space-form">
-      <label class="field-label" for="admin-token-input">全局管理员 Token（APEX_GLOBAL_ADMIN_TOKEN）</label>
-      <input id="admin-token-input" type="password" maxlength="200" placeholder="输入服务端配置的全局管理员凭据" required autocomplete="off" spellcheck="false">
-      <div class="two-col-fields">
-        <div>
-          <label class="field-label" for="admin-space-slug">空间标识（space_slug）</label>
-          <input id="admin-space-slug" type="text" maxlength="80" placeholder="例如：ascend-team-b" required autocomplete="off">
-        </div>
-        <div>
-          <label class="field-label" for="admin-team-slug">团队标识（team_slug）</label>
-          <input id="admin-team-slug" type="text" maxlength="80" placeholder="例如：team-b" required autocomplete="off">
-        </div>
-      </div>
-      <div class="two-col-fields">
-        <div>
-          <label class="field-label" for="admin-leader-label">负责人备注</label>
-          <input id="admin-leader-label" type="text" maxlength="80" value="团队负责人" required autocomplete="off">
-        </div>
-        <div>
-          <label class="field-label" for="admin-token-days">有效天数（1–30）</label>
-          <input id="admin-token-days" type="number" min="1" max="30" value="30" required>
-        </div>
-      </div>
-      <p id="admin-space-error" class="dialog-error" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="button button-ghost" data-close="admin-space-dialog">取消</button>
-        <button type="submit" class="button button-glow" id="admin-space-submit">创建空间并签发 Token</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- MULTI-TEAM CONNECT & MANAGER DIALOG -->
-  <dialog id="connect-dialog" aria-labelledby="connect-title">
-    <div class="dialog-head">
-      <span class="eyebrow">MULTI-TEAM WORKSPACES</span>
-      <h2 id="connect-title">接入与管理团队空间</h2>
-    </div>
-    <p class="dialog-description">可同时挂载多个团队的 <code>knowledge:read</code> Agent token。所有凭据仅存于当前页面内存。</p>
-
-    <div class="connected-list-box" id="connected-list-box" hidden>
-      <div class="connected-list-head">
-        <span>已接入团队</span>
-        <button type="button" class="link-danger" id="disconnect-all-btn">全部断开</button>
-      </div>
-      <ul class="connected-list" id="connected-teams-list"></ul>
-    </div>
-
-    <form id="connect-form">
-      <label class="field-label" for="team-alias">团队备注名（可选）</label>
-      <input id="team-alias" type="text" maxlength="40" placeholder="例如：FlashAttn 组 / MoE 算子组（留空使用系统团队名）" autocomplete="off">
-      <label class="field-label" for="agent-token">Agent Token</label>
-      <input id="agent-token" type="password" maxlength="128" placeholder="粘贴 apx_... Bearer token" required autocomplete="off" spellcheck="false" aria-describedby="connect-error" autofocus>
-      <p id="connect-error" class="dialog-error" role="status" hidden></p>
-      <div class="dialog-actions">
-        <button type="button" class="button button-ghost" data-close="connect-dialog">关闭</button>
-        <button type="submit" class="button button-glow" id="connect-submit">接入并同步</button>
-      </div>
-    </form>
-  </dialog>
-
-  <!-- SLIDE-OVER DETAIL DRAWER -->
-  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
-  <aside class="detail-drawer" id="detail-drawer" aria-labelledby="drawer-title" aria-hidden="true">
-    <div class="drawer-header">
-      <div>
-        <span class="eyebrow" id="drawer-eyebrow">INSPECTOR</span>
-        <h2 id="drawer-title">候选详情</h2>
-      </div>
-      <div class="drawer-header-actions">
-        <button class="icon-button icon-button-sm" id="drawer-prev" type="button" title="上一条 (↑)" aria-label="上一条" hidden>↑</button>
-        <button class="icon-button icon-button-sm" id="drawer-next" type="button" title="下一条 (↓)" aria-label="下一条" hidden>↓</button>
-        <button class="icon-button icon-button-sm" id="drawer-close" type="button" title="关闭 (Esc)" aria-label="关闭抽屉">✕</button>
+        <div class="alert-banner alert-error" id="diff-fail-reason" hidden></div>
+        <pre class="diff-pre mono" id="diff-patch-content"></pre>
       </div>
     </div>
-    <div class="drawer-body" id="drawer-body"></div>
-  </aside>
+  </div>
 
-  <!-- TOAST -->
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Confirmation Modal -->
+  <div class="modal-backdrop" id="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-header">
+        <h2 class="modal-title" id="confirm-title">确认操作</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-message"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-confirm-cancel" type="button">取消</button>
+        <button class="btn btn-danger" id="btn-confirm-ok" type="button">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Floating Glass Bottom Tab Bar (<=820px only) -->
+  <nav class="mobile-bottom-nav" aria-label="手机端导航">
+    <button class="mobile-nav-item is-active" data-tab="progress" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
+      <span>进度</span>
+    </button>
+    <button class="mobile-nav-item" data-tab="compute" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
+      <span>算力</span>
+    </button>
+    <button class="mobile-nav-item" data-tab="commander" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>
+      <span>指挥</span>
+    </button>
+    <button class="mobile-nav-item" data-tab="team" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+      <span>知识</span>
+    </button>
+  </nav>
+
+  <!-- Toast Container -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
 </body>
 </html>

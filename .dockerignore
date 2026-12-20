@@ -6,4 +6,8 @@
 !migrations/
 !migrations/**
 !alembic.ini
+!skills/
+!skills/**
+!clients/
+!clients/**
 **/__pycache__/

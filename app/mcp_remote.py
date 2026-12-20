@@ -1,0 +1,874 @@
+"""Remote Streamable HTTP MCP Server mounted on FastAPI at `/api/mcp`.
+
+Authenticates every request via `Authorization: Bearer apx_...`, enforces PostgreSQL
+RLS (`apex.space_id` / `apex.team_id`), and exposes 8 coarse-grained workflow tools
+plus 2 read-only skill resources.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from uuid import UUID
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from sqlalchemy import func, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from app.auth import Principal, token_digest
+from app.errors import ApiError
+from app.models import AgentCredential
+from app.platform import commander, probes, workflow
+from app.platform.skill_engine import (
+    get_active_overlay,
+    read_contest_kit_markdown,
+    read_core_skill,
+)
+from app.publisher.models import ReleaseHead
+from app.publisher.schemas import SearchContext, SearchRequest
+from app.publisher.search import search_entries
+
+_NON_TERMINAL_DECISIONS = frozenset(
+    {
+        "pending",
+        "running",
+        "evaluating",
+        "queued_eval",
+        "queued_probe",
+        "queued_main",
+    }
+)
+_SEARCH_CONTEXT_FIELDS = frozenset(
+    {
+        "soc",
+        "arch",
+        "cann",
+        "operator",
+        "family",
+        "dtype",
+        "format",
+        "layout",
+        "total_bytes",
+        "shape",
+        "params",
+        "error_codes",
+        "purpose",
+    }
+)
+
+_mcp_context: ContextVar[tuple[Engine, Principal] | None] = ContextVar(
+    "_mcp_context", default=None
+)
+_ACTIVE_MCP_STREAMS: dict[tuple[UUID, UUID], int] = {}
+_MCP_CONNECT_EVENT_TS: dict[tuple[UUID, UUID], float] = {}
+_MCP_CONNECT_COOLDOWN_SEC = 600.0
+
+
+def _maybe_emit_mcp_connected(
+    engine: Engine,
+    principal: Principal,
+    *,
+    user_agent: str,
+    endpoint: str,
+) -> None:
+    """Emit at most one ``agent.mcp_connected`` live activity event per agent every 10 minutes."""
+    key = (principal.space_id, principal.agent_id)
+    now_mono = time.monotonic()
+    prev_ts = _MCP_CONNECT_EVENT_TS.get(key)
+    if prev_ts is not None and (now_mono - prev_ts) < _MCP_CONNECT_COOLDOWN_SEC:
+        return
+    _MCP_CONNECT_EVENT_TS[key] = now_mono
+
+    try:
+        from app.platform.events import emit_activity
+        from app.platform.models import ActivityEvent
+
+        ua_clean = (user_agent or "MCP Client").strip()[:80]
+        agent_str = str(principal.agent_id)
+        cutoff = datetime.now(timezone.utc) - timedelta(
+            seconds=_MCP_CONNECT_COOLDOWN_SEC
+        )
+        with Session(engine, expire_on_commit=False) as ev_session:
+            ev_session.execute(
+                text(
+                    "SELECT set_config('apex.space_id', :space, true), "
+                    "set_config('apex.team_id', :team, true)"
+                ),
+                {"space": str(principal.space_id), "team": str(principal.team_id)},
+            )
+            recent_rows = list(
+                ev_session.scalars(
+                    select(ActivityEvent)
+                    .where(
+                        ActivityEvent.space_id == principal.space_id,
+                        ActivityEvent.kind == "agent.mcp_connected",
+                        ActivityEvent.created_at >= cutoff,
+                    )
+                    .order_by(ActivityEvent.created_at.desc())
+                    .limit(30)
+                ).all()
+            )
+            if any(
+                isinstance(r.payload_json, dict)
+                and str(r.payload_json.get("agent_id") or "") == agent_str
+                for r in recent_rows
+            ):
+                return
+            emit_activity(
+                ev_session,
+                space_id=principal.space_id,
+                op_slug=None,
+                actor_name=_actor_label(principal),
+                kind="agent.mcp_connected",
+                severity="info",
+                summary=f"Agent 已接入 MCP（{ua_clean}）",
+                payload={
+                    "agent_id": agent_str,
+                    "user_agent": ua_clean,
+                    "endpoint": endpoint[:80],
+                },
+            )
+            ev_session.commit()
+    except Exception:
+        pass
+
+
+def get_active_mcp_stream_agent_ids(space_id: UUID) -> set[str]:
+    """Return agent credential UUID strings currently holding an open /api/mcp stream."""
+    return {
+        str(agent_id)
+        for (sid, agent_id), count in list(_ACTIVE_MCP_STREAMS.items())
+        if sid == space_id and count > 0
+    }
+
+
+mcp_server = FastMCP(
+    "Ascend Apex Platform",
+    stateless_http=True,
+    json_response=True,
+    streamable_http_path="/",
+    transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+)
+
+
+def _parse_uuid(raw: str, label: str) -> UUID:
+    try:
+        return UUID(str(raw).strip())
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ToolError(f"INVALID_{label.upper()}: expected UUID, got {raw!r}") from exc
+
+
+def _actor_label(principal: Principal) -> str:
+    return (
+        principal.display_name
+        or principal.username
+        or f"agent-{str(principal.agent_id)[:8]}"
+    )[:80]
+
+
+def _call_workflow(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        return fn(*args, **kwargs)
+    except ApiError as exc:
+        raise ToolError(f"{exc.code}: {exc.message}") from exc
+    except FileExistsError as exc:
+        raise ToolError(f"CONFLICT: {exc}") from exc
+    except ValueError as exc:
+        raise ToolError(f"INVALID_REQUEST: {exc}") from exc
+
+
+@contextmanager
+def _scoped_session(
+    required_scope: str | None = "knowledge:read",
+) -> Iterator[tuple[Session, Principal]]:
+    ctx = _mcp_context.get()
+    if ctx is None:
+        raise ToolError("UNAUTHENTICATED: missing MCP request authentication context")
+    engine, principal = ctx
+    if required_scope and required_scope not in principal.scopes:
+        raise ToolError(f"FORBIDDEN: missing required scope '{required_scope}'")
+    with Session(engine, expire_on_commit=False) as session:
+        session.execute(
+            text(
+                "SELECT set_config('apex.space_id', :space, true), "
+                "set_config('apex.team_id', :team, true)"
+            ),
+            {"space": str(principal.space_id), "team": str(principal.team_id)},
+        )
+        try:
+            yield session, principal
+            session.commit()
+        except Exception:
+            session.rollback()
+            raise
+
+
+def _extract_header(scope: dict[str, Any], name: bytes) -> str:
+    target = name.lower()
+    for raw_key, raw_val in scope.get("headers") or ():
+        if raw_key.lower() == target:
+            try:
+                return raw_val.decode("latin-1")
+            except Exception:
+                return ""
+    return ""
+
+
+async def _send_json_error(
+    send: Any, status_code: int, code: str, message: str
+) -> None:
+    body = json.dumps({"code": code, "message": message}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+class AuthenticatedMcpApp:
+    """ASGI wrapper validating Bearer `apx_...` tokens before entering FastMCP."""
+
+    def __init__(
+        self,
+        inner_app: Any,
+        app_state_getter: Callable[[], Any],
+    ) -> None:
+        self._inner_app = inner_app
+        self._app_state_getter = app_state_getter
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._inner_app(scope, receive, send)
+            return
+
+        auth_header = _extract_header(scope, b"authorization").strip()
+        scheme, _, token = auth_header.partition(" ")
+        if (
+            scheme.lower() != "bearer"
+            or not token.startswith("apx_")
+            or not 40 <= len(token) <= 128
+            or not token.isascii()
+        ):
+            await _send_json_error(
+                send,
+                401,
+                "UNAUTHENTICATED",
+                "A valid Bearer apx_... agent credential is required",
+            )
+            return
+
+        state = self._app_state_getter()
+        engine: Engine | None = getattr(state, "database_engine", None)
+        if engine is None:
+            await _send_json_error(
+                send,
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Database engine is not initialized",
+            )
+            return
+
+        digest = token_digest(token)
+        principal: Principal | None = None
+        try:
+            with Session(engine, expire_on_commit=False) as auth_session:
+                auth_session.execute(
+                    text("SELECT set_config('apex.token_hash', :digest, true)"),
+                    {"digest": digest},
+                )
+                credential = auth_session.scalar(
+                    select(AgentCredential).where(
+                        AgentCredential.token_hash == digest,
+                        AgentCredential.revoked_at.is_(None),
+                        AgentCredential.expires_at > func.now(),
+                    )
+                )
+                if credential is not None:
+                    auth_session.execute(
+                        text(
+                            "SELECT set_config('apex.space_id', :space, true), "
+                            "set_config('apex.team_id', :team, true)"
+                        ),
+                        {
+                            "space": str(credential.space_id),
+                            "team": str(credential.team_id),
+                        },
+                    )
+                    principal = Principal(
+                        agent_id=credential.id,
+                        space_id=credential.space_id,
+                        team_id=credential.team_id,
+                        scopes=frozenset(credential.scopes),
+                        user_id=credential.owner_user_id,
+                        display_name=credential.label,
+                        auth_method="token",
+                    )
+        except Exception:
+            await _send_json_error(
+                send,
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Unable to verify credential against database",
+            )
+            return
+
+        if principal is None:
+            await _send_json_error(
+                send,
+                401,
+                "UNAUTHENTICATED",
+                "Invalid, expired, or revoked agent credential",
+            )
+            return
+
+        # Best-effort connection telemetry touch (never blocks MCP call)
+        try:
+            fwd = _extract_header(scope, b"x-forwarded-for").split(",")[0].strip()
+            client_pair = scope.get("client")
+            ip = (fwd or (str(client_pair[0]) if client_pair else ""))[:64]
+            ua = _extract_header(scope, b"user-agent")[:200]
+            with engine.begin() as conn:
+                conn.execute(
+                    text("SELECT hub_touch_agent_connection(:cid, :ip, :ua, :ep)"),
+                    {
+                        "cid": principal.agent_id,
+                        "ip": ip,
+                        "ua": ua,
+                        "ep": f"{scope.get('method', 'POST')} /api/mcp",
+                    },
+                )
+            _maybe_emit_mcp_connected(
+                engine,
+                principal,
+                user_agent=ua,
+                endpoint=f"{scope.get('method', 'POST')} /api/mcp",
+            )
+        except Exception:
+            pass
+
+        forward_scope = scope
+        if not scope.get("path"):
+            forward_scope = {**scope, "path": "/"}
+
+        ctx_token = _mcp_context.set((engine, principal))
+        stream_key = (principal.space_id, principal.agent_id)
+        is_stream = str(scope.get("method", "")).upper() == "GET"
+        if is_stream:
+            _ACTIVE_MCP_STREAMS[stream_key] = _ACTIVE_MCP_STREAMS.get(stream_key, 0) + 1
+        try:
+            await self._inner_app(forward_scope, receive, send)
+        finally:
+            if is_stream:
+                rem = _ACTIVE_MCP_STREAMS.get(stream_key, 1) - 1
+                if rem <= 0:
+                    _ACTIVE_MCP_STREAMS.pop(stream_key, None)
+                else:
+                    _ACTIVE_MCP_STREAMS[stream_key] = rem
+            _mcp_context.reset(ctx_token)
+
+
+def create_mcp_asgi_app(app_state_getter: Callable[[], Any]) -> AuthenticatedMcpApp:
+    """Create the authenticated Streamable HTTP MCP ASGI app and initialize session manager."""
+    inner_app = mcp_server.streamable_http_app()
+    return AuthenticatedMcpApp(inner_app, app_state_getter)
+
+
+# ---------------------------------------------------------------------------
+# 8 Coarse-Grained Workflow Tools (Single Source of Truth: app.platform.workflow)
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.tool()
+def wf_get_op_overview(op_slug: str | None = None) -> dict[str, Any]:
+    """Return workflow overview for one operator or the ROI-ranked team operator summary."""
+    with _scoped_session() as (session, principal):
+        result = _call_workflow(
+            workflow.get_op_overview,
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+        )
+        ops = list(result.get("ops") or [])
+        recommended = next(
+            (
+                item["op_slug"]
+                for item in ops
+                if item.get("bench_mode") != "HALT_FOR_HUMAN"
+            ),
+            ops[0]["op_slug"] if ops else None,
+        )
+        commander_block = (
+            commander.get_commander_block(session, principal.space_id, op_slug)
+            if op_slug
+            else None
+        )
+        return {
+            **result,
+            "space_id": str(principal.space_id),
+            "operators": ops,
+            "recommended_op_slug": recommended,
+            **({"commander_block": commander_block} if commander_block else {}),
+        }
+
+
+@mcp_server.tool()
+def wf_claim_task(
+    op_slug: str | None = None,
+    prefer_bucket: str | None = None,
+    client_skill_version: str = "1.0.0",
+    client_contest_kit_version: str = "",
+    client_contest_kit_sha256: str = "",
+    handoff_ack: str = "",
+) -> dict[str, Any]:
+    """Claim an exclusive bucket lease with skill/contest-kit version handshake and FORCE_HANDOFF gate.
+
+    Pass local contest-kit version/sha256 (from ~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json,
+    or 'none' if not installed yet) so Hub returns INSTALL_REQUIRED / UPGRADE_REQUIRED / UP_TO_DATE.
+    If FORCE_HANDOFF is active for your current lease, pass handoff_ack (>=10 chars) summarizing reset/handoff.
+    """
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            workflow.claim_task,
+            session,
+            principal.space_id,
+            user_id=principal.user_id,
+            actor_name=_actor_label(principal),
+            agent_id=str(principal.agent_id),
+            op_slug=op_slug,
+            prefer_bucket=prefer_bucket,
+            client_skill_version=client_skill_version,
+            client_contest_kit_version=client_contest_kit_version,
+            client_contest_kit_sha256=client_contest_kit_sha256,
+            handoff_ack=handoff_ack,
+        )
+        target_op = res.get("op_slug") or op_slug
+        cmd_block = (
+            commander.get_commander_block(session, principal.space_id, str(target_op))
+            if target_op
+            else None
+        )
+        return {
+            **res,
+            "claimed": res.get("status") == "CLAIMED",
+            **({"commander_block": cmd_block} if cmd_block else {}),
+        }
+
+
+def _compact_report_text(raw: str, max_chars: int = 360) -> str:
+    """Normalize downstream report text into a clean compact summary without raw log bloat."""
+    lines = [ln.strip() for ln in (raw or "").splitlines() if ln.strip()]
+    joined = " | ".join(lines)
+    return joined[:max_chars]
+
+
+@mcp_server.tool()
+def wf_heartbeat(
+    task_id: str,
+    progress_note: str = "",
+    fulfilled_directive_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Extend an active bucket lease and check base_rev/commander_block. Keep progress_note a distilled <=80-token summary (no raw logs). Pass fulfilled_directive_ids to auto-mark completed commander directives."""
+    bucket_uuid = _parse_uuid(task_id, "task_id")
+    clean_note = _compact_report_text(progress_note, max_chars=280)
+    fulfill_uuids = [
+        _parse_uuid(d, "fulfilled_directive_ids")
+        for d in (fulfilled_directive_ids or [])
+        if str(d).strip()
+    ]
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            workflow.heartbeat_task,
+            session,
+            principal.space_id,
+            task_id=bucket_uuid,
+            agent_id=str(principal.agent_id),
+            progress_note=clean_note,
+        )
+        target_op = res.get("op_slug")
+        auto_fulfilled: list[str] = []
+        if fulfill_uuids and target_op:
+            auto_fulfilled = commander.auto_fulfill_directives(
+                session,
+                principal.space_id,
+                op_slug=str(target_op),
+                directive_ids=fulfill_uuids,
+                kinds={"REDIRECT", "REQUEST_PROBE"},
+                reason=clean_note or "Agent 心跳回报指令已完成",
+                actor_name=_actor_label(principal),
+            )
+        cmd_block = (
+            commander.get_commander_block(session, principal.space_id, str(target_op))
+            if target_op
+            else None
+        )
+        return {
+            "ok": True,
+            **res,
+            **({"auto_fulfilled_directives": auto_fulfilled} if auto_fulfilled else {}),
+            **({"commander_block": cmd_block} if cmd_block else {}),
+        }
+
+
+@mcp_server.tool()
+def wf_query_kb(
+    scope: dict[str, Any] | None = None,
+    query: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Search the team's latest published Layer 1 knowledge release."""
+    with _scoped_session() as (session, principal):
+        head = session.get(ReleaseHead, principal.space_id)
+        if head is None or head.head_seq is None or int(head.head_seq) <= 0:
+            return {
+                "release": 0,
+                "items": [],
+                "next_cursor": None,
+                "message": "No Layer 1 knowledge release published yet",
+            }
+
+        raw_scope = scope if isinstance(scope, dict) else {}
+        ctx_kwargs: dict[str, Any] = {}
+        extra_params: dict[str, Any] = {}
+        for key, value in raw_scope.items():
+            if value is None:
+                continue
+            if key in _SEARCH_CONTEXT_FIELDS:
+                ctx_kwargs[key] = value
+            elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                extra_params[key] = value
+
+        if extra_params:
+            existing_params = (
+                dict(ctx_kwargs.get("params") or {})
+                if isinstance(ctx_kwargs.get("params"), dict)
+                else {}
+            )
+            existing_params.update(extra_params)
+            ctx_kwargs["params"] = existing_params
+
+        try:
+            context = SearchContext.model_validate(ctx_kwargs)
+        except Exception:
+            # Graceful fallback if caller supplies non-standard scope values
+            context = SearchContext()
+
+        safe_limit = max(1, min(int(limit or 20), 50))
+        req = SearchRequest(
+            release=int(head.head_seq),
+            query=(query or "")[:500],
+            context=context,
+            limit=safe_limit,
+            cursor=0,
+        )
+        result = search_entries(session, principal.space_id, req)
+        return result.model_dump(mode="json")
+
+
+@mcp_server.tool()
+def wf_submit_candidate(
+    task_id: str,
+    base_rev: int,
+    diff_patch: str,
+    hypothesis: str,
+    strategy_tag: str = "",
+    probe_id: str | None = None,
+    target_signature: str = "",
+    fulfilled_directive_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Submit a single-variable diff patch on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional probe_id/target_signature to auto-close a reserved probe or fulfilled_directive_ids to mark commander directives completed."""
+    bucket_uuid = _parse_uuid(task_id, "task_id")
+    probe_uuid = _parse_uuid(probe_id, "probe_id") if probe_id else None
+    fulfill_uuids = [
+        _parse_uuid(d, "fulfilled_directive_ids")
+        for d in (fulfilled_directive_ids or [])
+        if str(d).strip()
+    ]
+    clean_hypothesis = _compact_report_text(hypothesis, max_chars=360)
+    if not clean_hypothesis:
+        raise ToolError(
+            "HYPOTHESIS_REQUIRED: non-empty single-variable hypothesis is required"
+        )
+
+    with _scoped_session("proposals:write") as (session, principal):
+        overlay = get_active_overlay(
+            session, principal.space_id, for_probe_exploration=True
+        )
+        applied_rule_ids = list(overlay.get("applied_rule_ids") or [])
+        res = _call_workflow(
+            workflow.submit_candidate,
+            session,
+            principal.space_id,
+            user_id=principal.user_id,
+            actor_name=_actor_label(principal),
+            agent_id=str(principal.agent_id),
+            task_id=bucket_uuid,
+            base_rev=int(base_rev),
+            diff_patch=diff_patch,
+            hypothesis=clean_hypothesis,
+            strategy_tag=(strategy_tag or "").strip()[:80],
+            applied_rule_ids=applied_rule_ids,
+            probe_id=probe_uuid,
+            target_signature=(target_signature or "").strip()[:160],
+        )
+        target_op = res.get("op_slug")
+        auto_fulfilled: list[str] = []
+        if fulfill_uuids and target_op and res.get("decision") == "queued_eval":
+            auto_fulfilled = commander.auto_fulfill_directives(
+                session,
+                principal.space_id,
+                op_slug=str(target_op),
+                directive_ids=fulfill_uuids,
+                kinds={"REDIRECT", "REQUEST_PROBE"},
+                reason=f"已按指令提交候选（{strategy_tag or 'candidate'}）",
+                actor_name=_actor_label(principal),
+            )
+        cmd_block = (
+            commander.get_commander_block(session, principal.space_id, str(target_op))
+            if target_op
+            else None
+        )
+        return {
+            "accepted": res.get("decision") == "queued_eval",
+            **res,
+            "applied_rule_ids": applied_rule_ids,
+            **({"auto_fulfilled_directives": auto_fulfilled} if auto_fulfilled else {}),
+            **({"commander_block": cmd_block} if cmd_block else {}),
+        }
+
+
+@mcp_server.tool()
+def wf_poll_run(run_id: str) -> dict[str, Any]:
+    """Poll evaluation status, gate telemetry, and judge verdict for an experiment run."""
+    run_uuid = _parse_uuid(run_id, "run_id")
+    with _scoped_session() as (session, principal):
+        res = _call_workflow(workflow.poll_run, session, principal.space_id, run_uuid)
+        return {
+            **res,
+            "terminal": res.get("decision") not in _NON_TERMINAL_DECISIONS,
+        }
+
+
+@mcp_server.tool()
+def wf_report_calibration(
+    op_slug: str,
+    counterexample_spec: dict[str, Any],
+    verified_rho: float,
+    verified_tau: float | None = None,
+) -> dict[str, Any]:
+    """Report calibrated local benchmark correlation to clear CALIBRATE_BENCH mode."""
+    if not isinstance(verified_rho, (int, float)) or isinstance(verified_rho, bool):
+        raise ToolError("INVALID_RHO: verified_rho must be a finite float in [-1, 1]")
+    rho_val = float(verified_rho)
+    if not math.isfinite(rho_val) or not -1.0 <= rho_val <= 1.0:
+        raise ToolError("INVALID_RHO: verified_rho must be in [-1.0, 1.0]")
+
+    tau_val: float | None = None
+    if verified_tau is not None:
+        if not isinstance(verified_tau, (int, float)) or isinstance(verified_tau, bool):
+            raise ToolError(
+                "INVALID_TAU: verified_tau must be a finite float in [-1, 1]"
+            )
+        tau_val = float(verified_tau)
+        if not math.isfinite(tau_val) or not -1.0 <= tau_val <= 1.0:
+            raise ToolError("INVALID_TAU: verified_tau must be in [-1.0, 1.0]")
+
+    if not isinstance(counterexample_spec, dict):
+        raise ToolError("INVALID_SPEC: counterexample_spec must be a JSON object")
+
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            workflow.report_calibration,
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+            actor_name=_actor_label(principal),
+            counterexample_spec=counterexample_spec,
+            verified_rho=rho_val,
+            verified_tau=tau_val,
+        )
+        return {
+            "ok": True,
+            "restored": res.get("bench_mode") == "NORMAL",
+            **res,
+        }
+
+
+@mcp_server.tool()
+def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
+    """Release an active bucket lease cleanly. Summarize reason as '[verified] | [blocker/root cause] | [next step]' (<=120 tok, no raw logs) for handoff."""
+    bucket_uuid = _parse_uuid(task_id, "task_id")
+    clean_reason = _compact_report_text(reason, max_chars=360)
+    with _scoped_session("proposals:write") as (session, principal):
+        agent_arg = (
+            "" if "maintainer:write" in principal.scopes else str(principal.agent_id)
+        )
+        return _call_workflow(
+            workflow.release_task,
+            session,
+            principal.space_id,
+            task_id=bucket_uuid,
+            agent_id=agent_arg,
+            reason=clean_reason,
+        )
+
+
+@mcp_server.tool()
+def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
+    """Query team-wide shared probe facts, recent probe records, and in-flight probes to avoid redundant probing."""
+    with _scoped_session("knowledge:read") as (session, principal):
+        return _call_workflow(
+            probes.query_probes, session, principal.space_id, op_slug=op_slug
+        )
+
+
+@mcp_server.tool()
+def wf_reserve_probe(
+    op_slug: str,
+    target_signature: str,
+    probe_kind: str = "hidden_score",
+    hypothesis: str = "",
+    force: bool = False,
+    directive_id: str | None = None,
+    mechanism_tags: list[str] | None = None,
+    override_ban: bool = False,
+) -> dict[str, Any]:
+    """Reserve a probe before submitting; enforces BAN_HYPOTHESIS gates, reuses completed facts (DUPLICATE_REUSED), or merges in-flight probes (IN_FLIGHT_WAIT)."""
+    clean_hyp = _compact_report_text(hypothesis, max_chars=360)
+    did = _parse_uuid(directive_id, "directive_id") if directive_id else None
+    with _scoped_session("proposals:write") as (session, principal):
+        return _call_workflow(
+            probes.reserve_probe,
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+            probe_kind=probe_kind,
+            target_signature=target_signature,
+            hypothesis=clean_hyp,
+            author_name=_actor_label(principal),
+            force=force,
+            directive_id=did,
+            mechanism_tags=mechanism_tags,
+            override_ban=override_ban,
+        )
+
+
+@mcp_server.tool()
+def wf_record_probe_result(
+    op_slug: str,
+    target_signature: str,
+    conclusion: str,
+    probe_id: str | None = None,
+    probe_kind: str = "hidden_score",
+    score: float | None = None,
+    est_hid: float | None = None,
+    vis_times: list[float] | None = None,
+    node_noise_tag: str | None = None,
+    facts: list[dict[str, Any]] | None = None,
+    directive_id: str | None = None,
+) -> dict[str, Any]:
+    """Record a completed probe as a distilled, noise-checked factual conclusion (<=120 tok) and verify linked work-order directive_id."""
+    pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
+    did = _parse_uuid(directive_id, "directive_id") if directive_id else None
+    clean_conclusion = _compact_report_text(conclusion, max_chars=500)
+    with _scoped_session("proposals:write") as (session, principal):
+        return _call_workflow(
+            probes.complete_probe,
+            session,
+            principal.space_id,
+            probe_id=pid,
+            op_slug=op_slug,
+            probe_kind=probe_kind,
+            target_signature=target_signature,
+            status="completed",
+            score=score,
+            vis_times=vis_times,
+            est_hid=est_hid,
+            node_noise_tag=node_noise_tag,
+            conclusion=clean_conclusion,
+            facts=facts,
+            actor_name=_actor_label(principal),
+            is_maintainer="maintainer:write" in principal.scopes,
+            directive_id=did,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3 Read-Only MCP Resources
+# ---------------------------------------------------------------------------
+
+
+@mcp_server.resource("apex://skill/core.md")
+def resource_core_skill() -> str:
+    """Thin static core SKILL.md with version and optional Ed25519 signature header."""
+    markdown, version, sig_b64, key_id = read_core_skill()
+    header = (
+        f"<!-- apex-core-skill version={version} "
+        f"key_id={key_id or 'unsigned'} "
+        f"signature_ed25519={sig_b64 or 'none'} -->\n"
+    )
+    return header + markdown
+
+
+@mcp_server.resource("apex://skill/contest-kit.md")
+def resource_contest_kit_skill() -> str:
+    """Primary team-collaborative Ascend C 910B contest skill kit (ascendc-op-contest-kit v2.5.0)."""
+    markdown, version = read_contest_kit_markdown()
+    header = (
+        f"<!-- apex-contest-kit name=ascendc-op-contest-kit version={version} -->\n"
+    )
+    return header + markdown
+
+
+@mcp_server.resource("apex://skill/overlay.md")
+def resource_overlay_skill() -> str:
+    """Current team's latest STABLE dynamic skill overlay markdown."""
+    with _scoped_session() as (session, principal):
+        overlay = get_active_overlay(
+            session, principal.space_id, for_probe_exploration=False
+        )
+        header = (
+            f"<!-- apex-skill-overlay release_seq={overlay['release_seq']} "
+            f"status={overlay['status']} "
+            f"key_id={overlay.get('signing_key_id') or 'unsigned'} "
+            f"signature_ed25519={overlay.get('signature_ed25519') or 'none'} -->\n"
+        )
+        body = overlay.get("rendered_md") or (
+            "# Ascend Apex Dynamic Skill Overlay\n- (no active overlay rules)\n"
+        )
+        return header + body
+
+
+__all__ = [
+    "AuthenticatedMcpApp",
+    "create_mcp_asgi_app",
+    "mcp_server",
+    "resource_contest_kit_skill",
+    "resource_core_skill",
+    "resource_overlay_skill",
+    "wf_claim_task",
+    "wf_get_op_overview",
+    "wf_heartbeat",
+    "wf_poll_run",
+    "wf_query_kb",
+    "wf_query_probes",
+    "wf_record_probe_result",
+    "wf_release_task",
+    "wf_report_calibration",
+    "wf_reserve_probe",
+    "wf_submit_candidate",
+]

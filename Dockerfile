@@ -15,6 +15,9 @@ WORKDIR /opt/hub
 COPY --from=dependencies /opt/hub/.venv ./.venv
 COPY app ./app
 COPY migrations ./migrations
+COPY skills ./skills
+COPY clients ./clients
 COPY alembic.ini ./
+RUN mkdir -p /var/lib/apex/snapshots && chown -R 10001:10001 /var/lib/apex/snapshots
 USER 10001:10001
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

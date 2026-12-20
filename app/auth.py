@@ -233,6 +233,8 @@ def get_principal(
             credential.space_id,
             credential.team_id,
             frozenset(credential.scopes),
+            user_id=credential.owner_user_id,
+            display_name=credential.label,
             auth_method="token",
         )
 

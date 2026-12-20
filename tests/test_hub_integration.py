@@ -235,15 +235,30 @@ def test_idempotency_and_rls(hub):
 
 def test_dashboard_shell_serves_same_origin_assets():
     with TestClient(app) as client:
+        root = client.get("/", follow_redirects=False)
+        assert root.status_code == 302
+        assert root.headers["location"] == "/login"
+
+        login = client.get("/login")
+        assert login.status_code == 200
+        assert "connect-src 'self'" in login.headers["content-security-policy"]
+        assert "API Token" not in login.text
+
+        join = client.get("/join/sample-code")
+        assert join.status_code == 200
+        assert "connect-src 'self'" in join.headers["content-security-policy"]
+
         page = client.get("/manage")
         assert page.status_code == 200
-        assert "运行概览" in page.text
-        assert "知识流转全景" in page.text
+        assert "冲榜进度" in page.text
+        assert "算力与提测" in page.text
+        assert "战队与知识库" in page.text
         assert page.headers["cache-control"] == "no-store"
         assert "connect-src 'self'" in page.headers["content-security-policy"]
-        assert client.get("/manage/assets/dashboard.css").status_code == 200
-        assert client.get("/manage/assets/dashboard.js").status_code == 200
-        assert client.get("/manage/assets/flow.js").status_code == 200
+        assert client.get("/manage/assets/platform.css").status_code == 200
+        assert client.get("/manage/assets/platform.js").status_code == 200
+        assert client.get("/manage/assets/login.js").status_code == 200
+        assert client.get("/manage/assets/join.js").status_code == 200
 
 
 def test_batch_atomicity_and_replay(hub):

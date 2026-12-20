@@ -1,0 +1,40 @@
+# Production Caddy reverse proxy snippet for Ascend Apex Hub
+# Merge into /opt/aigateway/caddy/Caddyfile on the production host.
+
+apex-hub.youoy77.top {
+    # Web Server-Sent Events (SSE): disable response buffering for immediate push
+    @sse path /api/v1/events/stream
+    handle @sse {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    # Streamable HTTP MCP transport: disable buffering for long-lived streams
+    @mcp path /api/mcp /api/mcp/*
+    handle @mcp {
+        reverse_proxy 127.0.0.1:8000 {
+            flush_interval -1
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+            transport http {
+                read_timeout 0
+                write_timeout 0
+            }
+        }
+    }
+
+    # Standard API, snapshot upload/download, and Web UI
+    handle {
+        reverse_proxy 127.0.0.1:8000 {
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Forwarded-Proto {scheme}
+        }
+    }
+}

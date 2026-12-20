@@ -45,6 +45,9 @@ class ApiRequestMiddleware:
             await self.app(scope, receive, send)
             return
 
+        if scope["path"] == "/api/mcp":
+            scope = {**scope, "path": "/api/mcp/"}
+
         identifier = uuid4()
         scope.setdefault("state", {})["request_id"] = identifier
         if scope["path"].startswith("/api/v1/") and scope["method"] in {
@@ -52,14 +55,22 @@ class ApiRequestMiddleware:
             "PUT",
             "PATCH",
         }:
+            path = scope["path"]
+            is_large_upload = path.endswith("/snapshots") or path.endswith(
+                "/candidates"
+            )
+            max_body_bytes = 16 * 1024 * 1024 if is_large_upload else 256 * 1024
+            limit_label = "16 MiB" if is_large_upload else "256 KiB"
             body = bytearray()
             while True:
                 message = await receive()
                 if message["type"] == "http.disconnect":
                     return
-                if len(body) + len(message.get("body", b"")) > 256 * 1024:
+                if len(body) + len(message.get("body", b"")) > max_body_bytes:
                     error = ApiError(
-                        413, "PAYLOAD_TOO_LARGE", "Maximum request body is 256 KiB"
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        f"Maximum request body is {limit_label}",
                     )
                     await error_response(error, identifier)(scope, receive, send)
                     return
