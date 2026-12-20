@@ -202,6 +202,7 @@ export function initCommanderModule(ctx) {
     editingTemplateId: null,
     editingTemplateKey: null,
     composerBusy: false,
+    gatesOpen: false,
     commandCenterRefreshTimer: null,
     commandCenterRefreshInFlight: false,
     commandCenterRefreshPending: false,
@@ -1491,54 +1492,98 @@ export function initCommanderModule(ctx) {
       streamBox?.appendChild(row);
     }
 
-    // 1. Pinned Inline Approval Gateways (pending_approval directives)
+    // 1. Collapsible Approval Tray (pending_approval directives, Apple Pro / Claude editorial style)
     const pendingDirs = dirs.filter((d) => d.status === 'pending_approval' && !mirroredDirectiveIds.has(d.id));
-    if (gateBox) gateBox.hidden = pendingDirs.length === 0;
-    for (const d of pendingDirs) {
-      const gate = makeEl('div', 'harness-gate');
-      const head = makeEl('div', 'harness-row-head');
-      const left = makeEl('div', 'op-tags-row');
-      left.appendChild(makeSvgIcon(ICONS.alert, 'harness-svg-warn'));
-      left.appendChild(makeBadge('待队长审批', 'amber'));
-      left.appendChild(makeBadge(d.op_slug, 'cobalt', true));
-      left.appendChild(makeBadge(DIRECTIVE_KIND_ZH[d.directive_kind] || d.directive_kind, 'crimson'));
-      head.appendChild(left);
-      head.appendChild(makeEl('span', 'panel-subtitle mono', `${d.created_by || 'AI 总指挥'} · ${fmtRelativeAge(d.created_at)}`));
-      gate.appendChild(head);
-      gate.appendChild(makeEl('div', 'harness-row-title', d.title));
-      if (d.body) gate.appendChild(makeEl('div', 'harness-row-body', d.body));
-      if (state.isCaptain) {
-        const actions = makeEl('div', 'node-controls');
-        const okBtn = makeEl('button', 'btn btn-emerald btn-xs', '批准生效并注入 MCP');
-        okBtn.type = 'button';
-        okBtn.addEventListener('click', () =>
-          withBusyButton(okBtn, async () => {
-            try {
-              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/approve`, { method: 'POST' });
-              showToast('高危指令已批准并自动注入全队 MCP', 'success');
-              await loadCommanderTab();
-            } catch (err) {
-              showToast(`批准失败：${err.message}`, 'error');
-            }
-          })
+    if (gateBox) {
+      gateBox.className = 'harness-approval-gates cc-gate-tray';
+      gateBox.hidden = pendingDirs.length === 0;
+    }
+    if (pendingDirs.length > 0 && gateBox) {
+      const firstDir = pendingDirs[0];
+      const bar = makeEl('button', `cc-gate-bar${hState.gatesOpen ? ' is-open' : ''}`);
+      bar.type = 'button';
+      bar.setAttribute('aria-expanded', String(Boolean(hState.gatesOpen)));
+
+      const barLeft = makeEl('span', 'cc-gate-bar-left');
+      barLeft.appendChild(makeEl('span', 'cc-gate-dot'));
+      barLeft.appendChild(makeEl('span', 'cc-gate-label', '待队长审批'));
+      barLeft.appendChild(makeEl('span', 'cc-gate-count mono num', String(pendingDirs.length)));
+      const previewTxt = firstDir
+        ? `${firstDir.op_slug} · ${String(firstDir.title || '').slice(0, 32)}${pendingDirs.length > 1 ? ` 等 ${pendingDirs.length} 项` : ''}`
+        : '';
+      if (previewTxt) barLeft.appendChild(makeEl('span', 'cc-gate-preview', previewTxt));
+
+      const barRight = makeEl('span', 'cc-gate-toggle');
+      const toggleText = makeEl('span', '', hState.gatesOpen ? '收起' : '展开处理');
+      const chevron = makeEl('span', 'cc-gate-chevron');
+      chevron.setAttribute('aria-hidden', 'true');
+      barRight.append(toggleText, chevron);
+      bar.append(barLeft, barRight);
+
+      const list = makeEl('div', 'cc-gate-list');
+      list.hidden = !hState.gatesOpen;
+      bar.addEventListener('click', () => {
+        hState.gatesOpen = !hState.gatesOpen;
+        bar.classList.toggle('is-open', hState.gatesOpen);
+        bar.setAttribute('aria-expanded', String(hState.gatesOpen));
+        toggleText.textContent = hState.gatesOpen ? '收起' : '展开处理';
+        list.hidden = !hState.gatesOpen;
+      });
+
+      for (const d of pendingDirs) {
+        const isHigh = d.directive_kind === 'BAN_HYPOTHESIS' || d.directive_kind === 'FORCE_HANDOFF';
+        const gate = makeEl('div', `cc-gate-card${isHigh ? ' is-high' : ''}`);
+        const head = makeEl('div', 'cc-gate-card-head');
+        const tags = makeEl('div', 'cc-gate-tags');
+        tags.appendChild(makeEl('span', 'cc-gate-op mono', d.op_slug));
+        tags.appendChild(
+          makeEl(
+            'span',
+            `cc-gate-kind${isHigh ? ' is-high' : ' is-warn'}`,
+            DIRECTIVE_KIND_ZH[d.directive_kind] || d.directive_kind,
+          ),
         );
-        const rejBtn = makeEl('button', 'btn btn-danger btn-xs', '驳回');
-        rejBtn.type = 'button';
-        rejBtn.addEventListener('click', () =>
-          withBusyButton(rejBtn, async () => {
-            try {
-              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/reject`, { method: 'POST' });
-              showToast('已驳回该建议指令', 'success');
-              await loadCommanderTab();
-            } catch (err) {
-              showToast(`驳回失败：${err.message}`, 'error');
-            }
-          })
+        head.append(
+          tags,
+          makeEl('span', 'cc-gate-meta mono', `${d.created_by || 'AI 总指挥'} · ${fmtRelativeAge(d.created_at)}`),
         );
-        actions.append(okBtn, rejBtn);
-        gate.appendChild(actions);
+        gate.appendChild(head);
+        gate.appendChild(makeEl('div', 'cc-gate-title', d.title));
+        if (d.body) gate.appendChild(makeEl('div', 'cc-gate-body', d.body));
+        if (state.isCaptain) {
+          const actions = makeEl('div', 'cc-gate-actions');
+          const okBtn = makeEl('button', 'cc-gate-btn is-approve', '批准生效并注入 MCP');
+          okBtn.type = 'button';
+          okBtn.addEventListener('click', () =>
+            withBusyButton(okBtn, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/approve`, { method: 'POST' });
+                showToast('高危指令已批准并自动注入全队 MCP', 'success');
+                await loadCommanderTab();
+              } catch (err) {
+                showToast(`批准失败：${err.message}`, 'error');
+              }
+            }),
+          );
+          const rejBtn = makeEl('button', 'cc-gate-btn is-reject', '驳回');
+          rejBtn.type = 'button';
+          rejBtn.addEventListener('click', () =>
+            withBusyButton(rejBtn, async () => {
+              try {
+                await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/reject`, { method: 'POST' });
+                showToast('已驳回该建议指令', 'success');
+                await loadCommanderTab();
+              } catch (err) {
+                showToast(`驳回失败：${err.message}`, 'error');
+              }
+            }),
+          );
+          actions.append(okBtn, rejBtn);
+          gate.appendChild(actions);
+        }
+        list.appendChild(gate);
       }
-      gateBox?.appendChild(gate);
+      gateBox.append(bar, list);
     }
 
     // 2. Unified Chronological Stream (Tickets + Directives + Agent/Eval Interactions)
