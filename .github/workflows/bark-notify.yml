@@ -1,0 +1,108 @@
+name: Bark Notify
+
+on:
+  pull_request:
+    types: [opened, closed]
+  workflow_run:
+    workflows: ["CI", "CodeQL", "Dependency Review"]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       (github.event.action == 'opened' ||
+        (github.event.action == 'closed' && github.event.pull_request.merged == true))) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send Bark notification
+        env:
+          BARK_URL: ${{ secrets.BARK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.ref }}
+          RUN_WORKFLOW: ${{ github.event.workflow_run.name }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          bark_url = (os.environ.get("BARK_URL") or "").strip().rstrip("/")
+          if not bark_url:
+              print("BARK_URL secret is not configured; skipping notification.")
+              sys.exit(0)
+          if not bark_url.startswith(("https://", "http://")):
+              print("BARK_URL must start with https:// or http://; skipping.", file=sys.stderr)
+              sys.exit(1)
+
+          event = os.environ.get("EVENT_NAME", "")
+          repo = os.environ.get("REPO_NAME", "Ascend-Apex-Hub")
+          level = "active"
+          url = ""
+
+          if event == "pull_request":
+              number = os.environ.get("PR_NUMBER", "")
+              pr_title = os.environ.get("PR_TITLE", "").strip()[:120]
+              author = os.environ.get("PR_AUTHOR", "")
+              base = os.environ.get("PR_BASE", "")
+              head = os.environ.get("PR_HEAD", "")
+              url = os.environ.get("PR_URL", "")
+              if os.environ.get("PR_ACTION") == "opened":
+                  title = f"[PR #{number}] 待审 · {repo}"
+                  body = f"{pr_title}\n作者: {author} ({head} → {base})"
+              else:
+                  title = f"[PR #{number}] 已合并 · {repo}"
+                  body = f"{pr_title}\n作者: {author} → {base}"
+          else:
+              wf = os.environ.get("RUN_WORKFLOW", "Workflow")
+              branch = os.environ.get("RUN_BRANCH", "")
+              actor = os.environ.get("RUN_ACTOR", "")
+              url = os.environ.get("RUN_URL", "")
+              title = f"[CI 失败] {wf} · {repo}"
+              body = f"分支: {branch}\n触发者: {actor}"
+              level = "timeSensitive"
+
+          payload = {
+              "title": title,
+              "body": body,
+              "group": "AscendApexHub",
+              "level": level,
+          }
+          if url.startswith(("https://", "http://")):
+              payload["url"] = url
+
+          req = urllib.request.Request(
+              bark_url,
+              data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  print(f"Bark notification delivered (HTTP {resp.status}).")
+          except urllib.error.HTTPError as exc:
+              print(f"Bark delivery failed (HTTP {exc.code}).", file=sys.stderr)
+              sys.exit(1)
+          except urllib.error.URLError:
+              print("Bark delivery failed (network error).", file=sys.stderr)
+              sys.exit(1)
+          PY
