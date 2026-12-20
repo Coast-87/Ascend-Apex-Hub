@@ -72,6 +72,18 @@ PRESENCE_STATUSES = frozenset(
         "stale",
     }
 )
+ACTIVE_AGENT_STATUSES = frozenset(
+    {
+        "running",
+        "summarizing",
+        "analyzing",
+        "planning",
+        "waiting_probe",
+        "waiting_eval",
+        "waiting_evidence",
+        "reporting",
+    }
+)
 _TRANSITIONS: dict[str, frozenset[str]] = {
     "proposed": frozenset({"queued", "cancelled", "expired", "blocked"}),
     "queued": frozenset({"acknowledged", "cancelled", "expired", "blocked"}),
@@ -1368,7 +1380,12 @@ def get_global_snapshot(session: Session, space_id: UUID) -> dict[str, Any]:
                     if t["op_slug"] == st.op_slug
                     and t["status"] in ACTIVE_TASK_STATUSES
                 ),
-                "agent_count": sum(1 for a in agents if a["op_slug"] == st.op_slug),
+                "agent_count": sum(
+                    1
+                    for a in agents
+                    if a["op_slug"] == st.op_slug
+                    and str(a.get("status") or "").lower() in ACTIVE_AGENT_STATUSES
+                ),
             }
             for st in states
         ],
