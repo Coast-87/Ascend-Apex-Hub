@@ -1,0 +1,675 @@
+"""Durable dispatcher for approved Command Center tasks.
+
+The dispatcher is intentionally small at its public seam. It claims one queued
+task, selects a concrete adapter, and records the first execution heartbeat
+through the Command Center task state machine. Probe work is connected to the
+existing probe ledger, while experiment work is handed to the existing bucket
+workflow.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import String, and_, or_, select
+from sqlalchemy.orm import Session
+
+from app.errors import ApiError
+from app.platform import command_center as cc
+from app.platform import probes
+from app.platform.command_center.supervisor import probe_agent_id
+from app.platform.models import (
+    CommandCenterTask,
+    CommanderDirective,
+    OpState,
+    ProbeFact,
+    ProbeRecord,
+)
+
+logger = logging.getLogger(__name__)
+
+PROBE_KINDS = frozenset(
+    {
+        "request_probe",
+        "probe",
+        "hidden_score",
+        "shape_bisect",
+        "cold_scalar",
+        "node_noise",
+        "ab_verify",
+    }
+)
+EXPERIMENT_KINDS = frozenset(
+    {
+        "run_experiment",
+        "experiment",
+        "candidate",
+        "submit_candidate",
+    }
+)
+
+
+def classify_task_kind(task_kind: str, title: str = "", goal: str = "") -> str:
+    """Map free-form task labels onto one of the durable execution adapters."""
+    raw = (
+        " ".join((str(task_kind or ""), str(title or ""), str(goal or "")))
+        .strip()
+        .lower()
+    )
+    normalized = raw.replace("-", "_").replace(" ", "_")
+    explicit = str(task_kind or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if explicit == "collect_evidence":
+        return "collect_evidence"
+    if explicit in PROBE_KINDS or (explicit in {"", "work"} and "探针" in raw):
+        return "probe"
+    if explicit in EXPERIMENT_KINDS:
+        return "experiment"
+    if "verify" in normalized or "验收" in raw:
+        return "verify"
+    return "manual"
+
+
+def build_probe_request(task: dict[str, Any] | CommandCenterTask) -> dict[str, Any]:
+    """Derive a bounded probe reservation request from a command task."""
+    get = (
+        task.get
+        if isinstance(task, dict)
+        else lambda key, default=None: getattr(task, key, default)
+    )
+    task_kind = (
+        str(get("task_kind", "") or "")
+        .strip()
+        .lower()
+        .replace("-", "_")
+        .replace(" ", "_")
+    )
+    kind = task_kind if task_kind in probes.VALID_PROBE_KINDS else "hidden_score"
+    target_signature = str(
+        get("target_path", "")
+        or get("target_signature", "")
+        or get("title", "")
+        or get("goal", "")
+    ).strip()
+    if not target_signature:
+        raise ApiError(422, "INVALID_PROBE_SIGNATURE", "探针任务缺少 target_signature")
+    request: dict[str, Any] = {
+        "op_slug": str(get("op_slug", "") or "").strip(),
+        "probe_kind": kind,
+        "target_signature": target_signature[:150],
+        "hypothesis": str(get("hypothesis", "") or get("goal", "") or "").strip()[:400],
+        "mechanism_tags": list(
+            get("mechanism_tags_json", None) or get("mechanism_tags", None) or []
+        )[:6],
+        "author_name": str(get("target_agent_id", "") or "probe-agent")[:80],
+    }
+    # Dialogue execution mirrors REQUEST_PROBE directives into task.result_json.
+    # Carry the legacy id through so reserve_probe can enforce that the old
+    # directive is still active and retain a durable cross-ledger association.
+    legacy_id = get("directive_id", None)
+    result_json = get("result_json", None)
+    if not legacy_id and isinstance(result_json, dict):
+        legacy_id = result_json.get("legacy_directive_id") or result_json.get(
+            "directive_id"
+        )
+    if legacy_id:
+        try:
+            request["directive_id"] = UUID(str(legacy_id))
+        except (TypeError, ValueError, AttributeError) as error:
+            raise ApiError(
+                422, "INVALID_DIRECTIVE_ID", "任务携带的旧指令 ID 无效"
+            ) from error
+    return request
+
+
+def _claim_next_task(
+    session: Session, *, task_id: UUID | None = None
+) -> CommandCenterTask | None:
+    stmt = select(CommandCenterTask).where(
+        CommandCenterTask.status == "queued",
+        CommandCenterTask.approval_status.in_(("approved", "not_required")),
+        CommandCenterTask.result_json["handoff"].as_string().is_(None),
+    )
+    if task_id is not None:
+        stmt = stmt.where(CommandCenterTask.id == task_id)
+    return session.scalar(
+        stmt.order_by(
+            CommandCenterTask.priority.desc(), CommandCenterTask.created_at.asc()
+        )
+        .with_for_update(skip_locked=True)
+        .limit(1)
+    )
+
+
+def _dispatch_probe(session: Session, task: CommandCenterTask) -> dict[str, Any]:
+    request = build_probe_request(task)
+    result = probes.reserve_probe(session, task.space_id, **request)
+    probe = (
+        result.get("probe")
+        or result.get("existing_record")
+        or result.get("in_flight_record")
+    )
+    return {
+        "adapter": "probe-ledger",
+        "action": result.get("action"),
+        "probe": probe,
+        "message": result.get("message", ""),
+        **(
+            {"directive_id": str(request["directive_id"])}
+            if request.get("directive_id") is not None
+            else {}
+        ),
+    }
+
+
+def _link_probe_to_task(task: CommandCenterTask, result: dict[str, Any]) -> None:
+    """Persist the probe id on the task so completion can close the same work order."""
+    updates: dict[str, Any] = {}
+    if result.get("directive_id"):
+        updates["directive_id"] = result["directive_id"]
+    probe = result.get("probe")
+    if not isinstance(probe, dict) or not probe.get("id"):
+        if updates:
+            task.result_json = {**dict(task.result_json or {}), **updates}
+        return
+    result["probe_id"] = str(probe["id"])
+    task.result_json = {
+        **dict(task.result_json or {}),
+        "probe_id": str(probe["id"]),
+        "probe_status": probe.get("status"),
+        "probe_action": result.get("action"),
+        **updates,
+    }
+
+
+def _linked_probe_condition():
+    return or_(
+        CommandCenterTask.result_json["probe_id"].as_string()
+        == ProbeRecord.id.cast(String),
+        CommandCenterTask.result_json["probe"]["id"].as_string()
+        == ProbeRecord.id.cast(String),
+    )
+
+
+def _finish_probe_task(
+    session: Session,
+    task: CommandCenterTask,
+    record: ProbeRecord,
+    *,
+    agent_id: str,
+) -> None:
+    if task.status == "queued":
+        cc.ack_task(
+            session, task.space_id, task.id, agent_id=agent_id, op_slug=task.op_slug
+        )
+    report = distill_probe_report(session, task.space_id, record.id, actor_id=agent_id)
+    result = {
+        "probe_id": str(record.id),
+        "probe_status": record.status,
+        "distillation_report_id": report["id"],
+    }
+    evidence_refs = [str(record.id), report["id"]]
+    measured = record.status == "completed" and cc._probe_has_evidence(session, record)
+    if measured:
+        status, summary = "waiting_evidence", "实测证据已回流"
+    elif record.status == "failed":
+        status, summary = "failed", "探针执行失败"
+    else:
+        status = "blocked"
+        summary = (
+            "探针已取消"
+            if record.status == "cancelled"
+            else "探针完成记录缺少可核验的实测证据"
+        )
+    cc.report_task_result(
+        session,
+        task.space_id,
+        task.id,
+        result=result,
+        status=status,
+        agent_id=agent_id,
+        op_slug=task.op_slug,
+        summary=summary,
+        evidence_refs=evidence_refs,
+        failure_reason=summary if not measured else "",
+    )
+    if measured:
+        cc.verify_task(
+            session,
+            task.space_id,
+            task.id,
+            passed=True,
+            actor_id=agent_id,
+            op_slug=task.op_slug,
+            summary=summary,
+            evidence_refs=evidence_refs,
+        )
+    cc._set_presence(
+        session,
+        task.space_id,
+        agent_id=agent_id,
+        role="probe_analyst",
+        op_slug=task.op_slug,
+        status="reporting" if measured else "blocked",
+        last_report=summary,
+        blocked_reason="" if measured else summary,
+    )
+
+
+def close_linked_probe_tasks(
+    session: Session, space_id: UUID, record: ProbeRecord, *, actor_name: str
+) -> None:
+    """Close only linked work. Locked rows are recovered by the worker."""
+    if record.status not in {"completed", "failed", "cancelled"}:
+        return
+    task_ids = session.scalars(
+        select(CommandCenterTask.id)
+        .where(
+            CommandCenterTask.space_id == space_id,
+            CommandCenterTask.op_slug == record.op_slug,
+            CommandCenterTask.approval_status.in_(("approved", "not_required")),
+            CommandCenterTask.status.in_(
+                ("queued", "acknowledged", "running", "waiting_evidence")
+            ),
+            or_(
+                CommandCenterTask.result_json["probe_id"].as_string() == str(record.id),
+                CommandCenterTask.result_json["probe"]["id"].as_string()
+                == str(record.id),
+            ),
+        )
+        .with_for_update(skip_locked=True)
+    ).all()
+    for task_id in task_ids:
+        try:
+            with session.begin_nested():
+                task = session.get(CommandCenterTask, task_id)
+                _finish_probe_task(
+                    session,
+                    task,
+                    record,
+                    agent_id=task.target_agent_id or probe_agent_id(record.op_slug),
+                )
+        except Exception:
+            logger.exception(
+                "Probe %s could not close task %s (%s)", record.id, task_id, actor_name
+            )
+
+
+def _reconcile_one_probe_task(session: Session) -> bool:
+    found = session.execute(
+        select(CommandCenterTask, ProbeRecord)
+        .join(
+            ProbeRecord,
+            and_(
+                ProbeRecord.space_id == CommandCenterTask.space_id,
+                ProbeRecord.op_slug == CommandCenterTask.op_slug,
+                _linked_probe_condition(),
+            ),
+        )
+        .where(
+            CommandCenterTask.status.in_(
+                ("queued", "acknowledged", "running", "waiting_evidence")
+            ),
+            CommandCenterTask.approval_status.in_(("approved", "not_required")),
+            ProbeRecord.status.in_(("completed", "failed", "cancelled")),
+        )
+        .order_by(CommandCenterTask.updated_at.asc())
+        .with_for_update(of=CommandCenterTask, skip_locked=True)
+        .limit(1)
+    ).first()
+    if found is None:
+        return False
+    task, record = found
+    _finish_probe_task(
+        session,
+        task,
+        record,
+        agent_id=task.target_agent_id or probe_agent_id(task.op_slug),
+    )
+    return True
+
+
+def _collect_existing_evidence(
+    session: Session, task: CommandCenterTask, *, agent_id: str
+) -> None:
+    records = list(
+        session.scalars(
+            select(ProbeRecord)
+            .where(
+                ProbeRecord.space_id == task.space_id,
+                ProbeRecord.op_slug == task.op_slug,
+                ProbeRecord.status == "completed",
+                or_(ProbeRecord.score.is_not(None), ProbeRecord.est_hid.is_not(None)),
+            )
+            .order_by(ProbeRecord.reported_at.desc().nulls_last())
+            .limit(5)
+        )
+    )
+    if not records:
+        cc.report_task_result(
+            session,
+            task.space_id,
+            task.id,
+            status="blocked",
+            agent_id=agent_id,
+            op_slug=task.op_slug,
+            summary="本题没有可用于复核的完结测量，需补充复现实验",
+        )
+        return
+    refs = [str(record.id) for record in records]
+    report = cc.ingest_report(
+        session,
+        task.space_id,
+        op_slug=task.op_slug,
+        source_role="probe_analyst",
+        source_agent_id=agent_id,
+        report_kind="evidence_collection",
+        summary="已汇总本题近期探针实测数据，等待监督验收",
+        facts=[
+            {
+                "probe_id": str(record.id),
+                "score": record.score,
+                "est_hid": record.est_hid,
+            }
+            for record in records
+        ],
+        evidence_refs=refs,
+    )
+    cc.report_task_result(
+        session,
+        task.space_id,
+        task.id,
+        status="waiting_evidence",
+        agent_id=agent_id,
+        op_slug=task.op_slug,
+        summary=report["summary"],
+        evidence_refs=refs + [report["id"]],
+        result={
+            "distillation_report_id": report["id"],
+            "adapter": "evidence_collection",
+        },
+    )
+
+
+def _probe_dispatch_outcome(result: dict[str, Any]) -> tuple[str, str, str]:
+    action = str(result.get("action") or "").upper()
+    if action in {"PROCEED", "IN_FLIGHT_WAIT", "DUPLICATE_REUSED"}:
+        return "waiting_evidence", "等待同题探针结果回流", ""
+    detail = str(result.get("message") or "探针预约未被接受").strip()
+    reason = f"探针预约未被接受（{action or 'UNKNOWN'}）：{detail[:700]}"
+    return "blocked", reason, reason
+
+
+def list_probe_work(
+    session: Session, space_id: UUID, op_slug: str, *, kind: str
+) -> list[dict[str, Any]]:
+    stmt = (
+        select(CommandCenterTask)
+        .join(
+            ProbeRecord,
+            and_(
+                ProbeRecord.space_id == CommandCenterTask.space_id,
+                ProbeRecord.op_slug == CommandCenterTask.op_slug,
+                _linked_probe_condition(),
+            ),
+        )
+        .where(
+            CommandCenterTask.space_id == space_id,
+            CommandCenterTask.op_slug == op_slug,
+            CommandCenterTask.status == "waiting_evidence",
+            CommandCenterTask.result_json["handoff"].as_string()
+            == "awaiting_probe_executor",
+            ProbeRecord.status == "reserved",
+            or_(
+                CommandCenterTask.expires_at.is_(None),
+                CommandCenterTask.expires_at > cc._now(),
+            ),
+        )
+        .order_by(CommandCenterTask.priority.desc(), CommandCenterTask.created_at.asc())
+        .limit(20)
+    )
+    if kind:
+        stmt = stmt.where(ProbeRecord.probe_kind == kind)
+    return [cc._serialize_task(task) for task in session.scalars(stmt)]
+
+
+def claim_probe_execution(
+    session: Session, space_id: UUID, task_id: UUID, *, actor_id: str
+) -> dict[str, Any]:
+    """Give a real runner the reserved probe ID to use in its measurement flow."""
+    task = session.scalar(
+        select(CommandCenterTask).where(
+            CommandCenterTask.space_id == space_id, CommandCenterTask.id == task_id
+        )
+    )
+    if task is None:
+        raise ApiError(404, "TASK_NOT_FOUND", "任务不存在")
+    result = task.result_json or {}
+    if result.get("handoff") != "awaiting_probe_executor" or not result.get("probe_id"):
+        raise ApiError(409, "PROBE_NOT_CLAIMABLE", "此任务没有可领取的探针预约")
+    record = session.scalar(
+        select(ProbeRecord)
+        .where(
+            ProbeRecord.space_id == space_id,
+            ProbeRecord.op_slug == task.op_slug,
+            ProbeRecord.id == UUID(result["probe_id"]),
+        )
+        .with_for_update()
+    )
+    if record is None or record.status != "reserved":
+        raise ApiError(409, "PROBE_NOT_CLAIMABLE", "探针已领取、结束或不存在")
+    task = cc._load_task(session, space_id, task_id)
+    if task.status != "waiting_evidence" or (
+        task.expires_at is not None and task.expires_at <= cc._now()
+    ):
+        raise ApiError(409, "PROBE_NOT_CLAIMABLE", "探针任务已过期或不再等待执行")
+    state = session.scalar(
+        select(OpState).where(
+            OpState.space_id == space_id, OpState.op_slug == task.op_slug
+        )
+    )
+    if state is not None and state.bench_mode == "HALT_FOR_HUMAN":
+        raise ApiError(409, "PROBE_NOT_CLAIMABLE", "本题已暂停等待人工处理")
+    record.status = "running"
+    record.author_name = actor_id[:80]
+    task.target_agent_id = actor_id
+    return cc.report_task_result(
+        session,
+        space_id,
+        task.id,
+        status="running",
+        agent_id=actor_id,
+        op_slug=task.op_slug,
+        result={"handoff": "probe_executor_claimed", "probe_status": "running"},
+        summary="执行者已领取本题探针",
+    )
+
+
+def distill_probe_report(
+    session: Session,
+    space_id: UUID,
+    probe_id: UUID,
+    *,
+    actor_id: str = "probe-analyst",
+) -> dict[str, Any]:
+    """Turn one completed probe record into a bounded supervisor-facing report."""
+    record = session.scalar(
+        select(ProbeRecord).where(
+            ProbeRecord.space_id == space_id,
+            ProbeRecord.id == probe_id,
+        )
+    )
+    if record is None:
+        raise ApiError(404, "PROBE_NOT_FOUND", "探针记录不存在")
+    if record.status not in {"completed", "failed", "cancelled"}:
+        raise ApiError(409, "PROBE_NOT_FINAL", "探针尚未完成，不能生成分析报告")
+    summary = record.conclusion or (
+        f"探针 {record.target_signature} 状态为 {record.status}"
+    )
+    facts = []
+    if record.score is not None:
+        facts.append(f"score={record.score:.4f}")
+    if record.est_hid is not None:
+        facts.append(f"est_hid={record.est_hid:.4f}")
+    probe_facts = list(
+        session.scalars(
+            select(ProbeFact)
+            .where(
+                ProbeFact.space_id == space_id,
+                ProbeFact.probe_record_id == record.id,
+                ProbeFact.status.in_(("verified", "pinned")),
+            )
+            .order_by(ProbeFact.created_at.asc())
+            .limit(12)
+        ).all()
+    )
+    facts.extend(fact.fact_text for fact in probe_facts)
+    report = cc.ingest_report(
+        session,
+        space_id,
+        source_role="probe_analyst",
+        source_agent_id=actor_id,
+        op_slug=record.op_slug,
+        report_kind="probe_distillation",
+        summary=summary,
+        facts=facts,
+        evidence_refs=[str(record.id)],
+        confidence="medium" if record.is_noise_only else "high",
+        priority=60,
+        agent_status="reporting",
+        metadata={
+            "probe_id": str(record.id),
+            "target_signature": record.target_signature,
+            "status": record.status,
+            "is_noise_only": bool(record.is_noise_only),
+        },
+    )
+    return report
+
+
+def dispatch_one_command_center_task(engine, *, task_id: UUID | None = None) -> bool:
+    """Claim and dispatch one queued task. Return False when no task is ready."""
+    with Session(engine) as session, session.begin():
+        if task_id is None and _reconcile_one_probe_task(session):
+            return True
+        task = _claim_next_task(session, task_id=task_id)
+        if task is None:
+            return False
+        if task.expires_at is not None and task.expires_at <= cc._now():
+            cc._transition_task(
+                session, task, "expired", actor_id="dispatcher", reason="任务已过期"
+            )
+            return True
+        kind = classify_task_kind(task.task_kind, task.title, task.goal)
+        agent_id = task.target_agent_id or (
+            probe_agent_id(task.op_slug) if kind == "probe" else "dispatcher"
+        )
+        state = session.scalar(
+            select(OpState).where(
+                OpState.space_id == task.space_id, OpState.op_slug == task.op_slug
+            )
+        )
+        legacy_id = (task.result_json or {}).get("legacy_directive_id")
+        if legacy_id:
+            directive = session.get(CommanderDirective, UUID(str(legacy_id)))
+            if (
+                directive is None
+                or directive.space_id != task.space_id
+                or directive.op_slug != task.op_slug
+                or directive.status != "active"
+            ):
+                cc._transition_task(
+                    session,
+                    task,
+                    "blocked",
+                    actor_id="dispatcher",
+                    reason="关联指令未激活或已撤回",
+                )
+                return True
+        if state is not None and state.bench_mode == "HALT_FOR_HUMAN":
+            cc._transition_task(
+                session,
+                task,
+                "blocked",
+                actor_id="dispatcher",
+                reason="本题等待人工处理",
+            )
+            return True
+        if kind not in {"probe", "collect_evidence"}:
+            task.result_json = {
+                **(task.result_json or {}),
+                "handoff": "awaiting_executor",
+                "adapter": kind,
+                "summary": "等待执行者领取，实验须通过正常工作流申请租约并提交候选",
+            }
+            cc._record_task_event(
+                session,
+                task,
+                previous=task.status,
+                actor_id="dispatcher",
+                reason=task.result_json["summary"],
+            )
+            return True
+
+        try:
+            with session.begin_nested():
+                cc.ack_task(
+                    session,
+                    task.space_id,
+                    task.id,
+                    agent_id=agent_id,
+                    op_slug=task.op_slug,
+                    focus_op_slug=task.op_slug,
+                )
+                if kind == "collect_evidence":
+                    _collect_existing_evidence(session, task, agent_id=agent_id)
+                    return True
+                result = _dispatch_probe(session, task)
+                _link_probe_to_task(task, result)
+                record = (
+                    session.get(
+                        ProbeRecord, UUID(result["probe_id"]), with_for_update=True
+                    )
+                    if result.get("probe_id")
+                    else None
+                )
+                if record is not None and record.status in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    _finish_probe_task(session, task, record, agent_id=agent_id)
+                    return True
+                result_status, summary, failure = _probe_dispatch_outcome(result)
+                if result_status == "waiting_evidence" and record is None:
+                    result_status = "blocked"
+                    summary = failure = "探针预约未返回可关联的记录"
+                if result.get("action") == "PROCEED" and record is not None:
+                    result["handoff"] = "awaiting_probe_executor"
+                    summary = "探针已预约，等待执行者领取"
+                cc.report_task_result(
+                    session,
+                    task.space_id,
+                    task.id,
+                    result=result,
+                    status=result_status,
+                    agent_id=agent_id,
+                    op_slug=task.op_slug,
+                    summary=summary,
+                    failure_reason=failure,
+                )
+        except ApiError as error:
+            cc._transition_task(
+                session, task, "blocked", actor_id="dispatcher", reason=error.message
+            )
+    return True
+
+
+__all__ = [
+    "build_probe_request",
+    "classify_task_kind",
+    "distill_probe_report",
+    "close_linked_probe_tasks",
+    "dispatch_one_command_center_task",
+]

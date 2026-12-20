@@ -166,6 +166,46 @@ def test_builtin_templates_and_probe_signature() -> None:
         probes.normalize_signature("shape_bisect", "   ")
 
 
+def test_candidate_experiment_fingerprint_is_stable_and_content_bound() -> None:
+    from uuid import uuid4
+
+    from app.platform.workflow import _candidate_request_fingerprint
+
+    task_id = uuid4()
+    first = _candidate_request_fingerprint(
+        task_id=task_id,
+        base_rev=3,
+        diff_patch="@@ -1 +1 @@\n-a\n+b\n",
+        hypothesis="replace load",
+        strategy_tag="scalar",
+        tarball_bytes=b"snapshot",
+        probe_id=None,
+        target_signature="shape=64",
+    )
+    repeat = _candidate_request_fingerprint(
+        task_id=task_id,
+        base_rev=3,
+        diff_patch="@@ -1 +1 @@\n-a\n+b\n",
+        hypothesis="replace load",
+        strategy_tag="scalar",
+        tarball_bytes=b"snapshot",
+        probe_id=None,
+        target_signature="shape=64",
+    )
+    changed = _candidate_request_fingerprint(
+        task_id=task_id,
+        base_rev=3,
+        diff_patch="@@ -1 +1 @@\n-a\n+c\n",
+        hypothesis="replace load",
+        strategy_tag="scalar",
+        tarball_bytes=b"snapshot",
+        probe_id=None,
+        target_signature="shape=64",
+    )
+    assert first == repeat
+    assert first != changed
+
+
 def test_workflow_claim_rejects_contributor_agent_id_impersonation(monkeypatch) -> None:
     from uuid import uuid4
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -26,9 +27,15 @@ from app.platform.models import (
     CommandCenterTask,
     CommandCenterTaskEvent,
     CommandCenterThread,
+    CommanderDirective,
+    EvalJob,
+    ExperimentRun,
+    JudgeSubmission,
     OpBucket,
     OpConfig,
     OpState,
+    ProbeFact,
+    ProbeRecord,
 )
 
 TASK_STATUSES = frozenset(
@@ -250,6 +257,32 @@ def _record_task_event(
             payload_json=dict(payload or {}),
         )
     )
+    # Task transitions are part of the live Command Center feed.  Keep the
+    # durable task-event row as the source of detail and publish a compact
+    # activity envelope for SSE subscribers.
+    from app.platform.events import emit_activity
+
+    emit_activity(
+        session,
+        space_id=task.space_id,
+        op_slug=task.op_slug,
+        actor_name=actor_id or "command-center",
+        kind="command_center.task",
+        severity=(
+            "success"
+            if task.status == "verified"
+            else "error"
+            if task.status in {"failed", "blocked", "cancelled"}
+            else "info"
+        ),
+        summary=reason or f"任务状态变更为 {task.status}",
+        payload={
+            "task_id": str(task.id),
+            "from_status": previous,
+            "to_status": task.status,
+            **dict(payload or {}),
+        },
+    )
 
 
 def _set_presence(
@@ -348,6 +381,26 @@ def ingest_report(
             blocked_reason=blocked_reason,
             metadata=metadata,
         )
+    from app.platform.events import emit_activity
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_slug,
+        actor_name=source_agent_id or source_role or "command-center",
+        kind="command_center.report",
+        severity="warn"
+        if report_kind in {"blocked", "evidence_conflict", "stagnation"}
+        else "info",
+        summary=_clean(summary, 500),
+        payload={
+            "report_id": str(row.id),
+            "source_role": _clean(source_role, 32),
+            "report_kind": _clean(report_kind, 40),
+            "confidence": confidence,
+            "priority": max(0, min(int(priority), 200)),
+        },
+    )
     return _serialize_report(row)
 
 
@@ -396,6 +449,14 @@ def create_task(
         raise ApiError(422, "INVALID_TASK_STATUS", f"不支持的任务状态 {status}")
     if approval_status not in {"not_required", "pending", "approved", "rejected"}:
         raise ApiError(422, "INVALID_APPROVAL_STATUS", "不支持的审批状态")
+    if (approval_status == "pending" and status != "proposed") or (
+        approval_status == "rejected" and status != "cancelled"
+    ):
+        raise ApiError(
+            422,
+            "INVALID_TASK_APPROVAL_STATE",
+            "待审批任务须为 proposed，驳回任务须为 cancelled",
+        )
     if parent_task_id is not None:
         parent = session.scalar(
             select(CommandCenterTask).where(
@@ -464,12 +525,15 @@ def create_task(
     return _serialize_task(row)
 
 
-def _load_task(session: Session, space_id: UUID, task_id: UUID) -> CommandCenterTask:
-    row = session.scalar(
-        select(CommandCenterTask)
-        .where(CommandCenterTask.space_id == space_id, CommandCenterTask.id == task_id)
-        .with_for_update()
+def _load_task(
+    session: Session, space_id: UUID, task_id: UUID, *, lock: bool = True
+) -> CommandCenterTask:
+    stmt = select(CommandCenterTask).where(
+        CommandCenterTask.space_id == space_id, CommandCenterTask.id == task_id
     )
+    if lock:
+        stmt = stmt.with_for_update()
+    row = session.scalar(stmt.execution_options(populate_existing=True))
     if row is None:
         raise ApiError(404, "TASK_NOT_FOUND", "任务不存在")
     return row
@@ -528,8 +592,15 @@ def ack_task(
     _scope_guard(op_slug=task.op_slug, focus_op_slug=focus_op_slug)
     if task.target_agent_id and task.target_agent_id != _clean(agent_id, 120):
         raise ApiError(403, "TASK_AGENT_MISMATCH", "该任务已绑定其他 Agent")
+    if task.status not in {"queued", "acknowledged"} or task.approval_status not in {
+        "approved",
+        "not_required",
+    }:
+        raise ApiError(409, "TASK_NOT_ACKNOWLEDGEABLE", "仅可领取已经审批的队列任务")
+    if task.expires_at and task.expires_at <= _now():
+        raise ApiError(409, "TASK_EXPIRED", "任务已过期，无法领取")
     task.target_agent_id = _clean(agent_id, 120)
-    if task.status in {"proposed", "queued"}:
+    if task.status == "queued":
         _transition_task(
             session, task, "acknowledged", actor_id=agent_id, reason="Agent 接受任务"
         )
@@ -570,9 +641,18 @@ def report_task_result(
         and task.target_agent_id != _clean(agent_id, 120)
     ):
         raise ApiError(403, "TASK_AGENT_MISMATCH", "该任务已绑定其他 Agent")
+    if task.status not in {"acknowledged", "running", "waiting_evidence"}:
+        raise ApiError(409, "TASK_NOT_REPORTABLE", "任务须已领取且尚未核销才能回报")
     if agent_id and not task.target_agent_id:
         task.target_agent_id = _clean(agent_id, 120)
-    task.result_json = dict(result or {})
+    # Preserve command-center linkage metadata (for example the mirrored
+    # legacy directive id) when an adapter reports a later execution result.
+    # Adapters are allowed to add fields, but a result report must not erase
+    # the durable cross-ledger association created at task generation time.
+    previous_result = dict(task.result_json or {})
+    incoming_result = dict(result or {})
+    incoming_result.pop("legacy_directive_id", None)
+    task.result_json = {**previous_result, **incoming_result}
     if evidence_refs:
         task.result_json["evidence_refs"] = list(evidence_refs)[:30]
     if metrics:
@@ -634,6 +714,127 @@ def report_task_result(
     return _serialize_task(task)
 
 
+def _probe_has_evidence(session: Session, probe: ProbeRecord) -> bool:
+    if probe.status != "completed":
+        return False
+    if any(
+        value is not None and math.isfinite(value)
+        for value in (probe.score, probe.est_hid)
+    ):
+        return True
+    timings = probe.vis_times_json
+    if isinstance(timings, dict):
+        values = list(timings.values())
+    else:
+        values = timings if isinstance(timings, list) else []
+    if any(
+        (type(value) is int and value > 0)
+        or (type(value) is float and math.isfinite(value) and value > 0)
+        for value in values
+    ):
+        return True
+    return (
+        session.scalar(
+            select(ProbeFact.id)
+            .where(
+                ProbeFact.space_id == probe.space_id,
+                ProbeFact.op_slug == probe.op_slug,
+                ProbeFact.probe_record_id == probe.id,
+                ProbeFact.status.in_(("verified", "pinned")),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _valid_verification_evidence(
+    session: Session,
+    task: CommandCenterTask,
+    evidence_refs: list[str],
+) -> list[str]:
+    if not evidence_refs:
+        raise ApiError(422, "TASK_EVIDENCE_REQUIRED", "通过验收需要可核验的题内证据")
+    try:
+        evidence_ids = list(dict.fromkeys(UUID(str(ref)) for ref in evidence_refs))
+    except (TypeError, ValueError) as error:
+        raise ApiError(422, "INVALID_TASK_EVIDENCE", "证据引用必须是有效 ID") from error
+
+    result = task.result_json or {}
+    probe_id = str(result.get("probe_id") or "")
+    run_id = str(result.get("run_id") or "")
+    reported = result.get("evidence_refs")
+    linked = {probe_id, run_id, str(result.get("distillation_report_id") or "")}
+    if isinstance(reported, list):
+        linked.update(str(ref) for ref in reported)
+
+    # Resolve only persisted work and evidence from this space and problem.
+    # A task anchored to a probe or run must include that work record too.
+    refs = {str(ref) for ref in evidence_ids}
+    for anchor in (probe_id, run_id):
+        if anchor and anchor not in refs:
+            raise ApiError(
+                422, "TASK_EVIDENCE_REQUIRED", "验收必须包含已关联的探针或实验"
+            )
+
+    def scoped_rows(model):
+        return session.scalars(
+            select(model).where(
+                model.id.in_(evidence_ids),
+                model.space_id == task.space_id,
+                model.op_slug == task.op_slug,
+            )
+        ).all()
+
+    accepted = {
+        probe.id
+        for probe in scoped_rows(ProbeRecord)
+        if _probe_has_evidence(session, probe)
+    }
+    accepted.update(
+        fact.id
+        for fact in scoped_rows(ProbeFact)
+        if fact.status in {"verified", "pinned"}
+        and (not probe_id or str(fact.probe_record_id) == probe_id)
+    )
+    accepted.update(
+        report.id
+        for report in scoped_rows(CommandCenterReport)
+        if (report.facts_json or report.evidence_refs_json)
+        and (not probe_id or probe_id in (report.evidence_refs_json or []))
+    )
+    for run in scoped_rows(ExperimentRun):
+        has_result = session.scalar(
+            select(EvalJob.id)
+            .where(
+                EvalJob.space_id == task.space_id,
+                EvalJob.run_id == run.id,
+                EvalJob.status == "passed",
+                EvalJob.finished_at.is_not(None),
+            )
+            .limit(1)
+        ) or session.scalar(
+            select(JudgeSubmission.id)
+            .where(
+                JudgeSubmission.space_id == task.space_id,
+                JudgeSubmission.op_slug == task.op_slug,
+                JudgeSubmission.run_id == run.id,
+                JudgeSubmission.queue_status == "completed",
+                JudgeSubmission.score.is_not(None),
+            )
+            .limit(1)
+        )
+        if has_result:
+            accepted.add(run.id)
+    if any(ref not in accepted or str(ref) not in linked for ref in evidence_ids):
+        raise ApiError(
+            422,
+            "INVALID_TASK_EVIDENCE",
+            "证据须属于当前空间和题目，且已关联到本任务结果",
+        )
+    return [str(ref) for ref in evidence_ids]
+
+
 def verify_task(
     session: Session,
     space_id: UUID,
@@ -658,20 +859,28 @@ def verify_task(
         raise ApiError(
             409, "TASK_NOT_VERIFIABLE", f"任务当前状态 {task.status} 不能验收"
         )
-    task.verification_json = dict(verification or {})
+    data = dict(verification or {})
+    refs = evidence_refs if evidence_refs is not None else data.get("evidence_refs")
+    if passed:
+        if refs is not None and not isinstance(refs, list):
+            raise ApiError(422, "INVALID_TASK_EVIDENCE", "证据引用必须是 ID 列表")
+        data["evidence_refs"] = _valid_verification_evidence(
+            session, task, list(refs or [])[:30]
+        )
+    else:
+        data.pop("evidence_refs", None)
     if summary:
-        task.verification_json["summary"] = _clean(summary, 2000)
-    if evidence_refs:
-        task.verification_json["evidence_refs"] = list(evidence_refs)[:30]
+        data["summary"] = _clean(summary, 2000)
     if actor_name:
         actor_id = actor_name
-    task.verification_json.update(
+    data.update(
         {
             "passed": bool(passed),
             "verified_by": _clean(actor_id, 120),
             "verified_at": _now().isoformat(),
         }
     )
+    task.verification_json = data
     target = "verified" if passed else "failed"
     _transition_task(
         session,
@@ -679,26 +888,20 @@ def verify_task(
         target,
         actor_id=actor_id,
         reason=reason or ("验收通过" if passed else "验收失败"),
-        payload=dict(verification or {}),
+        payload=data,
     )
     session.flush()
     return _serialize_task(task)
 
 
-def review_task(
+def _apply_task_review(
     session: Session,
-    space_id: UUID,
-    task_id: UUID,
+    task: CommandCenterTask,
     *,
     approved: bool,
-    actor_id: str = "user",
-    reason: str = "",
-    op_slug: str | None = None,
-) -> dict[str, Any]:
-    """Approve or reject a proposed command-center task before execution."""
-    task = _load_task(session, space_id, task_id)
-    if op_slug and task.op_slug != _clean(op_slug, 80):
-        raise ApiError(409, "COMMAND_SCOPE_VIOLATION", "任务不属于请求的题目")
+    actor_id: str,
+    reason: str,
+) -> None:
     if task.status != "proposed" or task.approval_status not in {
         "pending",
         "not_required",
@@ -708,6 +911,8 @@ def review_task(
             "TASK_NOT_REVIEWABLE",
             f"任务当前状态 {task.status}/{task.approval_status} 不能审批",
         )
+    if approved and task.expires_at and task.expires_at <= _now():
+        raise ApiError(409, "TASK_EXPIRED", "任务已过期，无法批准")
     if approved:
         task.approval_status = "approved"
         _transition_task(
@@ -725,6 +930,107 @@ def review_task(
             "cancelled",
             actor_id=actor_id,
             reason=reason or "用户驳回总指挥任务",
+        )
+
+
+def _sync_mirrored_directive_review(
+    session: Session,
+    directive: CommanderDirective,
+    *,
+    action: str,
+    actor_id: str,
+    requested_task_id: UUID | None = None,
+    reason: str = "",
+) -> None:
+    """Synchronize linked tasks while the caller holds the directive row lock."""
+    if directive.source != "ai_commander" or not (directive.criteria_json or {}).get(
+        "command_center_message_id"
+    ):
+        if requested_task_id is not None:
+            raise ApiError(
+                409, "INVALID_LEGACY_DIRECTIVE_LINK", "该指令不是总指挥任务镜像"
+            )
+        return
+    if action not in {"approve", "reject", "revoke"}:
+        return
+    linked = session.scalars(
+        select(CommandCenterTask)
+        .where(
+            CommandCenterTask.space_id == directive.space_id,
+            CommandCenterTask.result_json["legacy_directive_id"].astext
+            == str(directive.id),
+        )
+        .order_by(CommandCenterTask.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).all()
+    missing_requested = requested_task_id is not None and not any(
+        task.id == requested_task_id for task in linked
+    )
+    if missing_requested or any(task.op_slug != directive.op_slug for task in linked):
+        raise ApiError(
+            409, "INVALID_LEGACY_DIRECTIVE_LINK", "旧指令与任务的镜像 ID 或题目不匹配"
+        )
+    for task in linked:
+        if task.status == "proposed" and action in {"approve", "reject"}:
+            _apply_task_review(
+                session,
+                task,
+                approved=action == "approve",
+                actor_id=actor_id,
+                reason=reason,
+            )
+        elif action == "revoke" and task.status in ACTIVE_TASK_STATUSES | {"blocked"}:
+            if task.approval_status == "pending":
+                task.approval_status = "rejected"
+            _transition_task(
+                session, task, "cancelled", actor_id=actor_id, reason="关联旧指令已撤销"
+            )
+        elif task.id == requested_task_id and not (
+            (action == "approve" and task.approval_status == "approved")
+            or (action == "reject" and task.approval_status == "rejected")
+        ):
+            raise ApiError(409, "TASK_NOT_REVIEWABLE", "关联任务当前状态不能审批")
+
+
+def review_task(
+    session: Session,
+    space_id: UUID,
+    task_id: UUID,
+    *,
+    approved: bool,
+    actor_id: str = "user",
+    reason: str = "",
+    op_slug: str | None = None,
+) -> dict[str, Any]:
+    """Approve or reject a task, with the legacy directive as the lock owner."""
+    task = _load_task(session, space_id, task_id, lock=False)
+    if op_slug and task.op_slug != _clean(op_slug, 80):
+        raise ApiError(409, "COMMAND_SCOPE_VIOLATION", "任务不属于请求的题目")
+    legacy_id = (task.result_json or {}).get("legacy_directive_id")
+    if legacy_id:
+        try:
+            legacy_uuid = UUID(str(legacy_id))
+        except (TypeError, ValueError) as error:
+            raise ApiError(
+                409, "INVALID_LEGACY_DIRECTIVE_LINK", "任务关联的旧指令 ID 无效"
+            ) from error
+        from app.platform import commander
+
+        commander.update_directive_status(
+            session,
+            space_id,
+            legacy_uuid,
+            action="approve" if approved else "reject",
+            actor_name=actor_id,
+            command_center_task_id=task.id,
+            command_center_review_reason=reason,
+        )
+        task = _load_task(session, space_id, task_id)
+    else:
+        task = _load_task(session, space_id, task_id)
+        _apply_task_review(
+            session, task, approved=approved, actor_id=actor_id, reason=reason
         )
     session.flush()
     return _serialize_task(task)
@@ -822,7 +1128,10 @@ def list_events(
     from app.platform.models import ActivityEvent
 
     bounded_limit = max(1, min(limit, 150))
-    stmt = select(ActivityEvent).where(ActivityEvent.space_id == space_id)
+    stmt = select(ActivityEvent).where(
+        ActivityEvent.space_id == space_id,
+        ActivityEvent.kind.notin_(("command_center.task", "command_center.report")),
+    )
     if op_slug:
         stmt = stmt.where(ActivityEvent.op_slug == _clean(op_slug, 80))
     rows = session.scalars(
@@ -886,6 +1195,11 @@ def list_events(
             CommandCenterReport.created_at.desc(), CommandCenterReport.id.desc()
         ).limit(bounded_limit)
     ).all():
+        severity = (
+            "warn"
+            if report.report_kind in {"blocked", "evidence_conflict", "stagnation"}
+            else "info"
+        )
         events.append(
             {
                 "id": str(report.id),
@@ -893,9 +1207,11 @@ def list_events(
                 "op_slug": report.op_slug,
                 "actor_name": report.source_agent_id or report.source_role,
                 "kind": "command_center.report",
-                "severity": "warn" if report.priority >= 120 else "info",
+                "severity": severity,
                 "summary": report.summary,
                 "payload": {
+                    "report_id": str(report.id),
+                    "source_role": report.source_role,
                     "report_kind": report.report_kind,
                     "confidence": report.confidence,
                     "priority": report.priority,
@@ -930,20 +1246,56 @@ def get_global_snapshot(session: Session, space_id: UUID) -> dict[str, Any]:
             .limit(20)
         ).all()
     )
-    commander = next((a for a in agents if a["role"] == "commander"), None)
+    commander = next(
+        (a for a in agents if a["role"] == "commander"),
+        {"status": "idle", "role": "commander", "agent_id": "commander"},
+    )
+    commander_report = session.scalar(
+        select(CommandCenterReport)
+        .where(
+            CommandCenterReport.space_id == space_id,
+            CommandCenterReport.source_role == "commander",
+        )
+        .order_by(CommandCenterReport.created_at.desc(), CommandCenterReport.id.desc())
+        .limit(1)
+    )
+    commander_reply = session.scalar(
+        select(CommandCenterMessage)
+        .where(
+            CommandCenterMessage.space_id == space_id,
+            CommandCenterMessage.role == "assistant",
+            CommandCenterMessage.intent == "commander_answer",
+            CommandCenterMessage.processing_status == "completed",
+        )
+        .order_by(
+            CommandCenterMessage.created_at.desc(), CommandCenterMessage.id.desc()
+        )
+        .limit(1)
+    )
+    decision = "当前没有新的战略决策"
+    decision_op = None
+    if commander_reply and (
+        not commander_report
+        or commander_reply.created_at >= commander_report.created_at
+    ):
+        decision = _clean(
+            (commander_reply.response_json or {}).get("decision")
+            or commander_reply.content,
+            1200,
+        )
+        decision_op = commander_reply.focus_op_slug
+    elif commander_report:
+        decision = commander_report.summary
+        decision_op = commander_report.op_slug
     release_seq, invalidation_epoch, release_available = _release_metadata(
         session, space_id
     )
     payload = {
-        "status": "observing",
-        "current_decision": latest_reports[0].summary
-        if latest_reports
-        else "当前没有新的战略决策",
-        "decision": latest_reports[0].summary
-        if latest_reports
-        else "当前没有新的战略决策",
-        "commander": commander
-        or {"status": "idle", "role": "commander", "agent_id": "commander"},
+        "status": commander["status"],
+        "current_decision": decision,
+        "decision": decision,
+        "decision_op_slug": decision_op,
+        "commander": commander,
         "ops": [
             {
                 "op_slug": st.op_slug,
@@ -1037,6 +1389,7 @@ def get_op_snapshot(session: Session, space_id: UUID, op_slug: str) -> dict[str,
         "tasks": list_tasks(session, space_id, op_slug=clean_op, limit=100),
         "agents": list_agents(session, space_id, op_slug=clean_op),
         "reports": [_serialize_report(r) for r in reports],
+        "events": list_events(session, space_id, op_slug=clean_op, limit=50),
         "leases": [
             {
                 "bucket_id": str(lease.bucket_id),
@@ -1184,7 +1537,9 @@ def get_thread(session: Session, space_id: UUID, thread_id: UUID) -> dict[str, A
                 CommandCenterMessage.space_id == space_id,
                 CommandCenterMessage.thread_id == thread_id,
             )
-            .order_by(CommandCenterMessage.created_at.asc())
+            .order_by(
+                CommandCenterMessage.created_at.desc(), CommandCenterMessage.id.desc()
+            )
             .limit(200)
         ).all()
     )
@@ -1214,7 +1569,7 @@ def get_thread(session: Session, space_id: UUID, thread_id: UUID) -> dict[str, A
             if message.created_at
             else None,
         }
-        for message in messages
+        for message in reversed(messages)
     ]
     return data
 
@@ -1289,6 +1644,28 @@ def append_message(
     session.add(row)
     thread.updated_at = _now()
     session.flush()
+    from app.platform.events import emit_activity
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=effective_op,
+        actor_name=actor_id or row.role or "command-center",
+        kind="command_center.message_queued"
+        if row.processing_status == "queued"
+        else "command_center.message_completed",
+        severity="info",
+        summary=(
+            "总指挥消息已入队"
+            if row.processing_status == "queued"
+            else "总指挥消息已写入"
+        ),
+        payload={
+            "message_id": str(row.id),
+            "thread_id": str(thread_id),
+            "processing_status": row.processing_status,
+        },
+    )
     return {
         "id": str(row.id),
         "thread_id": str(thread_id),

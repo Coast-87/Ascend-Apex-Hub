@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import case, or_, select, text
 from sqlalchemy.orm import Session
@@ -30,6 +30,105 @@ VALID_REPORT_STATUS = frozenset({"passed", "failed", "canceled"})
 
 MAX_MAIN_BUCKET_REGRESSION_PCT = 1.5
 MIN_LOCAL_SPEEDUP_PROXY = 1.01
+MAX_INFRA_RETRIES = 2
+
+
+def _strict_bool(value: Any) -> bool | None:
+    """Parse a gate value without treating missing or truthy strings as a pass."""
+    return value if isinstance(value, bool) else None
+
+
+def _measured_speedup(metrics: dict[str, Any]) -> float | None:
+    """Require finite positive baseline and candidate measurements for a real pass."""
+    for baseline_key, candidate_key in (
+        ("baseline_latency_us", "latency_us"),
+        ("baseline_time_us", "candidate_time_us"),
+    ):
+        baseline = metrics.get(baseline_key)
+        candidate = metrics.get(candidate_key)
+        if (
+            isinstance(baseline, (int, float))
+            and not isinstance(baseline, bool)
+            and math.isfinite(float(baseline))
+            and float(baseline) > 0
+            and isinstance(candidate, (int, float))
+            and not isinstance(candidate, bool)
+            and math.isfinite(float(candidate))
+            and float(candidate) > 0
+        ):
+            speedup = float(baseline) / float(candidate)
+            return round(speedup, 4) if math.isfinite(speedup) else None
+    return None
+
+
+def _is_infrastructure_failure(status: str, step: str, metrics: dict[str, Any]) -> bool:
+    """Identify failures that say nothing about the candidate strategy."""
+    if status == "canceled":
+        return True
+    failure_class = (
+        str(metrics.get("failure_class") or metrics.get("error_class") or "")
+        .strip()
+        .lower()
+    )
+    if failure_class in {"infrastructure", "infra", "node", "transient"}:
+        return True
+    if step.strip().lower() in {
+        "edge_exception",
+        "infra_error",
+        "node_offline",
+        "card_busy_local_lock",
+        "dispatch_timeout",
+        "dependency_missing",
+        "cancelled",
+        "canceled",
+    }:
+        return True
+    error_text = str(metrics.get("error") or "").lower()
+    return any(
+        marker in error_text
+        for marker in (
+            "npu-smi",
+            "connection",
+            "timeout",
+            "lock",
+            "offline",
+            "dependency",
+        )
+    )
+
+
+def _attempt_matches(
+    job: EvalJob,
+    *,
+    attempt_id: str | None,
+    dispatch_attempt: int | None,
+) -> bool:
+    """Accept legacy first-dispatch reports, but require both generation fields after re-dispatch."""
+    current_attempt = int(job.dispatch_attempt or 0)
+    if current_attempt > 1 and (not attempt_id or dispatch_attempt is None):
+        return False
+    if attempt_id is not None and str(attempt_id) != str(job.dispatch_token or ""):
+        return False
+    if dispatch_attempt is not None:
+        if type(dispatch_attempt) is not int or dispatch_attempt != current_attempt:
+            return False
+    return True
+
+
+def _has_valid_ab_measurements(metrics: dict[str, Any], min_rounds: int = 1) -> bool:
+    a_times = metrics.get("a_times_us")
+    b_times = metrics.get("b_times_us")
+    if not isinstance(a_times, list) or not isinstance(b_times, list):
+        return False
+    if len(a_times) < min_rounds or len(a_times) != len(b_times):
+        return False
+    return all(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) > 0
+        for value in [*a_times, *b_times]
+    )
 
 
 def _utcnow() -> datetime:
@@ -1135,6 +1234,12 @@ def poll_eval_job(
     job.node_id = node.id
     job.step = "dispatched"
     job.started_at = now
+    job.dispatch_attempt = int(job.dispatch_attempt or 0) + 1
+    job.dispatch_token = uuid4().hex
+    if "_report_result" in (job.metrics_json or {}):
+        job.metrics_json = {
+            k: v for k, v in job.metrics_json.items() if k != "_report_result"
+        }
     node.status = "busy"
     node.current_job_id = job.id
     session.flush()
@@ -1178,6 +1283,11 @@ def poll_eval_job(
         "run_id": str(job.run_id) if job.run_id else None,
         "job_kind": job.job_kind,
         "node_id": str(node.id),
+        # Every dispatch gets a new generation. Workers must echo both values
+        # when reporting so a delayed worker cannot complete a later attempt.
+        "attempt_id": job.dispatch_token,
+        "dispatch_token": job.dispatch_token,
+        "dispatch_attempt": int(job.dispatch_attempt),
         "op_slug": op_slug,
         "snapshot_id": str(snap.id) if snap else None,
         "snapshot_rev": snap.rev if snap else payload.get("snapshot_rev"),
@@ -1201,6 +1311,9 @@ def report_eval_job(
     step: str = "done",
     log_excerpt: str = "",
     metrics: dict[str, Any] | None = None,
+    attempt_id: str | None = None,
+    dispatch_attempt: int | None = None,
+    node_id: UUID | None = None,
 ) -> dict[str, Any]:
     """Record EvalJob completion, release NPU node, enforce hard gates, and queue probes or escalate."""
     if status not in VALID_REPORT_STATUS:
@@ -1217,16 +1330,42 @@ def report_eval_job(
     )
     if job is None:
         raise ApiError(404, "EVAL_JOB_NOT_FOUND", f"EvalJob '{job_id}' was not found")
-    if job.status != "running":
-        # Idempotent guard: ignore duplicate or post-release reports without mutating live node state
+    needs_node = node_id is not None or (job.dispatch_attempt or 0) > 1
+    if (needs_node and node_id != job.node_id) or not _attempt_matches(
+        job, attempt_id=attempt_id, dispatch_attempt=dispatch_attempt
+    ):
         return {
             "job_id": str(job.id),
             "status": job.status,
             "idempotent": True,
+            "stale_attempt": True,
+        }
+    if job.status != "running":
+        # Idempotent guard: ignore duplicate or post-release reports without mutating live node state
+        saved = (job.metrics_json or {}).get("_report_result") or {}
+        return {
+            "job_id": str(job.id),
+            "status": job.status,
+            **saved,
+            "idempotent": True,
         }
 
     now = _utcnow()
-    metrics_data = dict(metrics or {})
+    metrics_data = {k: v for k, v in (metrics or {}).items() if not k.startswith("_")}
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        job.metrics_json = {**metrics_data, "_report_result": result}
+        session.flush()
+        return result
+
+    measurement_status = (
+        str(metrics_data.get("measurement_status") or "").strip().lower()
+    )
+    stages = metrics_data.get("stages")
+    if isinstance(stages, dict) and any(
+        isinstance(stage, dict) and stage.get("skipped") for stage in stages.values()
+    ):
+        measurement_status = "skipped"
     job.status = status
     job.step = (step or "done")[:64]
     job.log_excerpt = (log_excerpt or "")[:20000]
@@ -1248,23 +1387,36 @@ def report_eval_job(
 
     if job.job_kind == "ab_verify":
         ab_result: Any = None
-        if status == "passed":
-            try:
-                from app.platform import skill_engine
+        payload = job.payload_json or {}
+        rounds = payload.get("rounds", 3)
+        min_rounds = max(1, min(rounds, 10)) if type(rounds) is int else 3
+        if (
+            status == "passed"
+            and measurement_status == "measured"
+            and _has_valid_ab_measurements(metrics_data, min_rounds)
+            and payload.get("candidate_rule_id")
+            and payload.get("incumbent_rule_id")
+        ):
+            from app.platform import skill_engine
 
-                raw_winner = metrics_data.get("winner_rule_id")
-                winner_rule_id = str(raw_winner).strip() if raw_winner else None
-                ab_result = skill_engine.resolve_ab_verify_result(
-                    session,
-                    space_id,
-                    job.id,
-                    winner_rule_id,
-                )
-            except ImportError:
-                ab_result = None
+            mean_log_ratio = math.fsum(
+                math.log(a) - math.log(b)
+                for a, b in zip(metrics_data["a_times_us"], metrics_data["b_times_us"])
+            ) / len(metrics_data["a_times_us"])
+            candidate_wins = (
+                mean_log_ratio >= 0 or round(math.exp(mean_log_ratio), 4) >= 1.0
+            )
+            winner_rule_id = payload[
+                "candidate_rule_id" if candidate_wins else "incumbent_rule_id"
+            ]
+            metrics_data["winner_rule_id"] = winner_rule_id
+            ab_result = skill_engine.resolve_ab_verify_result(
+                session, space_id, job.id, winner_rule_id
+            )
         else:
-            # Infrastructure / missing-snapshot failure must NOT auto-reject the candidate rule
-            ab_result = {"deferred": True, "reason": f"ab_verify status={status}"}
+            job.step = "ab_inconclusive"
+            metrics_data.pop("winner_rule_id", None)
+            ab_result = {"deferred": True, "reason": "missing_valid_ab_result"}
 
         session.flush()
         status_zh = (
@@ -1281,17 +1433,21 @@ def report_eval_job(
             summary=f"技能 A/B 验证任务 {str(job.id)[:8]} 已完成（{status_zh}）",
             payload={"job_id": str(job.id), "status": status},
         )
-        return {
-            "job_id": str(job.id),
-            "job_kind": "ab_verify",
-            "status": status,
-            "ab_result": ab_result,
-        }
+        return finish(
+            {
+                "job_id": str(job.id),
+                "job_kind": "ab_verify",
+                "status": status,
+                "ab_result": ab_result,
+            }
+        )
 
     run = session.get(ExperimentRun, job.run_id) if job.run_id is not None else None
     if run is None:
         session.flush()
-        return {"job_id": str(job.id), "job_kind": job.job_kind, "status": status}
+        return finish(
+            {"job_id": str(job.id), "job_kind": job.job_kind, "status": status}
+        )
 
     op_cfg = session.scalar(
         select(OpConfig).where(
@@ -1299,45 +1455,69 @@ def report_eval_job(
         )
     )
     op_state = session.scalar(
-        select(OpState).where(
-            OpState.space_id == space_id, OpState.op_slug == run.op_slug
-        )
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == run.op_slug)
+        .with_for_update()
     )
+    session.refresh(run)
     bucket = session.get(OpBucket, run.bucket_id) if run.bucket_id is not None else None
 
-    guard_passed = bool(metrics_data.get("guard_passed", status == "passed"))
-    accuracy_passed = bool(metrics_data.get("accuracy_passed", status == "passed"))
-    sanitizer_passed = bool(metrics_data.get("sanitizer_passed", status == "passed"))
+    guard_passed = _strict_bool(metrics_data.get("guard_passed"))
+    accuracy_passed = _strict_bool(metrics_data.get("accuracy_passed"))
+    sanitizer_passed = _strict_bool(metrics_data.get("sanitizer_passed"))
+    missing_gates = [
+        name
+        for name, value in (
+            ("guard_passed", guard_passed),
+            ("accuracy_passed", accuracy_passed),
+            ("sanitizer_passed", sanitizer_passed),
+        )
+        if value is None
+    ]
+    guard_passed = bool(guard_passed)
+    accuracy_passed = bool(accuracy_passed)
+    sanitizer_passed = bool(sanitizer_passed)
 
-    raw_proxy = metrics_data.get("local_proxy")
-    local_proxy: float | None = None
-    if isinstance(raw_proxy, (int, float)) and not isinstance(raw_proxy, bool):
-        if math.isfinite(raw_proxy):
-            local_proxy = float(raw_proxy)
-
-    pmu_summary = metrics_data.get("pmu_summary")
-    if not isinstance(pmu_summary, dict):
-        pmu_summary = {}
+    local_proxy = (
+        _measured_speedup(metrics_data)
+        if status == "passed" and measurement_status == "measured"
+        else None
+    )
+    raw_pmu = metrics_data.get("pmu_summary")
+    pmu_summary = (
+        {key: value for key, value in raw_pmu.items() if not key.startswith("_")}
+        if isinstance(raw_pmu, dict)
+        else {}
+    )
 
     raw_reg = metrics_data.get("main_bucket_regression_pct", 0.0)
-    main_bucket_regression_pct = (
-        float(raw_reg)
-        if isinstance(raw_reg, (int, float))
+    invalid_regression = not (
+        isinstance(raw_reg, (int, float))
         and not isinstance(raw_reg, bool)
         and math.isfinite(raw_reg)
-        else 0.0
     )
+    main_bucket_regression_pct = float(raw_reg) if not invalid_regression else 0.0
 
     run.guard_passed = guard_passed
     run.accuracy_passed = accuracy_passed
     run.sanitizer_passed = sanitizer_passed
-    if local_proxy is not None:
-        run.local_proxy = local_proxy
+    run.local_proxy = local_proxy
     if pmu_summary:
-        run.pmu_summary_json = dict(pmu_summary)
+        merged_pmu = dict(run.pmu_summary_json or {})
+        merged_pmu.update(pmu_summary)
+        run.pmu_summary_json = merged_pmu
     run.updated_at = now
 
-    if bucket is not None:
+    if (
+        bucket is not None
+        and local_proxy is not None
+        and guard_passed
+        and accuracy_passed
+        and sanitizer_passed
+        and not invalid_regression
+        and main_bucket_regression_pct <= MAX_MAIN_BUCKET_REGRESSION_PCT
+        and not _is_infrastructure_failure(status, step, metrics_data)
+    ):
         raw_wbi = metrics_data.get("w_bi_ratio")
         if (
             isinstance(raw_wbi, (int, float))
@@ -1378,7 +1558,7 @@ def report_eval_job(
                 },
             )
 
-        if bucket.status == "OPEN" and bool(metrics_data.get("floor_locked", False)):
+        if bucket.status == "OPEN" and metrics_data.get("floor_locked") is True:
             bucket.status = "FLOOR_LOCKED"
             floor_suffix = (
                 f"（底噪 {bucket.floor_us:.2f} µs）"
@@ -1403,11 +1583,131 @@ def report_eval_job(
             )
         bucket.updated_at = now
 
+    if measurement_status in {"skipped", "inconclusive"} or (
+        status == "passed" and measurement_status != "measured"
+    ):
+        measurement_label = measurement_status or "unknown"
+        run.decision = "inconclusive"
+        run.next_action = "retry_measurement"
+        run.fail_reason = str(
+            metrics_data.get("error") or "measurement_status_not_measured"
+        )[:500]
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name=run.author_name or "算力调度",
+            kind="eval.inconclusive",
+            severity="info",
+            summary=f"{run.op_slug} 本次评测{measurement_label}，不计入策略收益",
+            payload={
+                "run_id": str(run.id),
+                "job_id": str(job.id),
+                "measurement_status": measurement_status,
+                "next_action": run.next_action,
+            },
+        )
+        session.flush()
+        return finish(
+            {
+                "job_id": str(job.id),
+                "run_id": str(run.id),
+                "status": status,
+                "decision": run.decision,
+                "next_action": run.next_action,
+                "fail_reason": run.fail_reason,
+                "inconclusive": True,
+            }
+        )
+
+    if _is_infrastructure_failure(status, step, metrics_data):
+        run.decision = "infra_error"
+        run.next_action = "retry_infra"
+        run.fail_reason = str(
+            metrics_data.get("error") or step or "infrastructure_failure"
+        )[:500]
+        retry_count = max(0, int(job.dispatch_attempt or 1) - 1)
+        retryable = retry_count < MAX_INFRA_RETRIES
+        if retryable:
+            job.status = "queued"
+            job.step = "queued_infra_retry"
+            job.started_at = None
+            job.finished_at = None
+        else:
+            run.next_action = "manual_review"
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name=run.author_name or "算力调度",
+            kind="eval.infrastructure_error",
+            severity="warn",
+            summary=f"{run.op_slug} 评测基础设施失败，候选不进入策略淘汰",
+            payload={
+                "run_id": str(run.id),
+                "job_id": str(job.id),
+                "retry_count": retry_count,
+                "next_action": run.next_action,
+            },
+        )
+        session.flush()
+        return finish(
+            {
+                "job_id": str(job.id),
+                "run_id": str(run.id),
+                "status": status,
+                "decision": run.decision,
+                "next_action": run.next_action,
+                "fail_reason": run.fail_reason,
+                "retryable": retryable,
+            }
+        )
+
+    if status == "passed" and (missing_gates or invalid_regression):
+        run.decision = "inconclusive"
+        run.next_action = "retry_measurement"
+        reasons = [
+            "missing_required_gate_fields:" + ",".join(missing_gates)
+            if missing_gates
+            else "",
+            "invalid_main_bucket_regression_pct" if invalid_regression else "",
+        ]
+        run.fail_reason = ";".join(reason for reason in reasons if reason)
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name=run.author_name or "算力调度",
+            kind="eval.inconclusive",
+            severity="warn",
+            summary=f"{run.op_slug} 评测报告缺少硬门禁字段，保留候选等待补报",
+            payload={
+                "run_id": str(run.id),
+                "job_id": str(job.id),
+                "missing_gates": missing_gates,
+            },
+        )
+        session.flush()
+        return finish(
+            {
+                "job_id": str(job.id),
+                "run_id": str(run.id),
+                "status": status,
+                "decision": run.decision,
+                "next_action": run.next_action,
+                "fail_reason": run.fail_reason,
+                "inconclusive": True,
+            }
+        )
+
     gate_failures: list[str] = []
     gate_failures_zh: list[str] = []
     if status != "passed":
         gate_failures.append(f"eval_status={status}")
         gate_failures_zh.append(f"评测状态异常（{status}）")
+    if missing_gates:
+        gate_failures.append("missing_gate_fields=" + ",".join(missing_gates))
+        gate_failures_zh.append("硬门禁字段缺失")
     if not guard_passed:
         gate_failures.append("guard_failed")
         gate_failures_zh.append("静态门禁未通过")
@@ -1512,7 +1812,40 @@ def report_eval_job(
             actor_name=run.author_name or "算力调度",
         )
     else:
-        fail_reason = f"No significant local speedup (local_proxy={local_proxy})"
+        fail_reason = (
+            "No valid measurement or significant local speedup "
+            f"(local_proxy={local_proxy})"
+        )
+        if status == "passed" and local_proxy is None:
+            run.decision = "inconclusive"
+            run.next_action = "retry_measurement"
+            run.fail_reason = "missing_valid_measurement"
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=run.op_slug,
+                actor_name=run.author_name or "算力调度",
+                kind="eval.inconclusive",
+                severity="info",
+                summary=f"{run.op_slug} 缺少有效配对耗时，保留候选并等待补测",
+                payload={
+                    "run_id": str(run.id),
+                    "job_id": str(job.id),
+                    "reason": "missing_valid_measurement",
+                },
+            )
+            session.flush()
+            return finish(
+                {
+                    "job_id": str(job.id),
+                    "run_id": str(run.id),
+                    "status": status,
+                    "decision": run.decision,
+                    "next_action": run.next_action,
+                    "fail_reason": run.fail_reason,
+                    "inconclusive": True,
+                }
+            )
         run.decision = "no_gain"
         run.fail_reason = fail_reason[:500]
         if op_state is not None:
@@ -1566,12 +1899,14 @@ def report_eval_job(
         )
 
     session.flush()
-    return {
-        "job_id": str(job.id),
-        "run_id": str(run.id),
-        "job_kind": job.job_kind,
-        "status": status,
-        "decision": run.decision,
-        "next_action": run.next_action,
-        "fail_reason": run.fail_reason,
-    }
+    return finish(
+        {
+            "job_id": str(job.id),
+            "run_id": str(run.id),
+            "job_kind": job.job_kind,
+            "status": status,
+            "decision": run.decision,
+            "next_action": run.next_action,
+            "fail_reason": run.fail_reason,
+        }
+    )

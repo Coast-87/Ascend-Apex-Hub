@@ -21,7 +21,9 @@ def upgrade() -> None:
     )
     op.add_column(
         "command_center_messages",
-        sa.Column("attempt_count", sa.Integer, nullable=False, server_default=sa.text("0")),
+        sa.Column(
+            "attempt_count", sa.Integer, nullable=False, server_default=sa.text("0")
+        ),
     )
     op.add_column(
         "command_center_messages",
@@ -43,7 +45,10 @@ def upgrade() -> None:
     op.add_column(
         "command_center_messages",
         sa.Column(
-            "error_message", sa.String(1000), nullable=False, server_default=sa.text("''")
+            "error_message",
+            sa.String(1000),
+            nullable=False,
+            server_default=sa.text("''"),
         ),
     )
     # Pre-queue messages have no execution contract. Mark them terminal so an

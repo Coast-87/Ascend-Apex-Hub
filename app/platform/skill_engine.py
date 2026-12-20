@@ -707,8 +707,14 @@ def admit_candidate_rule(
             existing.state == "CANDIDATE"
             and existing.conflict_verify_job_id is not None
         ):
-            session.flush()
-            return (existing, "CONFLICT_AB_ALREADY_QUEUED")
+            prior_job = session.get(EvalJob, existing.conflict_verify_job_id)
+            if prior_job is not None and (
+                prior_job.step != "ab_inconclusive"
+                or not (set(clean_evidence) - prev_evidence)
+            ):
+                session.flush()
+                return (existing, "CONFLICT_AB_ALREADY_QUEUED")
+            existing.conflict_verify_job_id = None
 
     # Gate 4: 10-dim scope conflict detection against opposite-action ACTIVE/CANARY rules
     opposite_action = "AVOID" if clean_action == "DO" else "DO"

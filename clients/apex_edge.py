@@ -15,13 +15,13 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
 import socket
-import statistics
 import subprocess
 import sys
 import tarfile
@@ -1381,6 +1381,16 @@ def _parse_latency_us(text: str) -> float | None:
     return None
 
 
+def _positive_latency(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        latency = float(value)
+    except OverflowError:
+        return None
+    return latency if latency > 0 and math.isfinite(latency) else None
+
+
 def _run_custom_eval_cmd(
     eval_cmd: str,
     *,
@@ -1701,6 +1711,7 @@ def run_npu_pipeline(
     mode: str = "local",
     ssh_host: str | None = None,
     base_dir: Path | None = None,
+    require_baseline: bool = True,
 ) -> dict[str, Any]:
     """Execute structured NPU evaluation: guard_check -> accuracy -> memcheck -> rmit_bench."""
     if eval_cmd:
@@ -1717,9 +1728,20 @@ def run_npu_pipeline(
     if mode == "ssh":
         return {
             "status": "failed",
+            "failure_class": "infrastructure",
             "failed_stage": "config",
             "error": "SSH mode requires --eval-cmd (or run apex_edge.py directly on the NPU host)",
             "stages": {},
+        }
+
+    if not env_info.get("npu_smi_available"):
+        return {
+            "status": "skipped",
+            "measurement_status": "skipped",
+            "latency_us": None,
+            "baseline_latency_us": None,
+            "local_proxy": None,
+            "reason": "no_local_npu",
         }
 
     code_dir = _locate_code_root(workdir)
@@ -1744,7 +1766,7 @@ def run_npu_pipeline(
     )
 
     # Stage 2: accuracy
-    if (code_dir / "build.sh").is_file() and env_info.get("npu_smi_available"):
+    if (code_dir / "build.sh").is_file():
         rc, out, err, dur = _run_cmd_with_capture(
             [
                 "bash",
@@ -1763,26 +1785,16 @@ def run_npu_pipeline(
         }
         if rc != 0:
             return {"status": "failed", "failed_stage": "accuracy", "stages": stages}
-    elif env_info.get("npu_smi_available") and not (code_dir / "build.sh").is_file():
+    else:
         stages["accuracy"] = {
             "passed": False,
             "reason": "missing_build_sh_in_snapshot",
         }
         return {"status": "failed", "failed_stage": "accuracy", "stages": stages}
-    else:
-        stages["accuracy"] = {
-            "passed": True,
-            "skipped": True,
-            "reason": "no_local_npu_or_build_sh",
-        }
 
     # Stage 3: mssanitizer -t memcheck
     mssanitizer = shutil.which("mssanitizer")
-    if (
-        mssanitizer
-        and (code_dir / "build.sh").is_file()
-        and env_info.get("npu_smi_available")
-    ):
+    if mssanitizer:
         rc, _out, err, dur = _run_cmd_with_capture(
             [
                 "bash",
@@ -1802,10 +1814,12 @@ def run_npu_pipeline(
         if rc != 0:
             return {"status": "failed", "failed_stage": "memcheck", "stages": stages}
     else:
-        stages["memcheck"] = {
-            "passed": True,
-            "skipped": True,
-            "reason": "mssanitizer_unavailable",
+        return {
+            "status": "failed",
+            "failure_class": "infrastructure",
+            "failed_stage": "dependency_missing",
+            "error": "mssanitizer_unavailable",
+            "stages": stages,
         }
 
     # Stage 4: rmit_bench
@@ -1815,7 +1829,7 @@ def run_npu_pipeline(
             bench_script = code_dir / candidate
             break
     latency_us: float | None = None
-    if bench_script is not None and env_info.get("npu_smi_available"):
+    if bench_script is not None:
         runner = "python3" if bench_script.suffix == ".py" else "bash"
         rc, out, err, dur = _run_cmd_with_capture(
             [
@@ -1827,7 +1841,7 @@ def run_npu_pipeline(
             env=run_env,
             timeout=600.0,
         )
-        latency_us = _parse_latency_us(out)
+        latency_us = _positive_latency(_parse_latency_us(out))
         stages["rmit_bench"] = {
             "passed": rc == 0,
             "exit_code": rc,
@@ -1839,7 +1853,6 @@ def run_npu_pipeline(
             return {"status": "failed", "failed_stage": "rmit_bench", "stages": stages}
     else:
         stages["rmit_bench"] = {
-            "passed": True,
             "skipped": True,
             "reason": "bench_harness_unavailable",
             "latency_us": None,
@@ -1865,17 +1878,14 @@ def run_npu_pipeline(
             )
         )
     )
-    baseline_latency_us: float | None = None
-    if isinstance(raw_baseline, (int, float)) and not isinstance(raw_baseline, bool):
-        if float(raw_baseline) > 0:
-            baseline_latency_us = float(raw_baseline)
+    baseline_latency_us = _positive_latency(raw_baseline) if require_baseline else None
 
     # If no explicit baseline_latency_us is set but base_dir has a bench harness on NPU, measure baseline live
     if (
-        baseline_latency_us is None
+        require_baseline
+        and baseline_latency_us is None
         and latency_us is not None
         and base_dir is not None
-        and env_info.get("npu_smi_available")
     ):
         base_code = _locate_code_root(base_dir)
         base_bench = None
@@ -1896,17 +1906,32 @@ def run_npu_pipeline(
                 timeout=600.0,
             )
             if b_rc == 0:
-                parsed_b = _parse_latency_us(b_out)
-                if parsed_b is not None and parsed_b > 0:
-                    baseline_latency_us = parsed_b
+                baseline_latency_us = _positive_latency(_parse_latency_us(b_out))
 
-    if latency_us is not None and latency_us > 0 and baseline_latency_us is not None:
-        local_proxy = round(baseline_latency_us / latency_us, 4)
-    else:
-        local_proxy = 1.0
+    if latency_us is None or (require_baseline and baseline_latency_us is None):
+        measurement_status = "skipped" if bench_script is None else "inconclusive"
+        return {
+            "status": measurement_status,
+            "measurement_status": measurement_status,
+            "latency_us": latency_us,
+            "baseline_latency_us": baseline_latency_us,
+            "local_proxy": None,
+            "stages": stages,
+            "reason": "no_executable_npu_measurement",
+            "soc_name": env_info.get("soc_name"),
+            "cann_version": env_info.get("cann_version"),
+        }
+
+    local_proxy = None
+    if baseline_latency_us is not None:
+        speedup = baseline_latency_us / latency_us
+        if math.isfinite(speedup):
+            local_proxy = round(speedup, 4)
 
     return {
         "status": "passed",
+        "measurement_status": "measured",
+        "baseline_latency_us": baseline_latency_us,
         "latency_us": latency_us,
         "local_proxy": local_proxy,
         "stages": stages,
@@ -1926,95 +1951,131 @@ def run_ab_verify(
     mode: str = "local",
     ssh_host: str | None = None,
 ) -> dict[str, Any]:
-    """Run interleaved A/B verification comparing candidate against baseline."""
+    """Compare paired measurements from both snapshots on one device."""
     payload = job.get("payload") or job.get("payload_json") or {}
     if not isinstance(payload, dict):
         payload = {}
 
-    if eval_cmd:
-        res = _run_custom_eval_cmd(
-            eval_cmd,
-            job=job,
-            workdir=cand_dir,
-            base_dir=base_dir,
-            device_id=device_id,
-            mode=mode,
-            ssh_host=ssh_host,
-        )
-        if not res.get("winner_rule_id") and res.get("status") == "passed":
-            ab_ok = res.get("ab_passed")
-            if ab_ok is None:
-                sp = res.get("speedup_geomean")
-                ab_ok = True if not isinstance(sp, (int, float)) else float(sp) >= 1.0
-            winner = (
-                payload.get("candidate_rule_id")
-                if bool(ab_ok)
-                else payload.get("incumbent_rule_id")
-            )
-            if winner is not None:
-                res["winner_rule_id"] = winner
-        return res
-
-    rounds = max(1, min(int(job.get("rounds") or 3), 10))
+    rounds = max(1, min(int(payload.get("rounds") or job.get("rounds") or 3), 10))
+    result: dict[str, Any] = {"kind": "ab_verify", "rounds": rounds}
     base_times: list[float] = []
     cand_times: list[float] = []
-    for _ in range(rounds):
-        base_res = run_npu_pipeline(
-            job=job,
-            workdir=base_dir,
-            device_id=device_id,
-            env_info=env_info,
-            mode=mode,
-            ssh_host=ssh_host,
+    if eval_cmd:
+        result.update(
+            _run_custom_eval_cmd(
+                eval_cmd,
+                job=job,
+                workdir=cand_dir,
+                base_dir=base_dir,
+                device_id=device_id,
+                mode=mode,
+                ssh_host=ssh_host,
+            )
         )
-        if base_res.get("status") != "passed":
-            return {
-                "status": "failed",
-                "failed_stage": "ab_base",
-                "base_result": base_res,
-            }
-        cand_res = run_npu_pipeline(
-            job=job,
-            workdir=cand_dir,
-            device_id=device_id,
-            env_info=env_info,
-            mode=mode,
-            ssh_host=ssh_host,
+        if str(result.get("status") or "").strip().lower() != "passed":
+            return {**result, "winner_rule_id": None}
+        stages = result.get("stages")
+        skipped = isinstance(stages, dict) and any(
+            isinstance(stage, dict) and stage.get("skipped")
+            for stage in stages.values()
         )
-        if cand_res.get("status") != "passed":
-            return {
-                "status": "failed",
-                "failed_stage": "ab_candidate",
-                "candidate_result": cand_res,
-            }
-        if isinstance(base_res.get("latency_us"), (int, float)):
-            base_times.append(float(base_res["latency_us"]))
-        if isinstance(cand_res.get("latency_us"), (int, float)):
-            cand_times.append(float(cand_res["latency_us"]))
+        a_times = result.get("a_times_us")
+        b_times = result.get("b_times_us")
+        if (
+            str(result.get("measurement_status") or "").strip().lower() == "measured"
+            and not skipped
+            and isinstance(a_times, list)
+            and isinstance(b_times, list)
+            and len(a_times) == len(b_times)
+        ):
+            for a_time, b_time in zip(a_times, b_times):
+                base_time, cand_time = (
+                    _positive_latency(a_time),
+                    _positive_latency(b_time),
+                )
+                if base_time is None or cand_time is None:
+                    break
+                base_times.append(base_time)
+                cand_times.append(cand_time)
+            if len(base_times) != len(a_times):
+                base_times.clear()
+                cand_times.clear()
+    else:
+        for _ in range(rounds):
+            paired_times = []
+            for side, workdir in (("baseline", base_dir), ("candidate", cand_dir)):
+                report = run_npu_pipeline(
+                    job=job,
+                    workdir=workdir,
+                    device_id=device_id,
+                    env_info=env_info,
+                    mode=mode,
+                    ssh_host=ssh_host,
+                    require_baseline=False,
+                )
+                if report.get("status") == "failed":
+                    return {
+                        **result,
+                        "status": "failed",
+                        "failed_stage": f"ab_{side}",
+                        "failure_class": "infrastructure",
+                        f"{side}_result": report,
+                        "winner_rule_id": None,
+                    }
+                stage_metrics = report.get("stages")
+                skipped = isinstance(stage_metrics, dict) and any(
+                    isinstance(stage, dict) and stage.get("skipped")
+                    for stage in stage_metrics.values()
+                )
+                latency = _positive_latency(report.get("latency_us"))
+                if (
+                    report.get("status") == "passed"
+                    and report.get("measurement_status") == "measured"
+                    and not skipped
+                    and latency is not None
+                ):
+                    paired_times.append(latency)
+            if len(paired_times) == 2:
+                base_times.append(paired_times[0])
+                cand_times.append(paired_times[1])
 
-    speedup: float | None = None
-    if base_times and cand_times:
-        base_med = statistics.median(base_times)
-        cand_med = statistics.median(cand_times)
-        if cand_med > 0:
-            speedup = round(base_med / cand_med, 4)
-
-    ab_passed = True if speedup is None else speedup >= 1.0
-    winner_rule_id = (
-        payload.get("candidate_rule_id")
-        if ab_passed
-        else payload.get("incumbent_rule_id")
+    result.update(
+        {
+            "rounds": rounds,
+            "a_times_us": base_times,
+            "b_times_us": cand_times,
+            "speedup_geomean": None,
+            "ab_passed": None,
+            "winner_rule_id": None,
+        }
     )
-
+    if len(base_times) >= rounds:
+        mean_log_ratio = math.fsum(
+            math.log(a_time) - math.log(b_time)
+            for a_time, b_time in zip(base_times, cand_times)
+        ) / len(base_times)
+        try:
+            speedup = _positive_latency(math.exp(mean_log_ratio))
+        except OverflowError:
+            speedup = None
+        if speedup is not None:
+            speedup = round(speedup, 4)
+            ab_passed = speedup >= 1.0
+            return {
+                **result,
+                "status": "passed",
+                "measurement_status": "measured",
+                "speedup_geomean": speedup,
+                "ab_passed": ab_passed,
+                "winner_rule_id": payload.get(
+                    "candidate_rule_id" if ab_passed else "incumbent_rule_id"
+                ),
+            }
     return {
-        "status": "passed",
-        "kind": "ab_verify",
-        "rounds": rounds,
-        "a_times_us": base_times,
-        "b_times_us": cand_times,
-        "speedup_geomean": speedup,
-        "ab_passed": ab_passed,
-        "winner_rule_id": winner_rule_id,
+        **result,
+        "status": "inconclusive",
+        "measurement_status": "inconclusive",
+        "reason": "missing_valid_paired_measurements",
     }
 
 
@@ -2077,6 +2138,7 @@ def _execute_npu_job(
     ssh_host: str | None,
     state_dir: Path | None = None,
     keepalive_fn: Any = None,
+    node_id: str | None = None,
 ) -> None:
     job_id = str(job.get("id") or job.get("job_id") or "")
     if not job_id:
@@ -2085,11 +2147,8 @@ def _execute_npu_job(
     payload = job.get("payload") or job.get("payload_json") or {}
     if not isinstance(payload, dict):
         payload = {}
-    work_root = Path(tempfile.gettempdir()) / f"{EDGE_TMP_PREFIX}{job_id}"
-    cand_dir = work_root / "candidate"
-    base_dir = work_root / "baseline"
+    work_root: Path | None = None
     lock_fd: int | None = None
-    created_work_root = False
     try:
         try:
             import fcntl
@@ -2103,9 +2162,6 @@ def _execute_npu_job(
                 0o600,
             )
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            os.lseek(lock_fd, 0, os.SEEK_SET)
-            os.ftruncate(lock_fd, 0)
-            os.write(lock_fd, f"{os.getpid()}:{job_id}\n".encode("utf-8"))
         except ImportError:
             lock_fd = None
         except BlockingIOError as lock_exc:
@@ -2119,20 +2175,20 @@ def _execute_npu_job(
                 "CARD_BUSY_LOCAL_LOCK",
                 f"Device {device_id} is already exclusively locked by another local apex-edge process",
             ) from lock_exc
+        work_root = Path(tempfile.mkdtemp(prefix=EDGE_TMP_PREFIX))
+        if lock_fd is not None:
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            os.ftruncate(lock_fd, 0)
+            workspace_id = work_root.name[len(EDGE_TMP_PREFIX) :]
+            os.write(lock_fd, f"{os.getpid()}:{workspace_id}\n".encode("utf-8"))
+        cand_dir = work_root / "candidate"
+        base_dir = work_root / "baseline"
         cand_dir.mkdir(parents=True, exist_ok=True)
-        created_work_root = True
+        base_id = job.get("base_snapshot_id") or payload.get("base_snapshot_id")
         base_url = (
             job.get("base_snapshot_url")
             or payload.get("base_snapshot_url")
-            or (
-                f"/api/v1/snapshots/{job['base_snapshot_id']}/download"
-                if job.get("base_snapshot_id")
-                else (
-                    f"/api/v1/snapshots/{payload['base_snapshot_id']}/download"
-                    if payload.get("base_snapshot_id")
-                    else None
-                )
-            )
+            or (f"/api/v1/platform/snapshots/{base_id}/download" if base_id else None)
         )
         base_sha256 = job.get("base_snapshot_sha256") or payload.get(
             "base_snapshot_sha256"
@@ -2140,24 +2196,30 @@ def _execute_npu_job(
         base_archive = work_root / "baseline.artifact"
         base_downloaded = False
 
+        snapshot_id = job.get("snapshot_id") or payload.get("snapshot_id")
         snap_url = (
             job.get("download_path")
             or job.get("snapshot_url")
+            or payload.get("download_path")
+            or payload.get("snapshot_url")
             or (
-                f"/api/v1/snapshots/{job['snapshot_id']}/download"
-                if job.get("snapshot_id")
+                f"/api/v1/platform/snapshots/{snapshot_id}/download"
+                if snapshot_id
                 else None
             )
         )
-        if snap_url:
+        candidate_ready = False
+        if snap_url and (kind != "ab_verify" or base_url):
             archive = work_root / "candidate.artifact"
             client.download_file(
                 str(snap_url),
                 archive,
-                expected_sha256=job.get("snapshot_sha256"),
+                expected_sha256=job.get("snapshot_sha256")
+                or payload.get("snapshot_sha256"),
             )
             if _is_tar_archive(archive):
                 _safe_extract_tar(archive, cand_dir)
+                candidate_ready = True
             else:
                 if base_url:
                     client.download_file(
@@ -2172,41 +2234,45 @@ def _execute_npu_job(
                 shutil.copyfile(archive, cand_dir / "candidate.patch")
                 raw_chain = job.get("patch_chain") or payload.get("patch_chain")
                 patch_chain = list(raw_chain) if isinstance(raw_chain, list) else None
-                if base_downloaded:
+                if base_downloaded and _is_tar_archive(base_archive):
                     _apply_patch_chain(
                         cand_dir,
                         patch_chain,
                         fallback_patch_file=cand_dir / "candidate.patch",
                     )
+                    candidate_ready = True
+
+        if candidate_ready and base_url:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            if not base_downloaded:
+                client.download_file(
+                    str(base_url), base_archive, expected_sha256=base_sha256
+                )
+        baseline_ready = base_archive.is_file() and _is_tar_archive(base_archive)
+        if baseline_ready:
+            base_dir.mkdir(parents=True, exist_ok=True)
+            _safe_extract_tar(base_archive, base_dir)
 
         if kind == "ab_verify":
-            base_dir.mkdir(parents=True, exist_ok=True)
-            if base_url:
-                if not base_downloaded:
-                    client.download_file(
-                        str(base_url),
-                        base_archive,
-                        expected_sha256=base_sha256,
-                    )
-                _materialize_snapshot(
-                    base_archive, base_dir, patch_filename="baseline.patch"
+            if candidate_ready and baseline_ready:
+                raw_report = run_ab_verify(
+                    job=job,
+                    cand_dir=cand_dir,
+                    base_dir=base_dir,
+                    device_id=device_id,
+                    env_info=env_info,
+                    eval_cmd=eval_cmd,
+                    mode=mode,
+                    ssh_host=ssh_host,
                 )
-            raw_report = run_ab_verify(
-                job=job,
-                cand_dir=cand_dir,
-                base_dir=base_dir,
-                device_id=device_id,
-                env_info=env_info,
-                eval_cmd=eval_cmd,
-                mode=mode,
-                ssh_host=ssh_host,
-            )
+            else:
+                raw_report = {
+                    "status": "inconclusive",
+                    "measurement_status": "inconclusive",
+                    "winner_rule_id": None,
+                    "reason": "missing_executable_ab_snapshots",
+                }
         else:
-            eval_base_dir: Path | None = None
-            if base_downloaded and _is_tar_archive(base_archive):
-                base_dir.mkdir(parents=True, exist_ok=True)
-                _safe_extract_tar(base_archive, base_dir)
-                eval_base_dir = base_dir
             raw_report = run_npu_pipeline(
                 job=job,
                 workdir=cand_dir,
@@ -2215,39 +2281,65 @@ def _execute_npu_job(
                 eval_cmd=eval_cmd,
                 mode=mode,
                 ssh_host=ssh_host,
-                base_dir=eval_base_dir,
+                base_dir=base_dir if baseline_ready else None,
             )
-        raw_status = str(raw_report.get("status") or "failed")
-        norm_status = "passed" if raw_status == "passed" else "failed"
-        stages = raw_report.get("stages") or {}
+        raw_status = str(raw_report.get("status") or "failed").strip().lower()
+        norm_status = raw_status if raw_status in {"passed", "canceled"} else "failed"
+        stages = raw_report.get("stages")
+        if not isinstance(stages, dict):
+            stages = {}
         metrics = {
             **{
                 k: v
                 for k, v in raw_report.items()
                 if k not in {"status", "step", "log_excerpt"}
             },
-            "guard_passed": bool(
-                stages.get("guard_check", {}).get("passed", norm_status == "passed")
-            ),
-            "accuracy_passed": bool(
-                stages.get("accuracy", {}).get("passed", norm_status == "passed")
-            ),
-            "sanitizer_passed": bool(
-                stages.get("memcheck", {}).get("passed", norm_status == "passed")
-            ),
+            "measurement_status": str(raw_report.get("measurement_status") or "")
+            .strip()
+            .lower(),
         }
-        if kind == "ab_verify" and not metrics.get("winner_rule_id"):
-            ab_passed = bool(raw_report.get("ab_passed", norm_status == "passed"))
-            winner = (
-                payload.get("candidate_rule_id")
-                if ab_passed
-                else payload.get("incumbent_rule_id")
-            )
-            if winner is not None:
-                metrics["winner_rule_id"] = winner
+        for metric_name, stage_name in (
+            ("guard_passed", "guard_check"),
+            ("accuracy_passed", "accuracy"),
+            ("sanitizer_passed", "memcheck"),
+        ):
+            stage = stages.get(stage_name)
+            if isinstance(stage, dict):
+                if stage.get("skipped"):
+                    metrics.pop(metric_name, None)
+                elif isinstance(stage.get("passed"), bool):
+                    metrics[metric_name] = stage["passed"]
+        if not metrics["measurement_status"]:
+            if raw_status == "passed" and kind != "ab_verify":
+                metrics["measurement_status"] = "measured"
+            else:
+                metrics["measurement_status"] = "unknown"
+        if any(
+            isinstance(stage, dict) and stage.get("skipped")
+            for stage in stages.values()
+        ):
+            metrics["measurement_status"] = "skipped"
+        if raw_status in {"skipped", "inconclusive"}:
+            metrics["measurement_status"] = raw_status
+            metrics["error"] = str(
+                raw_report.get("reason") or raw_report.get("error") or ""
+            )[:500]
+        if kind == "ab_verify" and (
+            raw_status != "passed" or metrics["measurement_status"] != "measured"
+        ):
+            metrics["winner_rule_id"] = None
         report = {
             "status": norm_status,
-            "step": str(raw_report.get("failed_stage") or "done"),
+            "step": str(
+                raw_report.get("failed_stage")
+                or (
+                    "measurement_skipped"
+                    if raw_status == "skipped"
+                    else "measurement_inconclusive"
+                    if raw_status == "inconclusive"
+                    else "done"
+                )
+            ),
             "log_excerpt": str(raw_report.get("error") or "")[:19000],
             "metrics": metrics,
         }
@@ -2256,9 +2348,11 @@ def _execute_npu_job(
             "status": "failed",
             "step": "edge_exception",
             "log_excerpt": str(exc)[:19000],
-            "metrics": {"error": str(exc)},
+            "metrics": {"error": str(exc), "failure_class": "infrastructure"},
         }
     finally:
+        if work_root is not None:
+            shutil.rmtree(work_root, ignore_errors=True)
         if lock_fd is not None:
             try:
                 import fcntl
@@ -2270,8 +2364,15 @@ def _execute_npu_job(
                 os.close(lock_fd)
             except Exception:
                 pass
-        if created_work_root:
-            cleanup_edge_artifacts(job_id)
+
+    reporting_node = job.get("node_id") or node_id
+    attempt_id = job.get("attempt_id") or job.get("dispatch_token")
+    if reporting_node:
+        report["node_id"] = str(reporting_node)
+    if attempt_id:
+        report["attempt_id"] = str(attempt_id)
+    if job.get("dispatch_attempt") is not None:
+        report["dispatch_attempt"] = int(job["dispatch_attempt"])
 
     try:
         client.request_json("POST", f"/api/v1/compute/jobs/{job_id}/report", report)
@@ -3052,6 +3153,7 @@ def run_edge_loop(args: argparse.Namespace) -> int:
                                 mode=str(env_info.get("mode") or args.mode),
                                 ssh_host=args.ssh_host,
                                 state_dir=state_dir_path,
+                                node_id=cur_nid,
                             )
                         last_npu_heartbeat = time.monotonic()
                 except EdgeError as exc:

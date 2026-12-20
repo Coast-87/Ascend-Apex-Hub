@@ -128,13 +128,14 @@ class ProbeReserveBody(BaseModel):
     target_signature: str = Field(min_length=1, max_length=160)
     hypothesis: str = Field(default="", max_length=400)
     force: bool = False
+    environment: dict[str, Any] | None = None
 
 
 class ProbeCompleteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     probe_id: UUID | None = None
     op_slug: str | None = Field(default=None, max_length=80)
-    probe_kind: str = Field(default="hidden_score", max_length=32)
+    probe_kind: str | None = Field(default=None, max_length=32)
     target_signature: str | None = Field(default=None, max_length=160)
     hypothesis: str = Field(default="", max_length=400)
     status: str = Field(default="completed", max_length=24)
@@ -146,6 +147,7 @@ class ProbeCompleteBody(BaseModel):
     raw_metrics: dict[str, Any] | None = None
     conclusion: str = Field(default="", max_length=600)
     facts: list[dict[str, Any]] | None = Field(default=None, max_length=20)
+    environment: dict[str, Any] | None = None
 
 
 class ProbeFactCreateBody(BaseModel):
@@ -606,6 +608,7 @@ def probes_reserve(body: ProbeReserveBody, session: Database, principal: Contrib
         hypothesis=body.hypothesis,
         author_name=_actor_name(principal),
         force=body.force,
+        environment=body.environment,
         commit=True,
     )
 
@@ -633,6 +636,7 @@ def probes_complete(body: ProbeCompleteBody, session: Database, principal: Contr
         facts=body.facts,
         actor_name=_actor_name(principal),
         is_maintainer="maintainer:write" in principal.scopes,
+        environment=body.environment,
         commit=True,
     )
 
@@ -642,8 +646,8 @@ def probes_create_fact(
     body: ProbeFactCreateBody, session: Database, principal: Contributor
 ):
     is_maintainer = "maintainer:write" in principal.scopes
-    if body.status == "pinned" and not is_maintainer:
-        raise ApiError(403, "FORBIDDEN", "仅队长可创建置顶核心探针事实")
+    if body.status in {"pinned", "verified"} and not is_maintainer:
+        raise ApiError(403, "FORBIDDEN", "仅队长可创建已验证或置顶的探针事实")
     return _run(
         session,
         probes.create_probe_fact,

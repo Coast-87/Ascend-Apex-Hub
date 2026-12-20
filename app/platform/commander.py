@@ -34,6 +34,7 @@ from app.platform.events import emit_activity, serialize_activity
 from app.platform.models import (
     ActivityEvent,
     BucketLease,
+    CommandCenterReport,
     CommanderDirective,
     CommanderProfile,
     ExperimentRun,
@@ -1621,6 +1622,8 @@ def update_directive_status(
     *,
     action: str,
     actor_name: str = "队长",
+    command_center_task_id: UUID | None = None,
+    command_center_review_reason: str = "",
 ) -> dict[str, Any]:
     d = session.scalar(
         select(CommanderDirective)
@@ -1629,6 +1632,7 @@ def update_directive_status(
             CommanderDirective.id == directive_id,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if d is None:
         raise ApiError(404, "DIRECTIVE_NOT_FOUND", "指挥指令不存在")
@@ -1642,12 +1646,28 @@ def update_directive_status(
     if act not in allowed:
         raise ApiError(422, "INVALID_ACTION", f"不支持的操作 '{action}'")
     valid_from, target = allowed[act]
-    if d.status not in valid_from:
+    already_current = d.status == target and command_center_task_id is not None
+    if d.status not in valid_from and not already_current:
         raise ApiError(
             409,
             "INVALID_DIRECTIVE_TRANSITION",
             f"当前指令状态为 '{d.status}'，无法执行 '{act}'",
         )
+    if command_center_task_id is not None or (d.criteria_json or {}).get(
+        "command_center_message_id"
+    ):
+        from app.platform.command_center import _sync_mirrored_directive_review
+
+        _sync_mirrored_directive_review(
+            session,
+            d,
+            action=act,
+            actor_id=actor_name,
+            requested_task_id=command_center_task_id,
+            reason=command_center_review_reason,
+        )
+    if already_current:
+        return _serialize_directive(d)
     d.status = target
     if target == "active":
         d.approved_by = (actor_name or "队长")[:80]
@@ -1692,6 +1712,7 @@ def update_directive_status(
         space_id=space_id,
         actor_name=actor_name,
         kind="commander.directive_updated",
+        op_slug=d.op_slug,
         severity="info",
         summary=f"指挥指令状态更新 {d.op_slug} · {d.title} → {target}",
         payload={"directive_id": str(d.id), "status": target},
@@ -2527,6 +2548,27 @@ def build_supervisor_brief(
             for ev in lease_progress_events
         ],
     }
+
+    # Use the same persisted, single-op reports shown in the command center.
+    scoped_reports = session.scalars(
+        select(CommandCenterReport)
+        .where(
+            CommandCenterReport.space_id == space_id,
+            CommandCenterReport.op_slug == op_slug,
+            CommandCenterReport.source_role.in_(("supervisor", "probe_analyst")),
+        )
+        .order_by(CommandCenterReport.created_at.desc())
+        .limit(5)
+    )
+    brief["command_center_reports"] = [
+        {
+            "id": str(report.id),
+            "kind": report.report_kind,
+            "summary": report.summary,
+            "evidence_refs": list(report.evidence_refs_json or [])[:8],
+        }
+        for report in scoped_reports
+    ]
 
     n_runs = _safe_int(
         cfg.get("include_recent_runs"),
@@ -3982,13 +4024,15 @@ def run_commander_for_ticket(
             if handoff_emitted_in_ticket:
                 continue
             handoff_emitted_in_ticket = True
-        risk = str(item.get("risk") or "low").strip().lower()
-        if kind == "ESCALATE_HUMAN" or unknown_kind:
+        risk = str(item.get("risk") or "high").strip().lower()
+        if (
+            risk not in VALID_RISK_LEVELS
+            or kind in {"ESCALATE_HUMAN", "FORCE_HANDOFF", "BAN_HYPOTHESIS"}
+            or unknown_kind
+        ):
             risk = "high"
-        if risk not in VALID_RISK_LEVELS:
-            risk = "low"
 
-        if unknown_kind:
+        if risk == "high":
             d_status = "pending_approval"
         elif prof_auto_mode == "full_auto":
             d_status = "active"
@@ -4078,6 +4122,24 @@ def run_commander_for_ticket(
     )[:600]
     ticket_row.updated_at = _utcnow()
     session.flush()
+    from app.platform import command_center as cc
+
+    cc.ingest_report(
+        session,
+        space_id,
+        source_role=prof_role_saved,
+        source_agent_id="commander" if prof_role_saved == "commander" else "",
+        op_slug=ticket_op_slug,
+        report_kind="commander_decision",
+        summary=ticket_row.resolution_summary,
+        agent_status="observing",
+        facts=[
+            {
+                "ticket_id": str(ticket_row.id),
+                "directive_count": len(created_directives),
+            }
+        ],
+    )
     ticket_payload = _serialize_ticket(ticket_row)
     if manage_tx:
         session.commit()

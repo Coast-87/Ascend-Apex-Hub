@@ -919,7 +919,7 @@
                   <div class="harness-composer-bar">
                     <div class="harness-composer-modes" role="group" aria-label="发送模式">
                       <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">呼叫 AI 总指挥</button>
-                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">下发人工指令</button>
+                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">请求下发指令</button>
                       <button class="harness-mode-btn" data-composer-mode="fact" type="button">沉淀探针事实</button>
                     </div>
                     <select class="form-select form-input-sm mono harness-comp-op" id="harness-composer-op" aria-label="目标题目"></select>
@@ -937,7 +937,7 @@
                       <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
                       <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
                     </select>
-                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="人工指令标题（最高优先级，立即生效）">
+                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
                   </div>
 
                   <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
@@ -953,7 +953,7 @@
 
                   <div class="harness-composer-input-row">
                     <textarea class="form-textarea harness-comp-textarea" id="harness-comp-text" rows="2" placeholder="输入给总指挥的补充聚焦问题（⌘+Enter 发送）..."></textarea>
-                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">呼叫总指挥</button>
+                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">发送问题</button>
                   </div>
                 </form>
               </div>

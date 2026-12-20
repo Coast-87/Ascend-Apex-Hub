@@ -10,6 +10,7 @@ dependency into the database layer.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -25,9 +26,11 @@ from app.platform import commander
 from app.platform.events import emit_activity
 from app.platform.models import (
     CommandCenterMessage,
+    CommandCenterTask,
     CommandCenterThread,
     CommanderProfile,
     LlmProvider,
+    OpConfig,
     OpState,
 )
 
@@ -35,6 +38,76 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_ATTEMPTS = 3
 CLAIM_LEASE_SECONDS = 15 * 60
+AUTO_DISPATCH_TASK_KINDS = frozenset({"REQUEST_PROBE"})
+
+
+def _persist_legacy_directive(
+    session: Session,
+    *,
+    space_id: UUID,
+    message_id: UUID,
+    preview: dict[str, Any],
+    active: bool,
+) -> dict[str, Any] | None:
+    """Mirror a dialogue directive into the legacy CommanderDirective ledger."""
+    kind = _clean(preview.get("kind") or preview.get("directive_kind"), 40).upper()
+    if kind not in commander.VALID_DIRECTIVE_KINDS:
+        return None
+    op_slug = _clean(preview.get("op_slug"), 80)
+    title = _clean(preview.get("title") or kind, 160)
+    marker = str(message_id)
+    directive_key = hashlib.sha256(
+        "|".join(
+            (
+                marker,
+                kind,
+                op_slug,
+                title,
+                _clean(preview.get("body") or preview.get("goal"), 3000),
+            )
+        ).encode("utf-8")
+    ).hexdigest()[:32]
+    existing = list(
+        session.scalars(
+            select(commander.CommanderDirective).where(
+                commander.CommanderDirective.space_id == space_id,
+                commander.CommanderDirective.op_slug == op_slug,
+                commander.CommanderDirective.source == "ai_commander",
+            )
+        ).all()
+    )
+    for row in existing:
+        criteria = dict(row.criteria_json or {})
+        if str(criteria.get("command_center_message_id")) != marker:
+            continue
+        existing_key = str(criteria.get("command_center_directive_key") or "")
+        # Rows created by earlier compatibility versions only had the message
+        # marker. Reuse the same kind/title pair even if the body changed on a
+        # retry, while allowing distinct directives from the same message.
+        if existing_key == directive_key or (
+            row.directive_kind == kind and row.title == title
+        ):
+            return commander._serialize_directive(row)
+    risk = _risk(preview.get("risk"), kind)
+    status = "active" if active and risk == "low" else "pending_approval"
+    return commander.create_directive(
+        session,
+        space_id,
+        op_slug=op_slug,
+        directive_kind=kind,
+        title=title,
+        body=_clean(preview.get("body") or preview.get("goal"), 3000),
+        risk_level=risk,
+        source="ai_commander",
+        status=status,
+        priority=_priority(preview.get("priority"), 80),
+        criteria={
+            "command_center_message_id": marker,
+            "command_center_directive_key": directive_key,
+            "command_center_task_title": title,
+        },
+        actor_name="总指挥执行器",
+    )
 
 
 def _now() -> datetime:
@@ -49,14 +122,19 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _risk(value: Any) -> str:
-    return "high" if _clean(value, 16).lower() == "high" else "low"
+def _task_kind(value: Any) -> str:
+    return _clean(value, 40).upper().replace("-", "_").replace(" ", "_")
+
+
+def _risk(value: Any, kind: str) -> str:
+    explicit_low = _clean(value, 16).lower() == "low"
+    return "low" if explicit_low and kind in AUTO_DISPATCH_TASK_KINDS else "high"
 
 
 def _priority(value: Any, default: int = 80) -> int:
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         parsed = default
     return max(1, min(parsed, 200))
 
@@ -64,12 +142,12 @@ def _priority(value: Any, default: int = 80) -> int:
 def _task_preview_from_item(
     item: dict[str, Any], *, default_op_slug: str | None, directive: bool = False
 ) -> dict[str, Any]:
-    kind = _clean(
-        item.get("task_kind") or item.get("kind") or item.get("directive_kind"), 40
+    kind = _task_kind(
+        item.get("task_kind") or item.get("kind") or item.get("directive_kind")
     )
     if not kind:
-        kind = "directive" if directive else "work"
-    title = _clean(item.get("title") or item.get("name") or kind, 200)
+        kind = "DIRECTIVE" if directive else "WORK"
+    title = _clean(item.get("title") or item.get("name") or kind, 160)
     goal = _clean(item.get("goal") or item.get("body") or item.get("description"), 4000)
     return {
         "op_slug": _clean(
@@ -95,9 +173,12 @@ def _task_preview_from_item(
             item.get("target_agent_id") or item.get("target_agent"), 120
         ),
         "priority": _priority(item.get("priority"), 80),
-        "risk": _risk(item.get("risk")),
-        "directive_kind": _clean(item.get("directive_kind") or item.get("kind"), 40),
+        "risk": _risk(item.get("risk"), kind),
     }
+
+
+def _preview_key(preview: dict[str, Any]) -> tuple[str | None, str, str]:
+    return preview["op_slug"], preview["title"], preview["task_kind"]
 
 
 def normalize_dialogue_output(
@@ -113,54 +194,70 @@ def normalize_dialogue_output(
     raw_directives = _as_list(
         payload.get("directive_previews") or payload.get("directives")
     )
-    previews: list[dict[str, Any]] = []
-    directive_preview_map: dict[int, dict[str, Any]] = {}
+    previews: dict[tuple[str | None, str, str], dict[str, Any]] = {}
+    directive_previews: dict[tuple[str | None, str, str], dict[str, Any]] = {}
     rejected: list[dict[str, Any]] = []
 
     for raw in raw_tasks:
         if not isinstance(raw, dict):
             continue
         preview = _task_preview_from_item(raw, default_op_slug=default_op)
-        previews.append(preview)
+        existing = previews.setdefault(_preview_key(preview), preview)
+        if preview["risk"] == "high":
+            existing["risk"] = "high"
 
     for raw in raw_directives:
         if not isinstance(raw, dict):
             continue
-        directive = dict(raw)
-        directive["kind"] = _clean(
-            directive.get("kind") or directive.get("directive_kind"), 40
+        kind = _task_kind(raw.get("kind") or raw.get("directive_kind")) or "DIRECTIVE"
+        proposed = _task_preview_from_item(
+            {**raw, "task_kind": kind}, default_op_slug=default_op, directive=True
         )
-        directive["risk"] = _risk(directive.get("risk"))
-        directive["op_slug"] = (
-            _clean(
-                directive.get("op_slug")
-                or directive.get("target_op_slug")
-                or default_op,
-                80,
-            )
-            or None
+        key = _preview_key(proposed)
+        preview = previews.setdefault(key, proposed)
+        if proposed["risk"] == "high":
+            preview["risk"] = "high"
+        if not preview["goal"]:
+            preview["goal"] = proposed["goal"]
+        directive_previews.setdefault(
+            key,
+            {
+                "kind": kind,
+                "title": proposed["title"],
+                "op_slug": proposed["op_slug"],
+                "body": _clean(raw.get("body") or proposed["goal"], 3000),
+                "priority": proposed["priority"],
+            },
         )
-        if not any(
-            p["title"] == _clean(directive.get("title"), 200)
-            and p["op_slug"] == directive["op_slug"]
-            for p in previews
-        ):
-            directive_preview = _task_preview_from_item(
-                directive, default_op_slug=default_op, directive=True
-            )
-            previews.append(directive_preview)
-            directive_preview_map[id(directive_preview)] = directive
+
+    # Some providers put the details into an untyped task and its operation
+    # into a same-title directive. Attach the details only when the operation
+    # is unambiguous within that op.
+    for key in directive_previews:
+        op_slug, title, _kind = key
+        untyped_key = (op_slug, title, "WORK")
+        if untyped_key == key or untyped_key not in previews:
+            continue
+        if sum(other[:2] == key[:2] for other in directive_previews) != 1:
+            continue
+        details = previews.pop(untyped_key)
+        preview = previews[key]
+        for field, value in details.items():
+            if field not in {"task_kind", "risk"} and value and not preview[field]:
+                preview[field] = value
+        if details["risk"] == "high":
+            preview["risk"] = "high"
 
     valid: list[dict[str, Any]] = []
     directives: list[dict[str, Any]] = []
-    for preview in previews:
+    for key, preview in previews.items():
         target = preview.get("op_slug")
-        if focus_op_slug and target != focus_op_slug:
+        if default_op and target != default_op:
             rejected.append(
                 {
                     "title": preview["title"],
                     "reason": "COMMAND_SCOPE_VIOLATION",
-                    "message": f"当前对话锁定 {focus_op_slug}，不能生成 {target or '未指定题目'} 的任务",
+                    "message": f"当前对话锁定 {default_op}，不能生成 {target or '未指定题目'} 的任务",
                 }
             )
             continue
@@ -173,7 +270,7 @@ def normalize_dialogue_output(
                 }
             )
             continue
-        if allowed_ops and target not in allowed_ops:
+        if target not in allowed_ops:
             rejected.append(
                 {
                     "title": preview["title"],
@@ -182,17 +279,12 @@ def normalize_dialogue_output(
                 }
             )
             continue
-        directive = directive_preview_map.get(id(preview))
+        directive = directive_previews.get(key)
         if directive is not None:
-            directives.append(directive)
-        preview["approval_status"] = (
-            "not_required"
-            if request_command and preview["risk"] == "low"
-            else "pending"
-        )
-        preview["execution_status"] = (
-            "queued" if request_command and preview["risk"] == "low" else "proposed"
-        )
+            directives.append({**directive, "risk": preview["risk"]})
+        can_dispatch = request_command and preview["risk"] == "low"
+        preview["approval_status"] = "not_required" if can_dispatch else "pending"
+        preview["execution_status"] = "queued" if can_dispatch else "proposed"
         valid.append(preview)
 
     requires_confirmation = bool(
@@ -252,7 +344,7 @@ def _build_prompt(
     *,
     profile: CommanderProfile,
     message: CommandCenterMessage,
-    thread: CommandCenterThread,
+    focus_op_slug: str | None,
     context: dict[str, Any],
     history: list[dict[str, str]],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -264,8 +356,8 @@ def _build_prompt(
     )
     history_text = json.dumps(history[-12:], ensure_ascii=False)
     scope_text = (
-        f"严格锁定题目 {thread.focus_op_slug}。任何任务、指令、探针或建议都必须属于该题。"
-        if thread.focus_op_slug
+        f"严格锁定题目 {focus_op_slug}。任何任务、指令、探针或建议都必须属于该题。"
+        if focus_op_slug
         else "当前是全局会话。可以比较十道题，但每个任务必须显式写出 op_slug。"
     )
     system_prompt = (
@@ -278,6 +370,7 @@ def _build_prompt(
         "task_previews 每项使用 op_slug、task_kind、title、goal、hypothesis、target_path、"
         "mechanism_tags、expected_signal、abort_rule、evidence_required、target_agent_id、"
         "priority、risk。directive_previews 每项使用 kind、risk、title、body、op_slug。"
+        "仅明确标记 low 的 REQUEST_PROBE 可以自动下发，其他任务需要批准。"
         "没有任务时 task_previews 返回空数组。不要编造战报中不存在的事实。"
         f"\n作用域规则：{scope_text}"
     )
@@ -307,15 +400,48 @@ def _build_prompt(
     return body, {"context_tokens": context_tokens, "scope_text": scope_text}
 
 
+def _message_focus(
+    thread: CommandCenterThread, message: CommandCenterMessage
+) -> str | None:
+    return thread.focus_op_slug or message.focus_op_slug
+
+
+def _history_query(message: CommandCenterMessage, focus_op_slug: str | None):
+    previous = or_(
+        CommandCenterMessage.created_at < message.created_at,
+        (
+            (CommandCenterMessage.created_at == message.created_at)
+            & (CommandCenterMessage.id < message.id)
+        ),
+    )
+    return (
+        select(CommandCenterMessage)
+        .where(
+            CommandCenterMessage.space_id == message.space_id,
+            CommandCenterMessage.thread_id == message.thread_id,
+            CommandCenterMessage.focus_op_slug == focus_op_slug,
+            previous,
+        )
+        .order_by(
+            CommandCenterMessage.created_at.desc(), CommandCenterMessage.id.desc()
+        )
+        .limit(12)
+    )
+
+
 def _load_message_payload(
-    engine, message_id: UUID
-) -> tuple[dict[str, Any], dict[str, Any]]:
+    engine, message_id: UUID, attempt: int
+) -> dict[str, Any] | None:
     with Session(engine) as session:
         message = session.scalar(
-            select(CommandCenterMessage).where(CommandCenterMessage.id == message_id)
+            select(CommandCenterMessage).where(
+                CommandCenterMessage.id == message_id,
+                CommandCenterMessage.processing_status == "running",
+                CommandCenterMessage.attempt_count == attempt,
+            )
         )
         if message is None:
-            raise ApiError(404, "MESSAGE_NOT_FOUND", "总指挥消息不存在")
+            return None
         thread = session.scalar(
             select(CommandCenterThread).where(
                 CommandCenterThread.space_id == message.space_id,
@@ -324,18 +450,16 @@ def _load_message_payload(
         )
         if thread is None:
             raise ApiError(404, "THREAD_NOT_FOUND", "对话线程不存在")
-        focus_scope = "op" if thread.focus_op_slug else "global"
+        focus = _message_focus(thread, message)
         context = cc.build_context(
             session,
             message.space_id,
-            focus_scope=focus_scope,
-            focus_op_slug=thread.focus_op_slug,
+            focus_scope="op" if focus else "global",
+            focus_op_slug=focus,
             max_reports=8,
             max_tasks=12,
         )
-        profile = _select_dialogue_profile(
-            session, message.space_id, thread.focus_op_slug
-        )
+        profile = _select_dialogue_profile(session, message.space_id, focus)
         if profile is None:
             raise ApiError(422, "NO_COMMANDER_PROFILE", "请先启用总指挥模型配置")
         provider = (
@@ -361,17 +485,7 @@ def _load_message_payload(
         model = (profile.model_name or provider.default_model or "").strip()
         if not model:
             raise ApiError(422, "NO_MODEL_SELECTED", "请为总指挥配置指定模型名称")
-        history_rows = list(
-            session.scalars(
-                select(CommandCenterMessage)
-                .where(
-                    CommandCenterMessage.thread_id == thread.id,
-                    CommandCenterMessage.id != message.id,
-                )
-                .order_by(CommandCenterMessage.created_at.desc())
-                .limit(12)
-            ).all()
-        )
+        history_rows = session.scalars(_history_query(message, focus)).all()
         history = [
             {"role": row.role, "content": row.content[:4000]}
             for row in reversed(history_rows)
@@ -379,33 +493,25 @@ def _load_message_payload(
         body, prompt_meta = _build_prompt(
             profile=profile,
             message=message,
-            thread=thread,
+            focus_op_slug=focus,
             context=context,
             history=history,
         )
         body["model"] = model
-        return (
-            {
-                "message_id": message.id,
-                "space_id": message.space_id,
-                "thread_id": thread.id,
-                "focus_op_slug": thread.focus_op_slug,
-                "request_command": bool(message.response_json.get("request_command")),
-                "body": body,
-                "base_url": commander.validate_provider_base_url(
-                    provider.base_url, resolve_dns=True
-                ),
-                "api_key": commander.decrypt_api_key(provider.api_key_enc),
-                "timeout_sec": commander._safe_float(
-                    (profile.context_config_json or {}).get("timeout_sec"),
-                    180.0,
-                    lo=10.0,
-                    hi=600.0,
-                ),
-                "prompt_meta": prompt_meta,
-            },
-            context,
-        )
+        return {
+            "body": body,
+            "base_url": commander.validate_provider_base_url(
+                provider.base_url, resolve_dns=True
+            ),
+            "api_key": commander.decrypt_api_key(provider.api_key_enc),
+            "timeout_sec": commander._safe_float(
+                (profile.context_config_json or {}).get("timeout_sec"),
+                180.0,
+                lo=10.0,
+                hi=600.0,
+            ),
+            "prompt_meta": prompt_meta,
+        }
 
 
 def _claim_message(
@@ -436,6 +542,9 @@ def _claim_message(
     )
     if row is None:
         return None
+    if row.attempt_count >= MAX_MESSAGE_ATTEMPTS:
+        _record_failure(session, row, "总指挥消息最后一次执行超时", now=now)
+        return row
     row.processing_status = "running"
     row.attempt_count = int(row.attempt_count or 0) + 1
     row.claimed_at = now
@@ -458,118 +567,177 @@ def claim_next_message(
     session: Session, *, message_id: UUID | None = None
 ) -> UUID | None:
     row = _claim_message(session, message_id=message_id)
-    return row.id if row is not None else None
+    return row.id if row is not None and row.processing_status == "running" else None
 
 
-def _persist_failure(engine, message_id: UUID, error: Exception) -> None:
+def _lock_running_attempt(
+    session: Session, message_id: UUID, attempt_count: int
+) -> CommandCenterMessage | None:
+    return session.scalar(
+        select(CommandCenterMessage)
+        .where(
+            CommandCenterMessage.id == message_id,
+            CommandCenterMessage.processing_status == "running",
+            CommandCenterMessage.attempt_count == attempt_count,
+        )
+        .with_for_update()
+    )
+
+
+def _record_failure(
+    session: Session,
+    message: CommandCenterMessage,
+    message_text: str,
+    *,
+    now: datetime,
+) -> None:
+    retryable = message.attempt_count < MAX_MESSAGE_ATTEMPTS
+    message.processing_status = "failed"
+    message.error_message = message_text
+    message.response_json = {
+        **(message.response_json or {}),
+        "status": "failed",
+        "error": message_text,
+        "retryable": retryable,
+    }
+    message.completed_at = None if retryable else now
+    message.available_at = now + timedelta(
+        seconds=min(60, 5 * message.attempt_count) if retryable else 0
+    )
+    thread = session.get(CommandCenterThread, message.thread_id)
+    focus = message.focus_op_slug
+    if thread is not None:
+        focus = _message_focus(thread, message)
+        thread.summary_json = {
+            **(thread.summary_json or {}),
+            "last_error": message_text,
+        }
+    diagnostics = {
+        "message_id": str(message.id),
+        "attempt_count": message.attempt_count,
+        "retryable": retryable,
+    }
+    cc._set_presence(
+        session,
+        message.space_id,
+        agent_id="commander",
+        role="commander",
+        op_slug=focus,
+        status="blocked",
+        blocked_reason=message_text,
+        last_report=(
+            "总指挥消息处理失败，等待重试"
+            if retryable
+            else "总指挥消息处理失败，已达到重试上限"
+        ),
+        metadata=diagnostics,
+    )
+    emit_activity(
+        session,
+        space_id=message.space_id,
+        op_slug=focus,
+        actor_name="总指挥执行器",
+        kind="command_center.message_failed",
+        severity="error",
+        summary=f"总指挥消息处理失败：{message_text[:220]}",
+        payload=diagnostics,
+    )
+
+
+def _persist_failure(
+    engine, message_id: UUID, attempt_count: int, error: Exception
+) -> None:
     message_text = str(error)[:1000] or type(error).__name__
     with Session(engine) as session, session.begin():
-        message = session.scalar(
-            select(CommandCenterMessage)
-            .where(CommandCenterMessage.id == message_id)
-            .with_for_update()
-        )
-        if message is None:
-            return
-        message.processing_status = "failed"
-        message.error_message = message_text
-        message.response_json = {
-            "status": "failed",
-            "error": message_text,
-            "retryable": int(message.attempt_count or 0) < MAX_MESSAGE_ATTEMPTS,
-        }
-        message.available_at = _now() + timedelta(
-            seconds=min(60, 5 * int(message.attempt_count or 1))
-        )
-        thread = session.get(CommandCenterThread, message.thread_id)
-        if thread is not None:
-            thread.summary_json = {
-                **dict(thread.summary_json or {}),
-                "last_error": message_text,
-            }
-        cc._set_presence(
-            session,
-            message.space_id,
-            agent_id="commander",
-            role="commander",
-            op_slug=message.focus_op_slug,
-            status="blocked",
-            blocked_reason=message_text,
-            last_report="总指挥消息处理失败，等待重试或修正模型配置",
-            metadata={
-                "message_id": str(message.id),
-                "attempt_count": message.attempt_count,
-            },
-        )
-        emit_activity(
-            session,
-            space_id=message.space_id,
-            op_slug=message.focus_op_slug,
-            actor_name="总指挥执行器",
-            kind="command_center.message_failed",
-            severity="error",
-            summary=f"总指挥消息处理失败：{message_text[:220]}",
-            payload={
-                "message_id": str(message.id),
-                "attempt_count": message.attempt_count,
-            },
-        )
+        message = _lock_running_attempt(session, message_id, attempt_count)
+        if message is not None:
+            _record_failure(session, message, message_text, now=_now())
 
 
 def _persist_success(
-    engine, message_id: UUID, result: dict[str, Any], context_meta: dict[str, Any]
+    engine,
+    message_id: UUID,
+    attempt_count: int,
+    result: dict[str, Any],
+    context_meta: dict[str, Any],
 ) -> None:
     with Session(engine) as session, session.begin():
-        message = session.scalar(
-            select(CommandCenterMessage)
-            .where(CommandCenterMessage.id == message_id)
-            .with_for_update()
-        )
+        message = _lock_running_attempt(session, message_id, attempt_count)
         if message is None:
-            return
-        if message.processing_status == "completed":
             return
         thread = session.get(CommandCenterThread, message.thread_id)
         if thread is None:
             raise ApiError(404, "THREAD_NOT_FOUND", "对话线程不存在")
-        focus = thread.focus_op_slug
-        allowed_ops = {
-            str(item.get("op_slug"))
-            for item in (result.get("context_ops") or [])
-            if isinstance(item, dict) and item.get("op_slug")
-        }
+        focus = _message_focus(thread, message)
+        allowed_ops = set(
+            session.scalars(
+                select(OpState.op_slug)
+                .where(OpState.space_id == message.space_id)
+                .union(
+                    select(OpConfig.op_slug).where(
+                        OpConfig.space_id == message.space_id
+                    )
+                )
+            )
+        )
+        request_command = bool(message.response_json.get("request_command"))
         normalized = normalize_dialogue_output(
             result.get("payload") or {},
             focus_op_slug=focus,
             allowed_ops=allowed_ops,
-            request_command=bool(message.response_json.get("request_command")),
+            request_command=request_command,
         )
         created_tasks: list[dict[str, Any]] = []
+        legacy_directives: list[dict[str, Any]] = []
+        legacy_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for directive in normalized.get("directive_previews") or []:
+            mirrored = _persist_legacy_directive(
+                session,
+                space_id=message.space_id,
+                message_id=message.id,
+                preview=directive,
+                active=request_command and directive["risk"] == "low",
+            )
+            if mirrored is not None:
+                legacy_directives.append(mirrored)
+                legacy_by_key[
+                    (mirrored["op_slug"], mirrored["title"], mirrored["directive_kind"])
+                ] = mirrored
         for preview in normalized["task_previews"]:
             try:
-                created_tasks.append(
-                    cc.create_task(
-                        session,
-                        message.space_id,
-                        op_slug=preview["op_slug"],
-                        task_kind=preview["task_kind"],
-                        title=preview["title"],
-                        goal=preview["goal"],
-                        hypothesis=preview["hypothesis"],
-                        target_path=preview["target_path"],
-                        mechanism_tags=preview["mechanism_tags"],
-                        expected_signal=preview["expected_signal"],
-                        abort_rule=preview["abort_rule"],
-                        evidence_required=preview["evidence_required"],
-                        target_agent_id=preview["target_agent_id"],
-                        priority=preview["priority"],
-                        approval_status=preview["approval_status"],
-                        status=preview["execution_status"],
-                        created_by="commander-dialogue",
-                        focus_op_slug=focus,
-                        scope_policy="STRICT_OP" if focus else "GLOBAL",
-                    )
+                created = cc.create_task(
+                    session,
+                    message.space_id,
+                    op_slug=preview["op_slug"],
+                    task_kind=preview["task_kind"],
+                    title=preview["title"],
+                    goal=preview["goal"],
+                    hypothesis=preview["hypothesis"],
+                    target_path=preview["target_path"],
+                    mechanism_tags=preview["mechanism_tags"],
+                    expected_signal=preview["expected_signal"],
+                    abort_rule=preview["abort_rule"],
+                    evidence_required=preview["evidence_required"],
+                    target_agent_id=preview["target_agent_id"],
+                    priority=preview["priority"],
+                    approval_status=preview["approval_status"],
+                    status=preview["execution_status"],
+                    created_by="commander-dialogue",
+                    focus_op_slug=focus,
+                    scope_policy="STRICT_OP" if focus else "GLOBAL",
                 )
+                legacy = legacy_by_key.get(
+                    (preview["op_slug"], preview["title"], preview["task_kind"])
+                )
+                if legacy is not None:
+                    task_row = session.get(CommandCenterTask, UUID(created["id"]))
+                    if task_row is not None:
+                        task_row.result_json = {
+                            **dict(task_row.result_json or {}),
+                            "legacy_directive_id": legacy["id"],
+                        }
+                        created["result"] = dict(task_row.result_json)
+                created_tasks.append({**created, "risk": preview["risk"]})
             except ApiError as error:
                 normalized["rejected_items"].append(
                     {
@@ -580,9 +748,15 @@ def _persist_success(
                 )
         normalized["created_tasks"] = created_tasks
         normalized["created_task_ids"] = [item["id"] for item in created_tasks]
+        normalized["legacy_directives"] = legacy_directives
+        normalized["legacy_directive_ids"] = [item["id"] for item in legacy_directives]
         normalized["context_meta"] = context_meta
         normalized["status"] = "completed"
-        message.response_json = normalized
+        actor_id = message.response_json.get("actor_id")
+        message.response_json = {
+            **normalized,
+            **({"actor_id": actor_id} if actor_id else {}),
+        }
         message.processing_status = "completed"
         message.completed_at = _now()
         message.error_message = ""
@@ -635,13 +809,19 @@ def _persist_success(
 def process_one_command_center_message(
     engine, *, message_id: UUID | None = None
 ) -> bool:
-    """Claim and process one message. Returns False when the queue is empty."""
+    """Process one queued message or close one exhausted claim."""
     with Session(engine) as session, session.begin():
-        claimed_id = claim_next_message(session, message_id=message_id)
-        if claimed_id is None:
+        claimed = _claim_message(session, message_id=message_id)
+        if claimed is None:
             return False
+        if claimed.processing_status == "failed":
+            return True
+        claimed_id = claimed.id
+        attempt_count = claimed.attempt_count
     try:
-        payload, context = _load_message_payload(engine, claimed_id)
+        payload = _load_message_payload(engine, claimed_id, attempt_count)
+        if payload is None:
+            return True
         raw, _reasoning, usage, error = commander._call_chat_completions(
             endpoints=commander._candidate_api_urls(
                 payload["base_url"], "chat/completions"
@@ -656,20 +836,16 @@ def process_one_command_center_message(
         if error:
             raise ApiError(502, "COMMANDER_LLM_FAILED", error)
         parsed = commander._extract_json_object(raw)
-        result = {
-            "payload": parsed,
-            "context_ops": context.get("ops") or [],
-            "usage": usage,
-        }
         _persist_success(
             engine,
             claimed_id,
-            result,
+            attempt_count,
+            {"payload": parsed},
             {**payload["prompt_meta"], "usage": usage or {}},
         )
     except Exception as error:
         logger.exception("Command-center message processing failed: %s", claimed_id)
-        _persist_failure(engine, claimed_id, error)
+        _persist_failure(engine, claimed_id, attempt_count, error)
     return True
 
 

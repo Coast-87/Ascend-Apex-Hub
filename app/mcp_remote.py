@@ -589,6 +589,9 @@ def wf_submit_candidate(
     probe_id: str | None = None,
     target_signature: str = "",
     fulfilled_directive_ids: list[str] | None = None,
+    request_id: str | None = None,
+    experiment_key: str | None = None,
+    force_retest: bool = False,
 ) -> dict[str, Any]:
     """Submit a single-variable diff patch on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional probe_id/target_signature to auto-close a reserved probe or fulfilled_directive_ids to mark commander directives completed."""
     bucket_uuid = _parse_uuid(task_id, "task_id")
@@ -624,6 +627,9 @@ def wf_submit_candidate(
             applied_rule_ids=applied_rule_ids,
             probe_id=probe_uuid,
             target_signature=(target_signature or "").strip()[:160],
+            request_id=(request_id or "").strip()[:160] or None,
+            experiment_key=(experiment_key or "").strip()[:160] or None,
+            force_retest=force_retest,
         )
         target_op = res.get("op_slug")
         auto_fulfilled: list[str] = []
@@ -740,12 +746,13 @@ def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
 def wf_reserve_probe(
     op_slug: str,
     target_signature: str,
-    probe_kind: str = "hidden_score",
+    probe_kind: str | None = None,
     hypothesis: str = "",
     force: bool = False,
     directive_id: str | None = None,
     mechanism_tags: list[str] | None = None,
     override_ban: bool = False,
+    environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reserve a probe before submitting; enforces BAN_HYPOTHESIS gates, reuses completed facts (DUPLICATE_REUSED), or merges in-flight probes (IN_FLIGHT_WAIT)."""
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
@@ -764,6 +771,7 @@ def wf_reserve_probe(
             directive_id=did,
             mechanism_tags=mechanism_tags,
             override_ban=override_ban,
+            environment=environment,
         )
 
 
@@ -773,13 +781,14 @@ def wf_record_probe_result(
     target_signature: str,
     conclusion: str,
     probe_id: str | None = None,
-    probe_kind: str = "hidden_score",
+    probe_kind: str | None = None,
     score: float | None = None,
     est_hid: float | None = None,
     vis_times: list[float] | None = None,
     node_noise_tag: str | None = None,
     facts: list[dict[str, Any]] | None = None,
     directive_id: str | None = None,
+    environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Record a completed probe as a distilled, noise-checked factual conclusion (<=120 tok) and verify linked work-order directive_id."""
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
@@ -804,6 +813,7 @@ def wf_record_probe_result(
             actor_name=_actor_label(principal),
             is_maintainer="maintainer:write" in principal.scopes,
             directive_id=did,
+            environment=environment,
         )
 
 

@@ -24,7 +24,7 @@ from app.db import get_session
 from app.main import app
 from app.mcp_remote import mcp_server
 from app.platform import compute as compute_svc
-from app.platform import skill_engine
+from app.platform import probes, skill_engine
 from app.platform.correlation import (
     assess_correlation,
     build_calibration_task,
@@ -38,6 +38,7 @@ from app.platform.models import (
     JudgeSubmitter,
     NpuNode,
     OpState,
+    ProbeRecord,
     SkillRelease,
 )
 from app.platform.ranking import (
@@ -1003,6 +1004,9 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
+                "baseline_latency_us": 100.5,
+                "latency_us": 100.0,
                 "local_proxy": 1.005,
                 "w_bi_ratio": 0.96,
             },
@@ -1100,11 +1104,17 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
         headers=headers_a,
         json={
             "status": "passed",
+            "node_id": polled_ce1["node_id"],
+            "attempt_id": polled_ce1["attempt_id"],
+            "dispatch_attempt": polled_ce1["dispatch_attempt"],
             "metrics": {
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
                 "local_proxy": 1.15,
+                "baseline_latency_us": 100.0,
+                "latency_us": 80.0,
             },
         },
     )
@@ -1155,7 +1165,10 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
                 "local_proxy": 1.18,
+                "baseline_latency_us": 100.0,
+                "latency_us": 80.0,
             },
         },
     )
@@ -1225,6 +1238,71 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
     cal_res = good_cal.json()
     assert cal_res["bench_mode"] == "NORMAL"
     assert cal_res["corr_rho"] == pytest.approx(0.72)
+
+
+def test_probe_reservation_matches_environment_before_limiting(platform_hub) -> None:
+    client, administrator, identities = platform_hub
+    space_id, _, headers, _ = identities[0]
+    target = {
+        "op_slug": "01-concatd",
+        "target_signature": "shape=64",
+        "environment": {"device": "910B", "shape": [64]},
+    }
+    response = client.post("/api/v1/probes/reserve", headers=headers, json=target)
+    assert response.status_code == 200, response.text
+    reservation_id = response.json()["probe"]["id"]
+    with Session(administrator) as db, db.begin():
+        db.add_all(
+            [
+                ProbeRecord(
+                    space_id=space_id,
+                    op_slug="01-concatd",
+                    probe_kind="hidden_score",
+                    target_signature="shape=64",
+                    status="reserved",
+                    raw_metrics_json={
+                        "_scope_environment": probes.normalize_environment(
+                            {"device": f"other-{index}", "shape": [64]}
+                        )
+                    },
+                )
+                for index in range(51)
+            ]
+        )
+
+    reply = client.post("/api/v1/probes/reserve", headers=headers, json=target).json()
+    assert reply["action"] == "IN_FLIGHT_WAIT"
+    assert reply["in_flight_record"]["id"] == reservation_id
+
+    completed = client.post(
+        "/api/v1/probes/complete",
+        headers=headers,
+        json={**target, "score": 50.0, "conclusion": "合成样本回报"},
+    ).json()
+    assert completed["probe"]["id"] == reservation_id
+    assert completed["facts"]
+    with Session(administrator) as db, db.begin():
+        old = db.get(ProbeRecord, UUID(reservation_id))
+        assert old is not None
+        old.is_noise_only = True
+
+    reply = client.post("/api/v1/probes/reserve", headers=headers, json=target).json()
+    assert reply["action"] == "PROCEED"
+    assert reply["probe"]["id"] != reservation_id
+    current_id = reply["probe"]["id"]
+
+    with Session(administrator) as db, db.begin():
+        db.query(ProbeRecord).filter(
+            ProbeRecord.space_id == space_id, ProbeRecord.id != UUID(current_id)
+        ).update({ProbeRecord.status: "completed"}, synchronize_session=False)
+        active = db.get(ProbeRecord, UUID(current_id))
+        assert active is not None
+        active.created_at = datetime.now(UTC) - timedelta(minutes=15)
+
+    with Session(administrator) as db:
+        context = probes.get_op_probe_context(db, space_id, target["op_slug"])
+        assert [item["id"] for item in context["in_flight_probes"]] == [current_id]
+        assert not context["probe_facts"]
 
 
 def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
@@ -1299,6 +1377,16 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
     ).json()
     assert claim1["status"] == "CLAIMED"
 
+    reservation = client.post(
+        "/api/v1/probes/reserve",
+        headers=headers_a,
+        json={
+            "op_slug": "01-concatd",
+            "target_signature": "mte2-coalesced-med",
+            "environment": {"device": "910B", "dtype": "float32", "shape": [128]},
+        },
+    ).json()["probe"]
+
     cand1 = client.post(
         "/api/v1/workflow/candidates",
         headers=headers_a,
@@ -1308,6 +1396,7 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
             "diff_patch": SAMPLE_DIFF,
             "hypothesis": "Coalesced MTE2 load for med shapes",
             "strategy_tag": "mte2_coalesce_v1",
+            "probe_id": reservation["id"],
         },
     ).json()
     run1_id = cand1["run_id"]
@@ -1325,7 +1414,10 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
                 "local_proxy": 1.25,
+                "baseline_latency_us": 100.0,
+                "latency_us": 80.0,
                 "expected_gain": 1.5,
             },
         },
@@ -1352,6 +1444,11 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
         },
     ).json()
     assert rep_p1["attempts_done"] == 1
+    with Session(administrator) as db:
+        linked = db.get(ProbeRecord, UUID(reservation["id"]))
+        assert linked is not None
+        assert linked.status == "reserved"
+        assert linked.score is None
 
     _reset_submitter_cooldown(administrator, probe_id)
     probe_job_2 = client.post(
@@ -1372,6 +1469,25 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
         },
     ).json()
     assert rep_p2["run_decision"] == "queued_main"
+    with Session(administrator) as db:
+        rows = list(
+            db.scalars(
+                select(ProbeRecord)
+                .where(
+                    ProbeRecord.space_id == space_a, ProbeRecord.run_id == UUID(run1_id)
+                )
+                .order_by(ProbeRecord.attempt_no)
+            )
+        )
+        samples = [row for row in rows if row.judge_submission_id is not None]
+        assert [row.attempt_no for row in samples] == [1, 2]
+        assert [row.submission_id for row in samples] == ["probe-1001", "probe-1002"]
+        assert [row.score for row in samples] == pytest.approx([72.4, 72.8])
+        linked = db.get(ProbeRecord, UUID(reservation["id"]))
+        assert linked is not None
+        assert linked.status == "completed"
+        assert linked.total_attempts == 2
+        assert linked.score == pytest.approx(72.6)
 
     # 4. Main submitter polls & reports Pass 73.0 -> base_rev advances, golden snapshot updated, op.promoted emitted!
     main_job_1 = client.post(
@@ -1441,7 +1557,10 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
                 "local_proxy": 1.30,
+                "baseline_latency_us": 100.0,
+                "latency_us": 80.0,
             },
         },
     )
@@ -1826,7 +1945,7 @@ def test_apex_edge_cli_and_worker_end_to_end(platform_hub, tmp_path) -> None:
         eval_stub.write_text(
             "import json; print(json.dumps({'status':'passed','local_proxy':1.22,"
             "'guard_passed':True,'accuracy_passed':True,'sanitizer_passed':True,"
-            "'expected_gain':3.5}))\n",
+            "'baseline_latency_us':100.0,'latency_us':80.0,'expected_gain':3.5}))\n",
             encoding="utf-8",
         )
         submit_stub = tmp_path / "submit_stub.py"
@@ -2069,7 +2188,10 @@ def test_review_fixes_regression(platform_hub) -> None:
                 "guard_passed": True,
                 "accuracy_passed": True,
                 "sanitizer_passed": True,
+                "measurement_status": "measured",
                 "local_proxy": 1.25,
+                "baseline_latency_us": 100.0,
+                "latency_us": 80.0,
                 "expected_gain": 3.5,
             },
         },
@@ -2236,3 +2358,98 @@ def test_apex_edge_contest_kit_auto_install_and_auto_update(tmp_path):
     assert r4["status"] == "up_to_date"
     assert r4["downloaded"] is False
     assert fake.downloads == 2
+
+
+def test_candidate_merge_replay_and_eval_retry_generation(platform_hub) -> None:
+    client, _, identities = platform_hub
+    _, _, headers, _ = identities[0]
+    claim = client.post(
+        "/api/v1/workflow/claim",
+        headers=headers,
+        json={"op_slug": "01-concatd", "agent_id": "agent-replay"},
+    ).json()
+    assert claim["status"] == "CLAIMED"
+    candidate = {
+        "task_id": claim["task_id"],
+        "base_rev": 0,
+        "diff_patch": SAMPLE_DIFF,
+        "hypothesis": "Independent input",
+        "strategy_tag": "retry-generation",
+        "request_id": "request-a",
+    }
+
+    def submit(body):
+        response = client.post(
+            "/api/v1/workflow/candidates", headers=headers, json=body
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    created = submit(candidate)
+    alias = {**candidate, "request_id": "request-b"}
+    merged = submit(alias)
+    assert merged["run_id"] == created["run_id"]
+    assert merged["merged"] is True
+
+    node = client.post(
+        "/api/v1/compute/nodes/register",
+        headers=headers,
+        json={"name": "retry-test", "mode": "local", "device_id": 0},
+    ).json()
+
+    def poll():
+        return client.post(
+            f"/api/v1/compute/nodes/{node['id']}/poll-job", headers=headers
+        ).json()["job"]
+
+    def report(job, status, metrics):
+        result = client.post(
+            f"/api/v1/compute/jobs/{job['job_id']}/report",
+            headers=headers,
+            json={
+                "node_id": job["node_id"],
+                "attempt_id": job["attempt_id"],
+                "dispatch_attempt": job["dispatch_attempt"],
+                "status": status,
+                "metrics": metrics,
+            },
+        )
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    first = poll()
+    assert first["run_id"] == created["run_id"]
+    failure = report(
+        first, "failed", {"failure_class": "infrastructure", "retry_count": 99}
+    )
+    assert failure["decision"] == "infra_error"
+    assert failure["retryable"] is True
+    second = poll()
+    assert second["job_id"] == first["job_id"]
+    assert second["dispatch_attempt"] == first["dispatch_attempt"] + 1
+    assert report(first, "failed", {})["stale_attempt"] is True
+
+    measurement = {
+        "measurement_status": "measured",
+        "guard_passed": True,
+        "accuracy_passed": True,
+        "sanitizer_passed": True,
+        "baseline_latency_us": 100.0,
+        "latency_us": 110.0,
+        "local_proxy": 1.25,
+        "pmu_summary": {"cycles": 100, "_request": {"requests": {}}},
+    }
+    outcome = report(second, "passed", measurement)
+    assert outcome["decision"] == "no_gain"
+    replay = report(second, "passed", measurement)
+    assert replay["idempotent"] is True
+    assert replay["decision"] == outcome["decision"]
+    assert submit(alias)["run_id"] == created["run_id"]
+
+    mismatched = client.post(
+        "/api/v1/workflow/candidates",
+        headers=headers,
+        json={**alias, "force_retest": True},
+    )
+    assert mismatched.status_code == 409
+    assert mismatched.json()["code"] == "IDEMPOTENCY_KEY_REUSED"

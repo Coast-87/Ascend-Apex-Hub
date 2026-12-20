@@ -17,18 +17,22 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
-from app.auth import Principal, require_scope
+from app.api.commander_routes import ProbeCompleteBody
+from app.auth import Principal, bearer, get_principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
-from app.platform.events import event_broker
 
 router = APIRouter(prefix="/api/v1/command-center", tags=["command-center"])
 Database = Annotated[Session, Depends(get_session)]
 Reader = Annotated[Principal, Depends(require_scope("knowledge:read"))]
 Contributor = Annotated[Principal, Depends(require_scope("proposals:write"))]
+Maintainer = Annotated[Principal, Depends(require_scope("maintainer:write"))]
 
 
 class TaskCreateBody(BaseModel):
@@ -51,13 +55,13 @@ class TaskCreateBody(BaseModel):
 
 class TaskAckBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    agent_id: str = Field(min_length=1, max_length=120)
+    agent_id: str | None = Field(default=None, max_length=120)
     note: str = Field(default="", max_length=500)
 
 
 class TaskResultBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    agent_id: str = Field(min_length=1, max_length=120)
+    agent_id: str | None = Field(default=None, max_length=120)
     status: str = Field(default="waiting_evidence", max_length=32)
     summary: str = Field(default="", max_length=2000)
     evidence_refs: list[str] = Field(default_factory=list, max_length=30)
@@ -212,7 +216,7 @@ def command_center_task(task_id: UUID, session: Database, principal: Reader):
 
 @router.post("/tasks", status_code=201)
 def command_center_create_task(
-    body: TaskCreateBody, session: Database, principal: Contributor
+    body: TaskCreateBody, session: Database, principal: Maintainer
 ):
     target = body.op_slug.strip()
     _enforce_scope(
@@ -248,13 +252,74 @@ def command_center_create_task(
 def command_center_ack_task(
     task_id: UUID, body: TaskAckBody, session: Database, principal: Contributor
 ):
+    if body.agent_id and body.agent_id != str(principal.agent_id):
+        raise ApiError(403, "TASK_AGENT_MISMATCH", "领取任务必须使用当前身份")
     result = _call(
         "ack_task",
         session,
         principal.space_id,
         task_id,
-        agent_id=body.agent_id,
+        agent_id=str(principal.agent_id),
         note=body.note,
+    )
+    session.commit()
+    return result
+
+
+@router.get("/probe-work/{op_slug}")
+def command_center_probe_work(
+    op_slug: str,
+    session: Database,
+    principal: Contributor,
+    kind: str = Query(default="", max_length=40),
+):
+    from app.platform.command_center.dispatcher import list_probe_work
+
+    return {"items": list_probe_work(session, principal.space_id, op_slug, kind=kind)}
+
+
+@router.post("/tasks/{task_id}/claim-probe")
+def command_center_claim_probe(
+    task_id: UUID, session: Database, principal: Contributor
+):
+    from app.platform.command_center.dispatcher import claim_probe_execution
+
+    result = claim_probe_execution(
+        session,
+        principal.space_id,
+        task_id,
+        actor_id=str(principal.agent_id),
+    )
+    session.commit()
+    return result
+
+
+@router.post("/tasks/{task_id}/report-probe")
+def command_center_report_probe(
+    task_id: UUID, body: ProbeCompleteBody, session: Database, principal: Contributor
+):
+    from app.platform import probes
+
+    task = _call("get_task", session, principal.space_id, task_id)
+    if (
+        task["target_agent_id"] != str(principal.agent_id)
+        or task["result"].get("handoff") != "probe_executor_claimed"
+    ):
+        raise ApiError(403, "TASK_AGENT_MISMATCH", "该探针未由当前执行者领取")
+    if body.status not in {"completed", "failed", "cancelled"}:
+        raise ApiError(422, "INVALID_PROBE_STATUS", "回报必须是完成、失败或取消")
+    probe_id = UUID(task["result"]["probe_id"])
+    if (body.probe_id is not None and body.probe_id != probe_id) or (
+        body.op_slug is not None and body.op_slug != task["op_slug"]
+    ):
+        raise ApiError(409, "COMMAND_SCOPE_VIOLATION", "测量结果与探针任务作用域不一致")
+    result = probes.complete_probe(
+        session,
+        principal.space_id,
+        probe_id=probe_id,
+        op_slug=task["op_slug"],
+        actor_name=str(principal.agent_id),
+        **body.model_dump(exclude={"probe_id", "op_slug"}),
     )
     session.commit()
     return result
@@ -264,12 +329,14 @@ def command_center_ack_task(
 def command_center_task_result(
     task_id: UUID, body: TaskResultBody, session: Database, principal: Contributor
 ):
+    if body.agent_id and body.agent_id != str(principal.agent_id):
+        raise ApiError(403, "TASK_AGENT_MISMATCH", "回报任务必须使用当前身份")
     result = _call(
         "report_task_result",
         session,
         principal.space_id,
         task_id,
-        agent_id=body.agent_id,
+        agent_id=str(principal.agent_id),
         status=body.status,
         summary=body.summary,
         result={
@@ -284,7 +351,7 @@ def command_center_task_result(
 
 @router.post("/tasks/{task_id}/verify")
 def command_center_verify_task(
-    task_id: UUID, body: TaskVerifyBody, session: Database, principal: Contributor
+    task_id: UUID, body: TaskVerifyBody, session: Database, principal: Maintainer
 ):
     result = _call(
         "verify_task",
@@ -305,7 +372,7 @@ def command_center_review_task(
     task_id: UUID,
     body: TaskApprovalBody,
     session: Database,
-    principal: Contributor,
+    principal: Maintainer,
 ):
     result = _call(
         "review_task",
@@ -377,6 +444,8 @@ def command_center_message(
     session: Database,
     principal: Contributor,
 ):
+    if body.request_command and "maintainer:write" not in principal.scopes:
+        raise ApiError(403, "FORBIDDEN", "正式下发需要维护者权限")
     # This endpoint only persists/enqueues the message.  It never calls an LLM inline.
     thread = _get_thread(session, principal.space_id, thread_id)
     thread_focus = thread.get("focus_op_slug") if isinstance(thread, dict) else None
@@ -419,46 +488,61 @@ def command_center_message(
 @router.get("/events/stream")
 async def command_center_events(
     request: Request,
-    principal: Reader,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     once: bool = Query(default=False),
     op_slug: str | None = Query(default=None, max_length=80),
 ):
+    engine = request.app.state.database_engine
+
+    def authenticate() -> Principal:
+        with Session(engine) as session:
+            principal = get_principal(request, credentials, session)
+            if "knowledge:read" not in principal.scopes:
+                raise ApiError(
+                    403, "FORBIDDEN", "The credential lacks the required scope"
+                )
+            return principal
+
+    principal = await run_in_threadpool(authenticate)
     space_id = principal.space_id
 
     def frame(event: str, data: Any) -> str:
         return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
+    def read_feed() -> list[dict[str, Any]]:
+        with Session(engine) as session:
+            session.execute(
+                text(
+                    "SELECT set_config('apex.space_id', :space, true), "
+                    "set_config('apex.team_id', :team, true)"
+                ),
+                {"space": str(space_id), "team": str(principal.team_id)},
+            )
+            return _call("list_events", session, space_id, op_slug=op_slug, limit=100)
+
     async def generator() -> AsyncIterator[str]:
+        feed = [] if once else await run_in_threadpool(read_feed)
         yield frame("hello", {"space_id": str(space_id), "op_slug": op_slug})
         if once:
             return
-        sub = event_broker.subscribe(space_id)
-        try:
-            while True:
-                if await request.is_disconnected():
-                    return
-                try:
-                    item = await asyncio.wait_for(sub.__anext__(), timeout=10.0)
-                except asyncio.TimeoutError:
+        seen = {event["id"] for event in feed}
+        idle_ticks = 0
+        while not await request.is_disconnected():
+            await asyncio.sleep(3)
+            feed = await run_in_threadpool(read_feed)
+            current = {event["id"] for event in feed}
+            fresh = [event for event in reversed(feed) if event["id"] not in seen]
+            seen = current
+            if fresh:
+                # The UI reads the latest state on each notification. Coalesce
+                # bursts into one notification and keep the full timeline in REST.
+                idle_ticks = 0
+                yield frame("command_center", fresh[-1])
+            else:
+                idle_ticks += 1
+                if idle_ticks == 5:
                     yield ": keepalive\n\n"
-                    continue
-                except StopAsyncIteration:
-                    return
-                if op_slug and item.get("op_slug") not in {None, op_slug}:
-                    continue
-                kind = str(item.get("kind") or "")
-                if not (
-                    kind.startswith("command_center.")
-                    or kind.startswith("commander.")
-                    or kind.startswith("supervisor.")
-                    or kind.startswith("probe_agent.")
-                    or kind.startswith("task.")
-                    or kind.startswith("resource.")
-                ):
-                    continue
-                yield frame("command_center", item)
-        finally:
-            await sub.aclose()
+                    idle_ticks = 0
 
     return StreamingResponse(
         generator(),

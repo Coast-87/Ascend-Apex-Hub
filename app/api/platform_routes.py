@@ -8,6 +8,7 @@ import binascii
 import inspect
 import json
 from collections import deque
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -17,7 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select, text
+from sqlalchemy import or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from app.api.maintainer import Maintainer
@@ -173,6 +174,9 @@ class SubmitCandidateBody(BaseModel):
     applied_rule_ids: list[str] | None = None
     probe_id: UUID | None = None
     target_signature: str = Field(default="", max_length=160)
+    request_id: str | None = Field(default=None, max_length=160)
+    experiment_key: str | None = Field(default=None, max_length=160)
+    force_retest: bool = False
 
 
 class CalibrateBody(BaseModel):
@@ -220,6 +224,9 @@ class ReportEvalJobBody(BaseModel):
     step: str = Field(default="done", max_length=64)
     log_excerpt: str = Field(default="", max_length=20000)
     metrics: dict[str, Any] = Field(default_factory=dict)
+    attempt_id: str | None = Field(default=None, max_length=64)
+    dispatch_attempt: int | None = Field(default=None, ge=1, strict=True)
+    node_id: UUID | None = None
 
 
 class RegisterJudgeSubmitterBody(BaseModel):
@@ -663,6 +670,9 @@ def workflow_submit_candidate(
             applied_rule_ids=body.applied_rule_ids,
             probe_id=body.probe_id,
             target_signature=body.target_signature,
+            request_id=body.request_id,
+            experiment_key=body.experiment_key,
+            force_retest=body.force_retest,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
@@ -877,9 +887,9 @@ def compute_cancel_job(
     from app.platform.models import EvalJob
 
     job = session.scalar(
-        select(EvalJob).where(
-            EvalJob.space_id == principal.space_id, EvalJob.id == job_id
-        )
+        select(EvalJob)
+        .where(EvalJob.space_id == principal.space_id, EvalJob.id == job_id)
+        .with_for_update()
     )
     if job is None:
         raise ApiError(404, "EVAL_JOB_NOT_FOUND", "算力任务不存在")
@@ -1018,6 +1028,9 @@ def compute_report_job(
         step=body.step,
         log_excerpt=body.log_excerpt,
         metrics=body.metrics,
+        attempt_id=body.attempt_id,
+        dispatch_attempt=body.dispatch_attempt,
+        node_id=body.node_id,
         commit=True,
     )
 
@@ -1607,10 +1620,7 @@ async def stream_events(
             key=lambda r: r.created_at or datetime.min.replace(tzinfo=timezone.utc)
         )
         initial_events = [serialize_activity(row) for row in recent_rows]
-        initial_cursor = max(
-            (r.created_at for r in recent_rows if r.created_at is not None),
-            default=datetime.now(timezone.utc),
-        )
+        initial_cursor = datetime.now(timezone.utc) - timedelta(seconds=2)
         space_id = principal.space_id
 
     async def event_generator():
@@ -1623,10 +1633,9 @@ async def stream_events(
         )
         seen_order: deque[str] = deque()
         seen_ids: set[str] = set()
-        last_seen_ts: datetime = initial_cursor
+        last_seen_db = (initial_cursor, UUID(int=0))
 
-        def _remember(ev_id_raw: Any, created_raw: Any = None) -> bool:
-            nonlocal last_seen_ts
+        def _remember(ev_id_raw: Any) -> bool:
             ev_key = str(ev_id_raw or "")
             if ev_key:
                 if ev_key in seen_ids:
@@ -1636,48 +1645,40 @@ async def stream_events(
                 while len(seen_order) > 300:
                     old_key = seen_order.popleft()
                     seen_ids.discard(old_key)
-            if isinstance(created_raw, str) and created_raw:
-                try:
-                    dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                    if dt > last_seen_ts:
-                        last_seen_ts = dt
-                except ValueError:
-                    pass
-            elif isinstance(created_raw, datetime):
-                dt = (
-                    created_raw
-                    if created_raw.tzinfo is not None
-                    else created_raw.replace(tzinfo=timezone.utc)
-                )
-                if dt > last_seen_ts:
-                    last_seen_ts = dt
             return True
 
         for item in initial_events:
-            _remember(item.get("id"), item.get("created_at"))
+            _remember(item.get("id"))
             yield _sse_frame("activity", item)
 
         if once:
             return
 
         sub = event_broker.subscribe(space_id)
+        pending_read = asyncio.create_task(sub.__anext__())
         keepalive_ticks = 0
         try:
             while True:
                 if await request.is_disconnected():
                     return
-                try:
-                    item = await asyncio.wait_for(sub.__anext__(), timeout=4.0)
-                    if not _remember(item.get("id"), item.get("created_at")):
+                if pending_read.done():
+                    try:
+                        item = pending_read.result()
+                    except StopAsyncIteration:
+                        return
+                    pending_read = asyncio.create_task(sub.__anext__())
+                    if not _remember(item.get("id")):
                         continue
                     yield _sse_frame("activity", item)
                     continue
+                try:
+                    await asyncio.wait_for(asyncio.shield(pending_read), timeout=4.0)
                 except asyncio.TimeoutError:
                     pass
                 except StopAsyncIteration:
                     return
+                else:
+                    continue
 
                 # Cross-process DB bridge: pick up events emitted by separate governor worker process
                 new_items: list[dict[str, Any]] = []
@@ -1687,25 +1688,30 @@ async def stream_events(
                             text("SELECT set_config('apex.space_id', :sid, true)"),
                             {"sid": str(space_id)},
                         )
-                        window_start = last_seen_ts - timedelta(seconds=2)
                         rows = list(
                             poll_sess.scalars(
                                 select(ActivityEvent)
                                 .where(
                                     ActivityEvent.space_id == space_id,
-                                    ActivityEvent.created_at >= window_start,
+                                    tuple_(ActivityEvent.created_at, ActivityEvent.id)
+                                    > last_seen_db,
                                 )
-                                .order_by(ActivityEvent.created_at.asc())
+                                .order_by(
+                                    ActivityEvent.created_at.asc(),
+                                    ActivityEvent.id.asc(),
+                                )
                                 .limit(50)
                             ).all()
                         )
                         new_items = [serialize_activity(r) for r in rows]
+                        if rows:
+                            last_seen_db = (rows[-1].created_at, rows[-1].id)
                 except Exception:
                     new_items = []
 
                 emitted_any = False
                 for item in new_items:
-                    if not _remember(item.get("id"), item.get("created_at")):
+                    if not _remember(item.get("id")):
                         continue
                     yield _sse_frame("activity", item)
                     emitted_any = True
@@ -1715,6 +1721,10 @@ async def stream_events(
                     keepalive_ticks = 0
                     yield ": keepalive\n\n"
         finally:
+            if not pending_read.done():
+                pending_read.cancel()
+            with suppress(asyncio.CancelledError, StopAsyncIteration):
+                await pending_read
             await sub.aclose()
 
     return StreamingResponse(

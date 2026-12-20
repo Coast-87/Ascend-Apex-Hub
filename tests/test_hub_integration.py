@@ -528,3 +528,168 @@ def test_three_teams_submit_a_thousand_each(hub):
                 )
                 == 1000
             )
+
+
+def test_command_center_supervisor_probe_round_trip(hub):
+    from app.platform import command_center as cc
+    from app.platform.command_center.dispatcher import dispatch_one_command_center_task
+    from app.platform.command_center.supervisor import process_one_supervisor_cycle
+    from app.platform.models import OpState
+
+    client, engine, [(space, _, auth), (_, _, other_auth)] = hub
+    op = "synthetic-probe-op"
+    with Session(engine) as db, db.begin():
+        db.add(OpState(space_id=space, op_slug=op, no_gain_streak=3))
+
+    assert process_one_supervisor_cycle(engine, space_id=space, op_slug=op)
+    queued = client.get(
+        "/api/v1/command-center/tasks", headers=auth, params={"op_slug": op}
+    )
+    work = queued.json()["items"][0]
+    assert work["source_report_id"]
+    assert work["task_kind"] == "REQUEST_PROBE"
+    assert dispatch_one_command_center_task(engine, task_id=UUID(work["id"]))
+
+    with Session(engine) as db, db.begin():
+        unrelated = cc.create_task(
+            db, space, op_slug=op, task_kind="RUN_EXPERIMENT", title="unrelated"
+        )
+
+    task_url = f"/api/v1/command-center/tasks/{work['id']}"
+    task = client.get(task_url, headers=auth).json()
+    assert task["status"] == "waiting_evidence"
+    assert task["result"]["handoff"] == "awaiting_probe_executor"
+    probe_id = task["result"]["probe_id"]
+    assert client.get(task_url, headers=other_auth).status_code == 404
+    assert (
+        client.post(f"{task_url}/claim-probe", headers=auth).json()["status"]
+        == "running"
+    )
+    assert client.post(f"{task_url}/claim-probe", headers=auth).status_code == 409
+    wrong_op = client.post(
+        "/api/v1/probes/complete",
+        headers=auth,
+        json={"probe_id": probe_id, "op_slug": "wrong-op", "score": 53.2},
+    )
+    assert wrong_op.status_code == 409
+    complete = client.post(
+        "/api/v1/probes/complete",
+        headers=auth,
+        json={"probe_id": probe_id, "op_slug": op, "score": 53.2},
+    )
+    assert complete.status_code == 200, complete.text
+    task = client.get(task_url, headers=auth).json()
+    assert task["status"] == "verified", task
+    assert task["result"]["distillation_report_id"]
+    assert probe_id in task["verification"]["evidence_refs"]
+    assert (
+        client.get(
+            f"/api/v1/command-center/tasks/{unrelated['id']}", headers=auth
+        ).json()["status"]
+        == "queued"
+    )
+
+
+def test_configured_probe_runner_claims_runs_and_reports(hub, tmp_path):
+    from app.platform import command_center as cc
+    from app.platform.command_center.dispatcher import dispatch_one_command_center_task
+    from clients.apex_edge import EdgeHubClient
+    from clients.apex_probe_runner import read_adapters, run_one
+
+    _, engine, [(space, _, auth), _] = hub
+    op = "synthetic-runner-op"
+    with Session(engine) as db, db.begin():
+        work = cc.create_task(
+            db,
+            space,
+            op_slug=op,
+            task_kind="shape_bisect",
+            title="synthetic",
+            target_path="shape=256",
+        )
+    assert dispatch_one_command_center_task(engine, task_id=UUID(work["id"]))
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "assert 'APEX_HUB_TOKEN' not in os.environ\n"
+        "job = json.load(sys.stdin)\n"
+        f"assert job['op_slug'] == {op!r}\n"
+        "assert job['target_signature'] == 'shape=256'\n"
+        "print(json.dumps({'score': 42.5}))\n",
+        encoding="utf-8",
+    )
+    config = tmp_path / "adapters.json"
+    config.write_text(
+        json.dumps({op: {"shape_bisect": [sys.executable, str(script)]}}),
+        encoding="utf-8",
+    )
+    with live_hub() as url:
+        client = EdgeHubClient(url, auth["Authorization"].removeprefix("Bearer "))
+        assert not run_one(
+            client, {("another-op", "shape_bisect"): [sys.executable]}, timeout=5
+        )
+        assert run_one(client, read_adapters(config), timeout=5)
+        assert not run_one(client, read_adapters(config), timeout=5)
+        final = client.request_json("GET", f"/api/v1/command-center/tasks/{work['id']}")
+    assert final["status"] == "verified", final
+    assert final["result"]["probe_status"] == "completed"
+
+
+def test_command_center_sse_reads_committed_worker_events_as_api_role(hub):
+    import httpx
+
+    from app.platform import command_center as cc
+
+    _, engine, [(space, _, auth), (other_space, _, _)] = hub
+    with live_hub() as url, httpx.Client(timeout=9) as client:
+        with client.stream(
+            "GET", f"{url}/api/v1/command-center/events/stream", headers=auth
+        ) as stream:
+            assert stream.status_code == 200
+            lines = stream.iter_lines()
+            assert next(lines) == "event: hello"
+            assert str(space) in next(lines)
+            with Session(engine) as db, db.begin():
+                for sid in (other_space, space):
+                    cc.ingest_report(
+                        db,
+                        sid,
+                        source_role="supervisor",
+                        op_slug="test-op",
+                        report_kind="stagnation",
+                        summary="worker-process-test",
+                    )
+            assert next(line for line in lines if line) == "event: command_center"
+            event = json.loads(next(lines).removeprefix("data: "))
+            assert event["space_id"] == str(space)
+            assert event["severity"] == "warn"
+            assert event["payload"]["source_role"] == "supervisor"
+
+
+def test_activity_feed_publishes_only_outer_commit(hub, monkeypatch):
+    from app.platform.events import emit_activity, event_broker
+
+    _, engine, [(space, _, _), _] = hub
+    pushed = []
+    monkeypatch.setattr(
+        event_broker, "publish_sync", lambda _, event: pushed.append(event)
+    )
+
+    def publish(db, summary):
+        emit_activity(db, space_id=space, kind="command_center.test", summary=summary)
+
+    with Session(engine) as db:
+        publish(db, "close rolls back")
+    assert not pushed
+    with Session(engine) as db, db.begin():
+        publish(db, "outer commit")
+        try:
+            with db.begin_nested():
+                publish(db, "nested rollback")
+                raise RuntimeError("simulated savepoint failure")
+        except RuntimeError:
+            pass
+        with db.begin_nested():
+            publish(db, "nested release")
+        assert not pushed
+    assert [e["summary"] for e in pushed] == ["outer commit", "nested release"]
