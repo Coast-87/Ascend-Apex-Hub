@@ -1,0 +1,36 @@
+name: 功能需求 / 改进建议
+description: 提出新功能、协作体验优化或架构改进提案
+title: "[Feat] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 背景与痛点
+      description: 当前遇到什么问题？为什么要做这个改动？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议方案
+      description: 预期接口、UI 交互或数据模型变更思路
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      placeholder: |
+        - [ ] ...
+        - [ ] 对应测试 / 门禁通过
+  - type: dropdown
+    id: compatibility
+    attributes:
+      label: 是否涉及 AGENTS.md 硬门禁 / 迁移 / 权限变更
+      options:
+        - 否
+        - 是（需要维护者单独评审）
+        - 不确定
+    validations:
+      required: true

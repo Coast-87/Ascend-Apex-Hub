@@ -1,0 +1,35 @@
+# Ascend Apex Hub CODEOWNERS
+# 修改以下关键路径时，PR 需要对应维护者审查。
+# 后续新成员加入后，请在此按模块补充 @GitHub用户名 或 @团队名。
+
+*                                       @Coast-87
+
+# CI、规则与仓库约定
+/.github/                               @Coast-87
+/AGENTS.md                              @Coast-87
+/CONTRIBUTING.md                        @Coast-87
+/SECURITY.md                            @Coast-87
+
+# 数据库迁移、鉴权与多租户隔离（高风险）
+/migrations/                            @Coast-87
+/app/auth.py                            @Coast-87
+/app/db.py                              @Coast-87
+/app/models.py                          @Coast-87
+/app/errors.py                          @Coast-87
+
+# 治理门禁、发布引擎与总指挥核心
+/app/governance/                        @Coast-87
+/app/publisher/                         @Coast-87
+/app/platform/                          @Coast-87
+/app/api/                               @Coast-87
+
+# 生产部署与脚本
+/Dockerfile                             @Coast-87
+/docker-compose.yml                     @Coast-87
+/scripts/                               @Coast-87
+/docs/caddy-snippet.Caddyfile           @Coast-87
+/pyproject.toml                         @Coast-87
+/uv.lock                                @Coast-87
+
+# Web 控制台
+/app/web/                               @Coast-87

@@ -1,0 +1,49 @@
+name: Bug 反馈
+description: 报告功能异常、接口报错、数据不一致或前端交互问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: 请提供复现步骤与关键报错，**注意脱敏 Token、密码、Cookie 和内部 IP**。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 所属模块
+      options:
+        - 后端 API / 平台核心
+        - 总指挥与探针（Command Center）
+        - 算力池与评测（Compute / Judge）
+        - 知识治理与发布（Governance / Publisher）
+        - 数据库迁移（Migrations）
+        - Web 前端控制台
+        - Edge / Skill 客户端
+        - 部署 / CI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 进入 ...
+        2. 调用接口 / 点击按钮 ...
+        3. 观察到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为 vs 实际行为
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 关键报错日志（已脱敏）
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: 提交版本 / Commit SHA
+      placeholder: 例如 5ea3f49
