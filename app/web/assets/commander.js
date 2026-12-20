@@ -849,7 +849,10 @@ export function initCommanderModule(ctx) {
         const score = record.main_best_score ?? record.score ?? record.best_score;
         const detail = task?.title || record.current_task || record.bottleneck || (score != null ? `得分 ${fmtNum(score, 2)}` : '等待状态');
         card.appendChild(makeEl('span', 'command-center-op-chip-detail', String(detail).slice(0, 52)));
-        card.addEventListener('click', () => selectOp(slug));
+        card.addEventListener('click', () => {
+          selectOp(slug);
+          setStageTab('stream');
+        });
         opGrid?.appendChild(card);
       }
     }
@@ -1207,10 +1210,17 @@ export function initCommanderModule(ctx) {
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     });
-    for (const k of ['stream', 'probes', 'dossier', 'settings']) {
+    for (const k of ['stream', 'ops', 'probes', 'dossier', 'settings']) {
       const pane = byId(`harness-pane-${k}`);
       if (pane) pane.hidden = k !== tab;
     }
+    const showRail = tab === 'stream' || tab === 'dossier';
+    const rail = byId('harness-rail');
+    const grid = byId('harness-main-grid');
+    if (rail) rail.hidden = !showRail;
+    if (grid) grid.classList.toggle('is-full-width', !showRail);
+    const stageHead = document.querySelector('#panel-commander .cc-stage-head-v2');
+    if (stageHead) stageHead.hidden = tab === 'ops' || tab === 'settings';
     if (tab === 'dossier') {
       const dossierOp = hState.selectedOp || byId('cmd-dossier-op')?.value || activeOpOrDefault();
       loadDossier(dossierOp);
@@ -1247,7 +1257,7 @@ export function initCommanderModule(ctx) {
 
     if (textInput) {
       if (mode === 'call') {
-        textInput.placeholder = '输入想问总指挥的问题，可用 ⌘+Enter 发送';
+        textInput.placeholder = '直接问总指挥，例如：现在战队状况如何？（Enter 发送，Shift+Enter 换行）';
       } else if (mode === 'directive') {
         textInput.placeholder = '写明执行要求、约束和验收条件。需要审批的指令将先生成预览';
       } else {
@@ -1256,7 +1266,7 @@ export function initCommanderModule(ctx) {
     }
     if (sendBtn) {
       sendBtn.textContent =
-        mode === 'call' ? '发送问题' : mode === 'directive' ? '提交指令请求' : '沉淀共享事实';
+        mode === 'call' ? '发送' : mode === 'directive' ? '提交指令' : '记录事实';
     }
   }
 
@@ -1266,8 +1276,11 @@ export function initCommanderModule(ctx) {
   function renderStream() {
     const gateBox = byId('harness-approval-gates');
     const streamBox = byId('harness-thread-stream');
+    const legacyBox = byId('harness-legacy-stream');
+    const legacyCount = byId('cc-legacy-count');
     clearChildren(gateBox);
     clearChildren(streamBox);
+    clearChildren(legacyBox);
 
     const filterOp = hState.selectedOp;
     const dirs = hState.directives.filter((d) => !filterOp || d.op_slug === filterOp);
@@ -1420,19 +1433,51 @@ export function initCommanderModule(ctx) {
       ...acts.map((a) => ({ kind: 'interaction', ts: a.created_at || '', item: a })),
     ].sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
 
-    if (events.length === 0 && dialogueMessages.length === 0) {
-      const emptyMsg = state.isCaptain
-        ? filterOp
-          ? `${filterOp} 当前暂无督察工单或指挥指令，可在下方指令框直接呼叫总指挥或下发强制指令。`
-          : '当前全队无异常工单或指挥记录。选择左侧算子或在下方指令框下发第一条指令。'
-        : isContributorOrAbove()
-          ? filterOp
-            ? `${filterOp} 当前暂无督察工单或指挥指令，可在下方沉淀本题探针事实。`
-            : '当前全队无异常工单或指挥记录。选择左侧算子可查看本题探针与战术档案，或在下方沉淀探针事实。'
-          : filterOp
-            ? `${filterOp} 当前暂无督察工单或指挥指令。`
-            : '当前全队无异常工单或指挥记录。选择左侧算子可查看单题探针与战术档案。';
-      streamBox?.appendChild(makeEl('div', 'empty-state', emptyMsg));
+    if (dialogueMessages.length === 0) {
+      const welcome = makeEl('div', 'cc-welcome-card');
+      welcome.appendChild(makeEl('div', 'cc-welcome-title', filterOp ? `向 ${filterOp} 单题总指挥提问` : '向全局总指挥提问'));
+      welcome.appendChild(
+        makeEl(
+          'p',
+          'cc-welcome-sub',
+          filterOp
+            ? '当前已锁定本题上下文，仅会分析与生成本题任务。旧工单与督战卡片已收纳至「任务与督战」。'
+            : '可直接询问战队得分、卡点、NPU 算力与提测队列状况。旧工单与督战卡片已收纳至「任务与督战」。'
+        )
+      );
+      if (isContributorOrAbove()) {
+        const starters = makeEl('div', 'cc-welcome-starters');
+        const prompts = filterOp
+          ? [
+            ['诊断本题瓶颈', `请诊断 ${filterOp} 当前核心瓶颈与下一步单变量实验。`],
+            ['评估是否换方向', `请结合 ${filterOp} 近期连败与踩坑墓地，评估是否切换方向。`],
+            ['推荐下一发探针', `请核对 ${filterOp} 已共享探针事实，给出最省配额的下一发签名。`],
+          ]
+          : [
+            ['现在战队状况', '现在战队状况怎么样？NPU 算力和提测队列有没有堵住？'],
+            ['找最值得突破的题', '对比当前 10 道题的分数、ROI 和连败情况，建议优先推进哪两道？'],
+            ['排查风险与卡点', '当前有没有阻塞任务、待审批指令或需要人工介入的算子？'],
+          ];
+        for (const [label, prompt] of prompts) {
+          const chip = makeEl('button', 'harness-qchip cc-starter-btn', label);
+          chip.type = 'button';
+          chip.addEventListener('click', () => {
+            const ta = byId('harness-comp-text');
+            if (ta) {
+              ta.value = prompt;
+              ta.focus();
+            }
+          });
+          starters.appendChild(chip);
+        }
+        welcome.appendChild(starters);
+      }
+      streamBox?.appendChild(welcome);
+    }
+
+    if (legacyCount) legacyCount.textContent = `${events.length} 条`;
+    if (events.length === 0) {
+      legacyBox?.appendChild(makeEl('div', 'empty-state', '当前无历史工单或旧指令记录'));
       return;
     }
 
@@ -1599,7 +1644,7 @@ export function initCommanderModule(ctx) {
           row.appendChild(actions);
         }
       }
-      streamBox?.appendChild(row);
+      legacyBox?.appendChild(row);
     }
   }
 
@@ -2390,7 +2435,9 @@ export function initCommanderModule(ctx) {
   byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
   byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
 
-  byId('btn-cmd-scan-tickets')?.addEventListener('click', () => {
+  byId('btn-cmd-scan-tickets')?.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
     const scanBtn = byId('btn-cmd-scan-tickets');
     withBusyButton(scanBtn, async () => {
       try {
@@ -2491,7 +2538,10 @@ export function initCommanderModule(ctx) {
     submitComposer();
   });
   byId('harness-comp-text')?.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    if (e.isComposing) return;
+    const isModEnter = (e.metaKey || e.ctrlKey) && e.key === 'Enter';
+    const isPlainEnter = hState.composerMode === 'call' && e.key === 'Enter' && !e.shiftKey;
+    if (isModEnter || isPlainEnter) {
       e.preventDefault();
       submitComposer();
     }
