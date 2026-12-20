@@ -881,7 +881,7 @@ a:hover {
 }
 
 .op-metric-label {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -1859,7 +1859,7 @@ a:hover {
 }
 
 .harness-rail-arch {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-muted);
   padding: 1px 5px;
   border-radius: 4px;
@@ -1867,7 +1867,7 @@ a:hover {
 }
 
 .harness-rail-count {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--neutral-soft);

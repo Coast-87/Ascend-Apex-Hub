@@ -302,6 +302,14 @@ export function initCommanderModule(ctx) {
     cancelled: ['已取消', 'neutral'],
   };
 
+  const TERMINAL_TASK_STATUSES = new Set([
+    'verified',
+    'failed',
+    'cancelled',
+    'expired',
+    'superseded',
+  ]);
+
   function normalizeCommandCenterPayload(raw) {
     const root = raw?.data && typeof raw.data === 'object' ? raw.data : (raw || {});
     const stateBox = root.state || root.commander || root.global_state || {};
@@ -325,6 +333,11 @@ export function initCommanderModule(ctx) {
       status,
       focusOp,
       currentDecision,
+      decisionOpSlug: String(root.decision_op_slug || '').trim(),
+      releaseSeq: root.release_seq ?? null,
+      invalidationEpoch: root.invalidation_epoch ?? null,
+      contextComplete: root.context_complete !== false,
+      missingSections: Array.isArray(root.missing_sections) ? root.missing_sections : [],
       opSnapshot: null,
       ops: listOr(['ops', 'op_states', 'battle', 'battle_matrix']),
       agents: listOr(['agents', 'agent_states', 'presence']),
@@ -595,9 +608,109 @@ export function initCommanderModule(ctx) {
       reject.addEventListener('click', () => reviewCommandTask(task.id, false, reject));
       actions.append(approve, reject);
       row.appendChild(actions);
+    } else if (['running', 'waiting_evidence'].includes(taskStatus) && task.id && state.isCaptain) {
+      const actions = makeEl('div', 'node-controls command-dialogue-task-actions');
+      const verifyBtn = makeEl('button', 'btn btn-ghost btn-xs', '验收');
+      verifyBtn.type = 'button';
+      verifyBtn.addEventListener('click', () => openVerifyTaskModal(task));
+      actions.appendChild(verifyBtn);
+      row.appendChild(actions);
     }
     row.dataset.messageId = messageId || '';
     return row;
+  }
+
+  let verifyingTask = null;
+
+  function closeCreateTaskModal() {
+    const modal = byId('cc-create-task-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function openCreateTaskModal() {
+    if (!state.isCaptain) return;
+    const modal = byId('cc-create-task-modal');
+    if (!modal) return;
+    const opSel = byId('cc-task-op');
+    populateOpSelect(opSel, hState.selectedOp || activeOpOrDefault(), activeOpOrDefault(), false);
+    if (opSel && hState.selectedOp) opSel.disabled = true;
+    else if (opSel) opSel.disabled = false;
+    if (byId('cc-task-title')) byId('cc-task-title').value = '';
+    if (byId('cc-task-goal')) byId('cc-task-goal').value = '';
+    if (byId('cc-task-signal')) byId('cc-task-signal').value = '';
+    if (byId('cc-task-agent')) byId('cc-task-agent').value = '';
+    if (byId('cc-task-priority')) byId('cc-task-priority').value = '50';
+    modal.hidden = false;
+    byId('cc-task-title')?.focus();
+  }
+
+  function closeVerifyTaskModal() {
+    verifyingTask = null;
+    const modal = byId('cc-verify-task-modal');
+    if (modal) modal.hidden = true;
+  }
+
+  function openVerifyTaskModal(task) {
+    if (!state.isCaptain || !task?.id) return;
+    verifyingTask = task;
+    const modal = byId('cc-verify-task-modal');
+    if (!modal) return;
+    const sub = byId('cc-verify-task-sub');
+    if (sub) sub.textContent = `${task.op_slug || '--'} · ${String(task.title || '').slice(0, 60)}`;
+    const sumInput = byId('cc-verify-summary');
+    if (sumInput) sumInput.value = '';
+    const listEl = byId('cc-verify-evidence-list');
+    clearChildren(listEl);
+    const refs = Array.isArray(task.result?.evidence_refs) ? task.result.evidence_refs : [];
+    const passBtn = byId('btn-cc-verify-pass');
+    if (refs.length === 0) {
+      listEl?.appendChild(
+        makeEl('div', 'empty-state', '该任务暂无关联证据引用；验收通过须先由执行者回传证据，当前仅可标记验收不通过。')
+      );
+      if (passBtn) passBtn.disabled = true;
+    } else {
+      for (const ref of refs) {
+        const label = makeEl('label', 'cc-verify-evidence-item mono');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.value = String(ref);
+        cb.checked = true;
+        label.append(cb, makeEl('span', '', String(ref)));
+        listEl?.appendChild(label);
+      }
+      if (passBtn) passBtn.disabled = false;
+    }
+    modal.hidden = false;
+  }
+
+  async function submitVerifyTask(verified, button) {
+    if (!state.isCaptain || !verifyingTask?.id) return;
+    const summary = (byId('cc-verify-summary')?.value || '').trim();
+    const checkedRefs = Array.from(
+      byId('cc-verify-evidence-list')?.querySelectorAll('input[type="checkbox"]:checked') || []
+    ).map((el) => el.value);
+    if (verified && checkedRefs.length === 0) {
+      showToast('验收通过前请至少勾选一条关联证据', 'warn');
+      return;
+    }
+    const targetId = verifyingTask.id;
+    await withBusyButton(button, async () => {
+      try {
+        await apiFetch(`/api/v1/command-center/tasks/${encodeURIComponent(targetId)}/verify`, {
+          method: 'POST',
+          body: JSON.stringify({
+            verified,
+            summary,
+            evidence_refs: verified ? checkedRefs : [],
+          }),
+        });
+        showToast(verified ? '任务已标记验收通过' : '任务已标记验收不通过', 'success');
+        closeVerifyTaskModal();
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`验收提交失败：${err.message}`, 'error');
+      }
+    });
   }
 
   async function reviewCommandTask(taskId, approved, button) {
@@ -674,13 +787,35 @@ export function initCommanderModule(ctx) {
         : cc.currentDecision || '当前没有新的战略决策';
       decisionEl.textContent = cc.available ? decision : '等待总指挥状态接口';
     }
+    const warnEl = byId('cc-context-warning');
+    if (warnEl) {
+      const missing = Array.isArray(cc.missingSections) ? cc.missingSections : [];
+      const incomplete = cc.available && (!cc.contextComplete || missing.length > 0);
+      warnEl.hidden = !incomplete;
+      if (incomplete) {
+        const labelMap = { ops: '题目状态', release: '知识发布' };
+        const parts = missing.map((item) => labelMap[item] || item);
+        warnEl.textContent = parts.length > 0
+          ? `上下文不完整：缺少 ${parts.join('、')}，决策结果仅供参考`
+          : '上下文不完整，决策结果仅供参考';
+      }
+    }
+    const metaEl = byId('cc-snapshot-meta');
+    if (metaEl) {
+      const bits = [];
+      if (cc.decisionOpSlug) bits.push(`决策题目 ${cc.decisionOpSlug}`);
+      if (cc.releaseSeq != null) bits.push(`知识版本 r${cc.releaseSeq}`);
+      if (cc.invalidationEpoch != null) bits.push(`失效纪元 e${cc.invalidationEpoch}`);
+      metaEl.hidden = !cc.available || bits.length === 0;
+      metaEl.textContent = bits.join(' · ');
+    }
 
     const inFocus = (item) => !selectedOp || String(item.op_slug || item.opSlug || '') === selectedOp;
     const focusedAgents = (snapshot?.agents || cc.agents || []).filter(inFocus);
     const focusedTasks = (snapshot?.tasks || cc.tasks || []).filter(inFocus);
     const focusedEvents = (snapshot?.events || cc.events || []).filter(inFocus);
     const activeAgents = focusedAgents.filter((agent) => !['idle', 'offline', 'stale'].includes(String(agent.status || '').toLowerCase()));
-    const activeTasks = focusedTasks.filter((task) => !['verified', 'failed', 'cancelled', 'expired', 'superseded'].includes(String(task.status || '').toLowerCase()));
+    const activeTasks = focusedTasks.filter((task) => !TERMINAL_TASK_STATUSES.has(String(task.status || '').toLowerCase()));
     const agentCountEl = byId('cc-agent-count');
     const taskCountEl = byId('cc-task-count');
     if (agentCountEl) agentCountEl.textContent = String(activeAgents.length);
@@ -704,7 +839,7 @@ export function initCommanderModule(ctx) {
       for (const slug of slugs) {
         const record = ccOpRecord(slug);
         const status = ccOpStatus(record);
-        const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !['verified', 'failed', 'cancelled'].includes(String(item.status || '').toLowerCase()));
+        const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !TERMINAL_TASK_STATUSES.has(String(item.status || '').toLowerCase()));
         const [label, variant] = taskStatusMeta(status);
         const card = makeEl('button', `command-center-op-chip${hState.selectedOp === slug ? ' is-selected' : ''}`);
         card.type = 'button';
@@ -765,6 +900,25 @@ export function initCommanderModule(ctx) {
         if (meta.length) row.appendChild(makeEl('div', 'command-center-task-meta mono', meta.join(' · ')));
         const note = task.result?.failure_reason || task.result?.summary;
         if (note) row.appendChild(makeEl('div', 'command-center-task-meta', String(note).slice(0, 160)));
+        const approval = String(task.approval_status || '').toLowerCase();
+        if (status === 'proposed' && approval === 'pending' && task.id && state.isCaptain) {
+          const actions = makeEl('div', 'node-controls command-center-task-actions');
+          const approve = makeEl('button', 'btn btn-emerald btn-xs', '批准执行');
+          approve.type = 'button';
+          approve.addEventListener('click', () => reviewCommandTask(task.id, true, approve));
+          const reject = makeEl('button', 'btn btn-danger btn-xs', '驳回');
+          reject.type = 'button';
+          reject.addEventListener('click', () => reviewCommandTask(task.id, false, reject));
+          actions.append(approve, reject);
+          row.appendChild(actions);
+        } else if (['running', 'waiting_evidence'].includes(status) && task.id && state.isCaptain) {
+          const actions = makeEl('div', 'node-controls command-center-task-actions');
+          const verifyBtn = makeEl('button', 'btn btn-ghost btn-xs', '验收');
+          verifyBtn.type = 'button';
+          verifyBtn.addEventListener('click', () => openVerifyTaskModal(task));
+          actions.appendChild(verifyBtn);
+          row.appendChild(actions);
+        }
         taskList?.appendChild(row);
       }
     }
@@ -833,12 +987,15 @@ export function initCommanderModule(ctx) {
     const factBtn = document.querySelector('[data-composer-mode="fact"]');
     if (callBtn) callBtn.hidden = !canWrite;
     if (dirBtn) dirBtn.hidden = !isCap;
-    if (factBtn) factBtn.hidden = !canWrite;
+    if (factBtn) factBtn.hidden = !isCap;
     const composer = byId('harness-composer');
     if (composer) composer.hidden = !canWrite;
-    if (!isCap && hState.composerMode === 'directive') {
+    if (!isCap && (hState.composerMode === 'directive' || hState.composerMode === 'fact')) {
       setComposerMode('call');
     }
+
+    const createTaskBtn = byId('btn-cc-open-create-task');
+    if (createTaskBtn) createTaskBtn.hidden = !isCap;
 
     const captainForms = [
       'cmd-provider-form',
@@ -2172,6 +2329,64 @@ export function initCommanderModule(ctx) {
 
   byId('btn-refresh-commander')?.addEventListener('click', () => loadCommanderTab());
   byId('cc-clear-focus')?.addEventListener('click', () => selectOp(''));
+  byId('btn-cc-open-create-task')?.addEventListener('click', openCreateTaskModal);
+  byId('btn-close-cc-create-task')?.addEventListener('click', closeCreateTaskModal);
+  byId('btn-cc-create-task-cancel')?.addEventListener('click', closeCreateTaskModal);
+  byId('cc-create-task-modal')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeCreateTaskModal();
+  });
+  byId('cc-create-task-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!state.isCaptain) return;
+    const submitBtn = byId('btn-cc-create-task-submit');
+    const op_slug = (byId('cc-task-op')?.value || '').trim();
+    const task_kind = (byId('cc-task-kind')?.value || 'REDIRECT').trim();
+    const title = (byId('cc-task-title')?.value || '').trim();
+    const goal = (byId('cc-task-goal')?.value || '').trim();
+    const expected_signal = (byId('cc-task-signal')?.value || '').trim();
+    const target_agent = (byId('cc-task-agent')?.value || '').trim();
+    const prioRaw = Number(byId('cc-task-priority')?.value || 50);
+    const priority = Number.isFinite(prioRaw) ? Math.min(200, Math.max(1, Math.round(prioRaw))) : 50;
+    if (!op_slug || !title) {
+      showToast('请选择题目并填写任务标题', 'warn');
+      return;
+    }
+    const lockedOp = hState.selectedOp || null;
+    withBusyButton(submitBtn, async () => {
+      try {
+        await apiFetch('/api/v1/command-center/tasks', {
+          method: 'POST',
+          body: JSON.stringify({
+            op_slug,
+            task_kind,
+            title,
+            goal,
+            expected_signal,
+            target_agent,
+            priority,
+            requested_op_slug: lockedOp,
+            scope_policy: lockedOp ? 'STRICT_OP' : 'GLOBAL',
+          }),
+        });
+        showToast(`已创建 ${op_slug} 任务：${title}`, 'success');
+        closeCreateTaskModal();
+        await loadCommanderTab({ refreshDossier: false });
+      } catch (err) {
+        showToast(`创建任务失败：${err.message}`, 'error');
+      }
+    });
+  });
+  byId('btn-close-cc-verify-task')?.addEventListener('click', closeVerifyTaskModal);
+  byId('cc-verify-task-modal')?.addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeVerifyTaskModal();
+  });
+  byId('btn-cc-verify-pass')?.addEventListener('click', (e) => submitVerifyTask(true, e.currentTarget));
+  byId('btn-cc-verify-fail')?.addEventListener('click', (e) => submitVerifyTask(false, e.currentTarget));
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!byId('cc-create-task-modal')?.hidden) closeCreateTaskModal();
+    if (!byId('cc-verify-task-modal')?.hidden) closeVerifyTaskModal();
+  });
   byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
   byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
 
@@ -2191,7 +2406,7 @@ export function initCommanderModule(ctx) {
   // Bottom Codex Composer submit (+ Cmd/Ctrl+Enter shortcut)
   async function submitComposer() {
     if (hState.composerBusy || !isContributorOrAbove() || byId('harness-composer')?.hidden) return;
-    if (!state.isCaptain && hState.composerMode === 'directive') return;
+    if (!state.isCaptain && (hState.composerMode === 'directive' || hState.composerMode === 'fact')) return;
     const composerOp = byId('harness-composer-op')?.value || '';
     const focusOp = hState.selectedOp || composerOp || '';
     const textVal = (byId('harness-comp-text')?.value || '').trim();
@@ -2302,28 +2517,46 @@ export function initCommanderModule(ctx) {
     const scoreRaw = (byId('cmd-probe-rec-score')?.value || '').trim();
     const estRaw = (byId('cmd-probe-rec-est')?.value || '').trim();
     const conclusion = (byId('cmd-probe-rec-conclusion')?.value || '').trim();
+    const envRaw = (byId('cmd-probe-rec-env')?.value || '').trim();
     if (!target_signature) {
       showToast('请填写目标签名（防重键）', 'warn');
       return;
     }
+    let environment = null;
+    if (envRaw) {
+      try {
+        const parsed = JSON.parse(envRaw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          showToast('执行环境必须是 JSON 对象，例如 {"soc":"910B"}', 'warn');
+          return;
+        }
+        environment = parsed;
+      } catch (_err) {
+        showToast('执行环境 JSON 格式无效', 'warn');
+        return;
+      }
+    }
     withBusyButton(submitBtn, async () => {
       try {
+        const body = {
+          op_slug,
+          probe_kind,
+          target_signature,
+          score: scoreRaw ? Number(scoreRaw) : null,
+          est_hid: estRaw ? Number(estRaw) : null,
+          conclusion,
+          status: 'completed',
+        };
+        if (environment) body.environment = environment;
         await apiFetch('/api/v1/probes/complete', {
           method: 'POST',
-          body: JSON.stringify({
-            op_slug,
-            probe_kind,
-            target_signature,
-            score: scoreRaw ? Number(scoreRaw) : null,
-            est_hid: estRaw ? Number(estRaw) : null,
-            conclusion,
-            status: 'completed',
-          }),
+          body: JSON.stringify(body),
         });
         if (byId('cmd-probe-rec-sig')) byId('cmd-probe-rec-sig').value = '';
         if (byId('cmd-probe-rec-score')) byId('cmd-probe-rec-score').value = '';
         if (byId('cmd-probe-rec-est')) byId('cmd-probe-rec-est').value = '';
         if (byId('cmd-probe-rec-conclusion')) byId('cmd-probe-rec-conclusion').value = '';
+        if (byId('cmd-probe-rec-env')) byId('cmd-probe-rec-env').value = '';
         showToast('探针结果已入账并自动提炼共享事实', 'success');
         await loadCommanderTab({ refreshDossier: false });
       } catch (err) {

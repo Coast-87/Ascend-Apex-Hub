@@ -1,5 +1,5 @@
 /* Ascend Apex Platform — Zero-Build ESM Console */
-import { initCommanderModule } from './commander.js?v=22';
+import { initCommanderModule } from './commander.js?v=24';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'apex-platform-theme-v3';
@@ -888,11 +888,7 @@ async function loadProgressTab() {
     apiGetOptional('/api/v1/skills/status'),
   ]);
 
-  let ops = normalizeOpsList(overview);
-  if (ops.length === 0) {
-    const fallbackOps = await apiGetOptional('/api/v1/workflow/ops');
-    ops = normalizeOpsList(fallbackOps);
-  }
+  const ops = normalizeOpsList(overview);
   state.ops = ops;
   if (Array.isArray(overview?.connected_agents)) {
     state.connectedAgents = overview.connected_agents;
@@ -917,7 +913,7 @@ async function loadProgressTab() {
   if (Array.isArray(seedEvents) && seedEvents.length > 0) {
     ingestEvents(seedEvents);
   } else if (state.events.length === 0) {
-    const evRes = await apiGetOptional('/api/v1/events?limit=40');
+    const evRes = await apiGetOptional('/api/v1/command-center/events?limit=40');
     const items = Array.isArray(evRes) ? evRes : evRes?.items || evRes?.events || [];
     if (items.length > 0) ingestEvents(items);
   }
@@ -2212,9 +2208,16 @@ function renderNpuNodes() {
         tr.appendChild(makeEl('td', 'mono', j.op_slug || '--'));
         tr.appendChild(makeEl('td', '', j.author_name || '--'));
         const kTd = document.createElement('td');
-        kTd.appendChild(
-          makeBadge(j.job_kind === 'ab_verify' ? 'A/B 复验' : '常规评测', j.job_kind === 'ab_verify' ? 'amber' : 'cobalt')
-        );
+        const stepKey = String(j.step || '').toLowerCase();
+        if (stepKey === 'queued_infra_retry') {
+          kTd.appendChild(makeBadge('环境故障重试', 'amber'));
+        } else if (stepKey === 'ab_inconclusive') {
+          kTd.appendChild(makeBadge('A/B 待补证', 'amber'));
+        } else {
+          kTd.appendChild(
+            makeBadge(j.job_kind === 'ab_verify' ? 'A/B 复验' : '常规评测', j.job_kind === 'ab_verify' ? 'amber' : 'cobalt')
+          );
+        }
         tr.appendChild(kTd);
         tr.appendChild(makeEl('td', 'mono num', `${j.wait_seconds ?? 0}s`));
         const actTd = document.createElement('td');
@@ -2384,6 +2387,29 @@ function renderJudgeStatus() {
   }
 }
 
+function formatEvalFailReason(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const labels = [];
+  if (text.includes('missing_required_gate_fields')) labels.push('硬门禁字段缺失');
+  if (text.includes('missing_valid_measurement')) labels.push('缺少有效测量数据');
+  if (text.includes('invalid_regression')) labels.push('回归判定数据异常');
+  if (text.includes('ab_inconclusive')) labels.push('A/B 复验结论不明确');
+  return labels.length > 0 ? `${labels.join('、')}（${text}）` : text;
+}
+
+function hasMeasurementGateFailure(run) {
+  const reason = String(run?.fail_reason || '');
+  return (
+    run?.guard_passed === false
+    || run?.accuracy_passed === false
+    || run?.sanitizer_passed === false
+    || reason.includes('missing_required_gate_fields')
+    || reason.includes('missing_valid_measurement')
+    || reason.includes('invalid_regression')
+  );
+}
+
 function openDiffModal(run) {
   if (byId('diff-modal-title')) {
     byId('diff-modal-title').textContent = `Run ${String(run.id || '').slice(0, 8)} · ${run.op_slug || '--'}`;
@@ -2397,7 +2423,7 @@ function openDiffModal(run) {
   const failEl = byId('diff-fail-reason');
   if (failEl) {
     if (run.fail_reason) {
-      failEl.textContent = `失败/阻断原因：${run.fail_reason}`;
+      failEl.textContent = `失败/阻断原因：${formatEvalFailReason(run.fail_reason)}`;
       failEl.hidden = false;
     } else {
       failEl.hidden = true;
@@ -2447,9 +2473,11 @@ function renderRunsTable() {
     const proxyTd = makeEl('td', 'mono num');
     const proxyWrap = makeEl('span', 'op-name-wrap');
     proxyWrap.appendChild(makeEl('span', '', fmtNum(run.local_proxy, 3)));
-    if (run.guard_passed === false || run.accuracy_passed === false || run.sanitizer_passed === false) {
-      proxyWrap.appendChild(makeBadge('门禁阻断', 'crimson'));
-    } else if (run.guard_passed && run.accuracy_passed) {
+    if (hasMeasurementGateFailure(run)) {
+      const gateBadge = makeBadge('门禁阻断', 'crimson');
+      if (run.fail_reason) gateBadge.title = formatEvalFailReason(run.fail_reason);
+      proxyWrap.appendChild(gateBadge);
+    } else if (run.guard_passed && run.accuracy_passed && run.sanitizer_passed !== false) {
       proxyWrap.appendChild(makeEl('span', 'dot dot-emerald'));
     }
     proxyTd.appendChild(proxyWrap);

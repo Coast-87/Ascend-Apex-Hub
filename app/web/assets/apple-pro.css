@@ -792,7 +792,7 @@ button:active:not(:disabled),
    strip, while these cards answer "who is working on what" at a glance. */
 .command-center-observability {
   display: grid;
-  grid-template-columns: minmax(270px, 1.08fr) minmax(300px, 1.2fr) minmax(260px, 1fr) minmax(240px, .92fr);
+  grid-template-columns: minmax(280px, 1.15fr) minmax(290px, 1.05fr) minmax(250px, .9fr);
   gap: 10px;
 }
 
@@ -800,14 +800,14 @@ button:active:not(:disabled),
 .command-center-mini-card {
   min-width: 0;
   border: 1px solid var(--border);
-  border-radius: 18px;
+  border-radius: 16px;
   background: var(--bg-elevated);
   box-shadow: var(--shadow-card);
   overflow: hidden;
 }
 
 .command-center-status-card {
-  padding: 15px 16px;
+  padding: 12px 14px;
   background:
     radial-gradient(100% 130% at 100% 0%, rgba(10, 132, 255, .19), transparent 62%),
     var(--titanium-bg);
@@ -815,20 +815,27 @@ button:active:not(:disabled),
   border-color: var(--titanium-border);
 }
 
-.command-center-mini-card { padding: 13px 14px; }
+.command-center-mini-card { padding: 12px 14px; }
 
 .command-center-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
+}
+
+.command-center-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .command-center-eyebrow {
-  color: rgba(245, 245, 247, .62);
-  font: 650 9px/1.2 var(--apple-mono);
-  letter-spacing: .12em;
+  color: rgba(245, 245, 247, .64);
+  font: 650 10px/1.2 var(--apple-mono);
+  letter-spacing: .1em;
 }
 
 .command-center-card-title {
@@ -858,8 +865,8 @@ button:active:not(:disabled),
 .command-center-stat-label {
   display: block;
   margin-bottom: 3px;
-  color: rgba(245, 245, 247, .60);
-  font-size: 10px;
+  color: rgba(245, 245, 247, .64);
+  font-size: 10.5px;
 }
 
 .command-center-stat strong {
@@ -887,12 +894,102 @@ button:active:not(:disabled),
 
 .command-center-lock-row .btn { margin-left: auto; padding: 2px 7px; color: #fff; border-color: rgba(255, 255, 255, .22); }
 
+.command-center-warn-row {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(255, 159, 10, .42);
+  border-radius: 9px;
+  background: rgba(255, 159, 10, .14);
+  color: #ffd699;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.command-center-meta {
+  margin-top: 7px;
+  color: rgba(245, 245, 247, .64);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-center-battle-details {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.command-center-battle-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.command-center-battle-summary::-webkit-details-marker { display: none; }
+
+.command-center-battle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.command-center-battle-title::before {
+  content: "▸";
+  color: var(--text-muted);
+  transition: transform .16s ease;
+}
+
+.command-center-battle-details[open] .command-center-battle-title::before {
+  transform: rotate(90deg);
+}
+
+.command-center-battle-details .command-center-op-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+  padding: 0 14px 12px;
+  max-height: 220px;
+  overflow: auto;
+}
+
 .command-center-op-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px;
   max-height: 150px;
   overflow: auto;
+}
+
+.cc-verify-evidence-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.cc-verify-evidence-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  font-size: 11px;
+  word-break: break-all;
+  cursor: pointer;
 }
 
 .command-center-op-chip {
@@ -920,17 +1017,17 @@ button:active:not(:disabled),
   white-space: nowrap;
 }
 
-.command-center-op-chip-title { font-size: 11px; font-weight: 700; }
-.command-center-op-chip .badge { margin-top: 4px; font-size: 9px; }
-.command-center-op-chip-detail { margin-top: 3px; color: var(--text-muted); font-size: 10px; }
+.command-center-op-chip-title { font-size: 11.5px; font-weight: 700; }
+.command-center-op-chip .badge { margin-top: 4px; font-size: 10px; }
+.command-center-op-chip-detail { margin-top: 3px; color: var(--text-muted); font-size: 11px; }
 
 .command-center-agent-list,
 .command-center-task-list,
 .command-center-event-list { display: flex; flex-direction: column; gap: 6px; }
 
-.command-center-agent-list { max-height: 132px; overflow: auto; }
-.command-center-task-list { margin-top: 8px; max-height: 116px; overflow: auto; }
-.command-center-event-list { max-height: 190px; overflow: auto; }
+.command-center-agent-list { max-height: 112px; overflow: auto; }
+.command-center-task-list { margin-top: 8px; max-height: 132px; overflow: auto; }
+.command-center-event-list { max-height: 156px; overflow: auto; }
 
 .command-center-agent-row,
 .command-center-task-row,
@@ -957,23 +1054,24 @@ button:active:not(:disabled),
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
 .command-center-agent-role {
   overflow: hidden;
   color: var(--text-muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .command-center-agent-meta { justify-content: space-between; margin-top: 4px; }
 .command-center-agent-meta .badge,
-.command-center-task-head .badge { margin-left: auto; flex: 0 0 auto; font-size: 9px; }
-.command-center-agent-note { margin-top: 4px; overflow: hidden; color: var(--text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.command-center-task-head .badge { margin-left: auto; flex: 0 0 auto; font-size: 10px; }
+.command-center-agent-note { margin-top: 4px; overflow: hidden; color: var(--text-secondary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .command-center-task-head { justify-content: space-between; }
-.command-center-task-meta { margin-top: 4px; overflow: hidden; color: var(--text-muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.command-center-task-meta { margin-top: 4px; overflow: hidden; color: var(--text-muted); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
+.command-center-task-actions { margin-top: 6px; }
 
 .command-center-event-row { display: flex; align-items: flex-start; gap: 7px; }
 .command-center-event-dot { flex: 0 0 auto; width: 6px; height: 6px; margin-top: 4px; border-radius: 50%; background: var(--cobalt); box-shadow: 0 0 0 3px var(--cobalt-soft); }
@@ -996,16 +1094,18 @@ button:active:not(:disabled),
 .command-dialogue-task-actions { margin-top: 7px; }
 .command-dialogue-directive { display: grid; gap: 3px; padding: 7px 0; border-top: 1px solid var(--border); }
 .command-center-event-body strong { display: block; }
-.command-center-event-meta { display: block; margin-top: 3px; color: var(--text-muted); font-size: 9px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-center-event-meta { display: block; margin-top: 3px; color: var(--text-muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .command-center-mini-card .empty-state { padding: 16px 6px; font-size: 10px; }
 
-@media (max-width: 1320px) {
+@media (max-width: 1180px) {
   .command-center-observability { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .command-center-battle-details .command-center-op-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
 @media (max-width: 820px) {
   .command-center-observability { grid-template-columns: 1fr; }
+  .command-center-battle-details .command-center-op-grid,
   .command-center-op-grid { max-height: none; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .command-center-agent-list,
   .command-center-task-list,

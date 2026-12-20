@@ -13,9 +13,9 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=2">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
-  <link rel="stylesheet" href="/manage/assets/platform.css?v=19">
-  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=4">
-  <script type="module" src="/manage/assets/platform.js?v=27"></script>
+  <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=6">
+  <script type="module" src="/manage/assets/platform.js?v=29"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -846,22 +846,17 @@
                 <span>单题焦点已锁定，当前请求只允许在本题范围内执行</span>
                 <button class="btn btn-ghost btn-xs" id="cc-clear-focus" type="button">解除锁定</button>
               </div>
-            </div>
-
-            <div class="command-center-mini-card">
-              <div class="command-center-card-head">
-                <h3 class="command-center-card-title">10 题战局状态</h3>
-                <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
-              </div>
-              <div class="command-center-op-grid" id="cc-op-grid">
-                <div class="empty-state">正在读取题目状态...</div>
-              </div>
+              <div class="command-center-warn-row" id="cc-context-warning" hidden></div>
+              <div class="command-center-meta mono" id="cc-snapshot-meta" hidden></div>
             </div>
 
             <div class="command-center-mini-card">
               <div class="command-center-card-head">
                 <h3 class="command-center-card-title">Agent 与任务</h3>
-                <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
+                <div class="command-center-head-actions">
+                  <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
+                  <button class="btn btn-primary btn-xs" id="btn-cc-open-create-task" type="button" hidden>+ 新建任务</button>
+                </div>
               </div>
               <div class="command-center-agent-list" id="cc-agent-list">
                 <div class="empty-state">正在读取 Agent 状态...</div>
@@ -881,6 +876,16 @@
               </div>
             </div>
           </section>
+
+          <details class="command-center-battle-details" id="cc-battle-details">
+            <summary class="command-center-battle-summary">
+              <span class="command-center-battle-title">10 题战局总览</span>
+              <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
+            </summary>
+            <div class="command-center-op-grid" id="cc-op-grid">
+              <div class="empty-state">正在读取题目状态...</div>
+            </div>
+          </details>
 
           <!-- 3-Pane Workbench Grid -->
           <div class="harness-grid">
@@ -984,6 +989,7 @@
                       <input class="form-input form-input-sm mono num" id="cmd-probe-rec-est" type="number" step="0.01" placeholder="隐藏估算（选填）">
                     </div>
                     <input class="form-input form-input-sm" id="cmd-probe-rec-conclusion" type="text" placeholder="核心结论（填后自动提炼进永久共享事实）">
+                    <input class="form-input form-input-sm mono" id="cmd-probe-rec-env" type="text" placeholder='执行环境 JSON（选填，如 {"soc":"910B"}）'>
                     <div>
                       <button class="btn btn-emerald btn-sm" type="submit">写入探针账本</button>
                     </div>
@@ -1448,6 +1454,101 @@
         </div>
         <div class="alert-banner alert-error" id="diff-fail-reason" hidden></div>
         <pre class="diff-pre mono" id="diff-patch-content"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Center: Create Task Modal -->
+  <div class="modal-backdrop" id="cc-create-task-modal" role="dialog" aria-modal="true" aria-labelledby="cc-create-task-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="cc-create-task-title">新建总指挥任务</h2>
+          <div class="panel-subtitle">向指定算子下发结构化任务，默认按当前焦点锁定作用域</div>
+        </div>
+        <button class="icon-btn" id="btn-close-cc-create-task" type="button" aria-label="关闭新建任务弹窗">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <form id="cc-create-task-form">
+        <div class="modal-body cmd-stack-form">
+          <div class="cmd-row-2">
+            <label class="form-field">
+              <span class="form-label">目标题目</span>
+              <select class="form-select form-input-sm mono" id="cc-task-op" required></select>
+            </label>
+            <label class="form-field">
+              <span class="form-label">任务类型</span>
+              <select class="form-select form-input-sm" id="cc-task-kind">
+                <option value="REDIRECT">切方向 (REDIRECT)</option>
+                <option value="INVESTIGATE">排查定位 (INVESTIGATE)</option>
+                <option value="REQUEST_PROBE">精准探针 (REQUEST_PROBE)</option>
+                <option value="BAN_HYPOTHESIS">拉黑假设 (BAN_HYPOTHESIS)</option>
+                <option value="FORCE_HANDOFF">强制换班 (FORCE_HANDOFF)</option>
+                <option value="VERIFY">验收复核 (VERIFY)</option>
+              </select>
+            </label>
+          </div>
+          <label class="form-field">
+            <span class="form-label">任务标题</span>
+            <input class="form-input form-input-sm" id="cc-task-title" type="text" maxlength="160" placeholder="例如：核查 T=512 向量化回退" required>
+          </label>
+          <label class="form-field">
+            <span class="form-label">执行目标</span>
+            <textarea class="form-textarea" id="cc-task-goal" rows="3" maxlength="3000" placeholder="写明执行步骤、约束与范围"></textarea>
+          </label>
+          <label class="form-field">
+            <span class="form-label">预期验收信号</span>
+            <input class="form-input form-input-sm" id="cc-task-signal" type="text" maxlength="500" placeholder="例如：同签名探针耗时下降 >= 3% 且精度全过">
+          </label>
+          <div class="cmd-row-2">
+            <label class="form-field">
+              <span class="form-label">目标 Agent（选填）</span>
+              <input class="form-input form-input-sm mono" id="cc-task-agent" type="text" maxlength="120" placeholder="留空表示不指定">
+            </label>
+            <label class="form-field">
+              <span class="form-label">优先级（1-200）</span>
+              <input class="form-input form-input-sm mono num" id="cc-task-priority" type="number" min="1" max="200" value="50">
+            </label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" id="btn-cc-create-task-cancel" type="button">取消</button>
+          <button class="btn btn-primary" id="btn-cc-create-task-submit" type="submit">创建任务</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Command Center: Verify Task Modal -->
+  <div class="modal-backdrop" id="cc-verify-task-modal" role="dialog" aria-modal="true" aria-labelledby="cc-verify-task-title" hidden>
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="cc-verify-task-title">任务验收</h2>
+          <div class="panel-subtitle mono" id="cc-verify-task-sub">--</div>
+        </div>
+        <button class="icon-btn" id="btn-close-cc-verify-task" type="button" aria-label="关闭任务验收弹窗">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <path d="M18 6 6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body cmd-stack-form">
+        <div class="form-field">
+          <span class="form-label">关联证据引用（验收通过时将提交选中项）</span>
+          <div class="cc-verify-evidence-list" id="cc-verify-evidence-list"></div>
+        </div>
+        <label class="form-field">
+          <span class="form-label">验收结论 / 原因</span>
+          <textarea class="form-textarea" id="cc-verify-summary" rows="3" maxlength="2000" placeholder="说明通过依据或失败原因"></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-danger" id="btn-cc-verify-fail" type="button">验收不通过</button>
+        <button class="btn btn-emerald" id="btn-cc-verify-pass" type="button">验收通过</button>
       </div>
     </div>
   </div>
