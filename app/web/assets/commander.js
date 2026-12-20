@@ -1032,6 +1032,9 @@ export function initCommanderModule(ctx) {
         row.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
       }
       const response = message.response && typeof message.response === 'object' ? message.response : {};
+      if (message.role === 'assistant' && response.decision) {
+        row.appendChild(makeEl('div', 'command-dialogue-decision', `当前判断：${String(response.decision).slice(0, 1200)}`));
+      }
       const taskItems = Array.isArray(response.created_tasks) && response.created_tasks.length
         ? response.created_tasks
         : Array.isArray(response.task_previews) ? response.task_previews : [];
