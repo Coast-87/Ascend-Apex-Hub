@@ -494,6 +494,216 @@ class ActivityEvent(Base):
     created_at: Mapped[datetime] = created_timestamp()
 
 
+class CommandCenterReport(Base):
+    """Short, scoped report emitted by a supervisor or probe analyst."""
+
+    __tablename__ = "command_center_reports"
+    __table_args__ = (
+        CheckConstraint(
+            "scope_type IN ('global','op')",
+            name="ck_command_center_reports_scope",
+        ),
+        CheckConstraint(
+            "confidence IN ('low','medium','high')",
+            name="ck_command_center_reports_confidence",
+        ),
+        Index(
+            "ix_command_center_reports_space_op_time",
+            "space_id",
+            "op_slug",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    scope_type: Mapped[str] = mapped_column(String(16), server_default=text("'op'"))
+    op_slug: Mapped[str | None] = mapped_column(String(80))
+    source_role: Mapped[str] = mapped_column(String(32))
+    source_agent_id: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    report_kind: Mapped[str] = mapped_column(
+        String(40), server_default=text("'status'")
+    )
+    summary: Mapped[str] = mapped_column(String(1000))
+    facts_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    evidence_refs_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    confidence: Mapped[str] = mapped_column(String(16), server_default=text("'medium'"))
+    priority: Mapped[int] = mapped_column(Integer, server_default=text("50"))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class CommandCenterTask(Base):
+    """Executable work order with an explicit per-op scope and verification lifecycle."""
+
+    __tablename__ = "command_center_tasks"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('proposed','queued','acknowledged','running','waiting_evidence','verified','failed','blocked','superseded','expired','cancelled')",
+            name="ck_command_center_tasks_status",
+        ),
+        CheckConstraint(
+            "approval_status IN ('not_required','pending','approved','rejected')",
+            name="ck_command_center_tasks_approval",
+        ),
+        Index(
+            "ix_command_center_tasks_space_op_status",
+            "space_id",
+            "op_slug",
+            "status",
+            "priority",
+        ),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    op_slug: Mapped[str] = mapped_column(String(80))
+    bucket_key: Mapped[str | None] = mapped_column(String(80))
+    parent_task_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("command_center_tasks.id", ondelete="SET NULL")
+    )
+    source_report_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("command_center_reports.id", ondelete="SET NULL")
+    )
+    task_kind: Mapped[str] = mapped_column(String(40))
+    title: Mapped[str] = mapped_column(String(200))
+    goal: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    hypothesis: Mapped[str] = mapped_column(String(600), server_default=text("''"))
+    target_path: Mapped[str] = mapped_column(String(200), server_default=text("''"))
+    mechanism_tags_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    expected_signal: Mapped[str] = mapped_column(String(500), server_default=text("''"))
+    abort_rule: Mapped[str] = mapped_column(String(500), server_default=text("''"))
+    evidence_required_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    target_agent_id: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    priority: Mapped[int] = mapped_column(Integer, server_default=text("50"))
+    approval_status: Mapped[str] = mapped_column(
+        String(24), server_default=text("'not_required'")
+    )
+    status: Mapped[str] = mapped_column(String(24), server_default=text("'proposed'"))
+    result_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    verification_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    created_by: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    created_at: Mapped[datetime] = created_timestamp()
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = _updated_timestamp()
+
+
+class CommandCenterTaskEvent(Base):
+    __tablename__ = "command_center_task_events"
+    __table_args__ = (
+        Index("ix_command_center_task_events_task_time", "task_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("command_center_tasks.id", ondelete="CASCADE")
+    )
+    from_status: Mapped[str | None] = mapped_column(String(24))
+    to_status: Mapped[str] = mapped_column(String(24))
+    actor_id: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    reason: Mapped[str] = mapped_column(String(600), server_default=text("''"))
+    payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class CommandCenterAgentPresence(Base):
+    __tablename__ = "command_center_agent_presence"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('idle','observing','summarizing','planning','waiting_probe','waiting_eval','reporting','blocked','offline','stale')",
+            name="ck_command_center_agent_presence_status",
+        ),
+        UniqueConstraint(
+            "space_id", "agent_id", name="uq_command_center_agent_presence_space_agent"
+        ),
+        Index(
+            "ix_command_center_agent_presence_space_op", "space_id", "op_slug", "status"
+        ),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    agent_id: Mapped[str] = mapped_column(String(120))
+    role: Mapped[str] = mapped_column(String(32))
+    op_slug: Mapped[str | None] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(24), server_default=text("'idle'"))
+    current_task_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("command_center_tasks.id", ondelete="SET NULL")
+    )
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_report: Mapped[str] = mapped_column(String(1000), server_default=text("''"))
+    blocked_reason: Mapped[str] = mapped_column(String(500), server_default=text("''"))
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_timestamp()
+    updated_at: Mapped[datetime] = _updated_timestamp()
+
+
+class CommandCenterThread(Base):
+    __tablename__ = "command_center_threads"
+    __table_args__ = (
+        CheckConstraint(
+            "mode IN ('global','focused_op','command_review')",
+            name="ck_command_center_threads_mode",
+        ),
+        Index("ix_command_center_threads_space_updated", "space_id", "updated_at"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    mode: Mapped[str] = mapped_column(String(24), server_default=text("'global'"))
+    focus_op_slug: Mapped[str | None] = mapped_column(String(80))
+    title: Mapped[str] = mapped_column(String(160), server_default=text("'总指挥对话'"))
+    status: Mapped[str] = mapped_column(String(24), server_default=text("'active'"))
+    summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    created_by: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    created_at: Mapped[datetime] = created_timestamp()
+    updated_at: Mapped[datetime] = _updated_timestamp()
+
+
+class CommandCenterMessage(Base):
+    __tablename__ = "command_center_messages"
+    __table_args__ = (
+        Index("ix_command_center_messages_thread_time", "thread_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    thread_id: Mapped[UUID] = mapped_column(
+        ForeignKey("command_center_threads.id", ondelete="CASCADE")
+    )
+    role: Mapped[str] = mapped_column(String(24))
+    content: Mapped[str] = mapped_column(Text)
+    intent: Mapped[str] = mapped_column(String(40), server_default=text("'ask_status'"))
+    focus_op_slug: Mapped[str | None] = mapped_column(String(80))
+    context_hash: Mapped[str] = mapped_column(String(64), server_default=text("''"))
+    response_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = created_timestamp()
+
+
 class SkillRelease(Base):
     __tablename__ = "skill_releases"
     __table_args__ = (
@@ -872,6 +1082,12 @@ __all__ = [
     "ActivityEvent",
     "Base",
     "BucketLease",
+    "CommandCenterAgentPresence",
+    "CommandCenterMessage",
+    "CommandCenterReport",
+    "CommandCenterTask",
+    "CommandCenterTaskEvent",
+    "CommandCenterThread",
     "CommanderDirective",
     "CommanderProfile",
     "EvalJob",

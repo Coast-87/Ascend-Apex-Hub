@@ -202,6 +202,19 @@ export function initCommanderModule(ctx) {
     editingTemplateId: null,
     editingTemplateKey: null,
     composerBusy: false,
+    commandCenterRefreshTimer: null,
+    commandCenterRefreshInFlight: false,
+    commandCenter: {
+      available: false,
+      status: 'observing',
+      focusOp: '',
+      currentDecision: '',
+      opSnapshot: null,
+      ops: [],
+      agents: [],
+      tasks: [],
+      events: [],
+    },
   };
 
   async function withBusyButton(btn, fn) {
@@ -230,6 +243,291 @@ export function initCommanderModule(ctx) {
 
   function activeOpOrDefault() {
     return hState.selectedOp || '03-ctclossv2';
+  }
+
+  const COMMAND_CENTER_STATUS_ZH = {
+    idle: ['待命', 'neutral'],
+    observing: ['观察中', 'cobalt'],
+    evaluating: ['判断中', 'cobalt'],
+    planning: ['规划中', 'amber'],
+    issuing_command: ['下发指令', 'amber'],
+    waiting_user: ['等待你确认', 'amber'],
+    blocked: ['已阻塞', 'crimson'],
+    degraded: ['降级运行', 'amber'],
+    offline: ['离线', 'crimson'],
+  };
+
+  const AGENT_STATUS_ZH = {
+    idle: ['空闲', 'neutral'],
+    observing: ['观察中', 'cobalt'],
+    summarizing: ['汇总中', 'cobalt'],
+    analyzing: ['分析中', 'cobalt'],
+    planning: ['规划中', 'amber'],
+    running: ['执行中', 'emerald'],
+    waiting_probe: ['等待探针', 'amber'],
+    waiting_eval: ['等待评测', 'amber'],
+    waiting_evidence: ['等待证据', 'amber'],
+    blocked: ['已阻塞', 'crimson'],
+    reporting: ['回报中', 'cobalt'],
+    offline: ['离线', 'crimson'],
+    stale: ['心跳超时', 'crimson'],
+  };
+
+  const TASK_STATUS_ZH = {
+    proposed: ['待确认', 'neutral'],
+    queued: ['排队中', 'neutral'],
+    acknowledged: ['已接受', 'cobalt'],
+    running: ['执行中', 'emerald'],
+    waiting_evidence: ['等待证据', 'amber'],
+    verifying: ['验收中', 'cobalt'],
+    verified: ['已验证', 'emerald'],
+    failed: ['失败', 'crimson'],
+    blocked: ['阻塞', 'crimson'],
+    superseded: ['已替代', 'neutral'],
+    expired: ['已过期', 'neutral'],
+    cancelled: ['已取消', 'neutral'],
+  };
+
+  function normalizeCommandCenterPayload(raw) {
+    const root = raw?.data && typeof raw.data === 'object' ? raw.data : (raw || {});
+    const stateBox = root.state || root.commander || root.global_state || {};
+    const listOr = (keys) => {
+      for (const key of keys) {
+        if (Array.isArray(root[key])) return root[key];
+        if (Array.isArray(stateBox[key])) return stateBox[key];
+      }
+      return [];
+    };
+    const commanderBox = root.commander && typeof root.commander === 'object' ? root.commander : {};
+    const status = String(root.status || commanderBox.status || stateBox.status || 'observing').toLowerCase();
+    const focusOp = String(
+      root.focus_op_slug || root.focusOp || stateBox.focus_op_slug || stateBox.focusOp || ''
+    ).trim();
+    const currentDecision = String(
+      root.current_decision || root.decision || commanderBox.current_decision || commanderBox.last_report || stateBox.current_decision || stateBox.decision || ''
+    ).trim();
+    return {
+      available: true,
+      status,
+      focusOp,
+      currentDecision,
+      opSnapshot: null,
+      ops: listOr(['ops', 'op_states', 'battle', 'battle_matrix']),
+      agents: listOr(['agents', 'agent_states', 'presence']),
+      tasks: listOr(['tasks', 'active_tasks', 'work_orders']),
+      events: listOr(['events', 'recent_events', 'timeline', 'recent_reports']),
+    };
+  }
+
+  async function loadCommandCenterState() {
+    try {
+      const raw = await apiFetch('/api/v1/command-center/overview');
+      const normalized = normalizeCommandCenterPayload(raw);
+      if (hState.selectedOp) {
+        try {
+          normalized.opSnapshot = await apiFetch(
+            `/api/v1/command-center/ops/${encodeURIComponent(hState.selectedOp)}`
+          );
+        } catch (_err) {
+          // The focused-op endpoint may be deployed after the overview endpoint.
+          // Keep the global snapshot visible while it is unavailable.
+          normalized.opSnapshot = null;
+        }
+      }
+      // Older or partial endpoints may return only a summary. Fill missing slices
+      // through read-only endpoints without making the commander tab unusable.
+      const fallbackEndpoints = [
+        ['agents', '/api/v1/command-center/agents'],
+        ['tasks', '/api/v1/command-center/tasks'],
+        ['events', '/api/v1/command-center/events?limit=12'],
+      ];
+      const missing = fallbackEndpoints.filter(([field]) => normalized[field].length === 0);
+      const fallbackResults = await Promise.all(missing.map(async ([field, path]) => {
+        try {
+          const part = await apiFetch(path);
+          const source = part?.items || part?.[field] || part?.events || part?.tasks || part?.agents;
+          return [field, Array.isArray(source) ? source : []];
+        } catch (_err) {
+          // The command-center module is an additive feature. Keep legacy UI alive
+          // while its server endpoints are being rolled out.
+          return [field, []];
+        }
+      }));
+      for (const [field, source] of fallbackResults) normalized[field] = source;
+      hState.commandCenter = normalized;
+    } catch (_err) {
+      hState.commandCenter = {
+        ...hState.commandCenter,
+        available: false,
+        opSnapshot: null,
+        ops: [],
+        agents: [],
+        tasks: [],
+        events: [],
+      };
+    }
+    renderCommandCenter();
+  }
+
+  function ccStatusMeta(status) {
+    return COMMAND_CENTER_STATUS_ZH[String(status || '').toLowerCase()] || ['观察中', 'cobalt'];
+  }
+
+  function agentStatusMeta(status) {
+    return AGENT_STATUS_ZH[String(status || '').toLowerCase()] || ['工作中', 'cobalt'];
+  }
+
+  function taskStatusMeta(status) {
+    return TASK_STATUS_ZH[String(status || '').toLowerCase()] || ['处理中', 'cobalt'];
+  }
+
+  function ccOpRecord(slug) {
+    const found = (hState.commandCenter.ops || []).find(
+      (item) => String(item.op_slug || item.opSlug || item.slug || '') === slug
+    );
+    const focused = hState.commandCenter.opSnapshot;
+    const focusedSlug = String(focused?.op_slug || focused?.opSlug || focused?.slug || '');
+    const focusedState = focusedSlug === slug && focused?.state && typeof focused.state === 'object'
+      ? focused.state
+      : {};
+    const legacy = (state.ops || []).find((item) => String(item.op_slug || '') === slug) || {};
+    return { ...legacy, ...(found || {}), ...focusedState, ...(focusedSlug === slug ? focused : {}) };
+  }
+
+  function ccOpStatus(record) {
+    const raw = String(record.status || record.state || record.phase || '').toLowerCase();
+    if (raw === 'running' || raw === 'active' || raw === 'executing') return 'running';
+    if (raw === 'blocked' || raw === 'halted') return 'blocked';
+    if (raw === 'waiting' || raw === 'waiting_evidence') return 'waiting_evidence';
+    if (raw === 'paused') return 'cancelled';
+    return 'observing';
+  }
+
+  function renderCommandCenter() {
+    const cc = hState.commandCenter || {};
+    const [statusLabel, statusVariant] = ccStatusMeta(cc.status);
+    const statusPill = byId('cc-status-pill');
+    if (statusPill) {
+      statusPill.textContent = cc.available ? statusLabel : '状态接口未接入';
+      statusPill.className = `badge ${cc.available ? `badge-${statusVariant}` : 'badge-neutral'}`;
+    }
+    const focusOp = hState.selectedOp || cc.focusOp;
+    const focusEl = byId('cc-focus-op');
+    if (focusEl) focusEl.textContent = focusOp || '全局 10 题';
+    const decisionEl = byId('cc-current-decision');
+    const focusedDecision = hState.selectedOp && cc.opSnapshot?.reports?.[0]?.summary;
+    if (decisionEl) decisionEl.textContent = focusedDecision || cc.currentDecision || (cc.available ? '当前没有新的战略决策' : '等待总指挥状态接口');
+
+    const focusedAgents = hState.selectedOp && Array.isArray(cc.opSnapshot?.agents)
+      ? cc.opSnapshot.agents
+      : (cc.agents || []).filter((agent) => !hState.selectedOp || String(agent.op_slug || agent.opSlug || '') === hState.selectedOp);
+    const focusedTasks = hState.selectedOp && Array.isArray(cc.opSnapshot?.tasks)
+      ? cc.opSnapshot.tasks
+      : (cc.tasks || []).filter((task) => !hState.selectedOp || String(task.op_slug || task.opSlug || '') === hState.selectedOp);
+    const focusedEvents = hState.selectedOp && Array.isArray(cc.opSnapshot?.reports) && cc.opSnapshot.reports.length
+      ? cc.opSnapshot.reports
+      : (cc.events || []).filter((event) => !hState.selectedOp || String(event.op_slug || event.opSlug || '') === hState.selectedOp);
+    const activeAgents = focusedAgents.filter((agent) => !['idle', 'offline', 'stale'].includes(String(agent.status || '').toLowerCase()));
+    const activeTasks = focusedTasks.filter((task) => !['verified', 'failed', 'cancelled', 'expired', 'superseded'].includes(String(task.status || '').toLowerCase()));
+    const agentCountEl = byId('cc-agent-count');
+    const taskCountEl = byId('cc-task-count');
+    if (agentCountEl) agentCountEl.textContent = String(activeAgents.length);
+    if (taskCountEl) taskCountEl.textContent = String(activeTasks.length);
+    const agentSummary = byId('cc-agent-summary');
+    if (agentSummary) agentSummary.textContent = `${activeAgents.length} 个工作中 · ${focusedAgents.length} 个已登记`;
+    const taskSummary = byId('cc-battle-summary');
+    if (taskSummary) taskSummary.textContent = `${hState.selectedOp ? hState.selectedOp : `${getOpSlugs().length} 题`} · ${activeTasks.length} 个进行中`;
+    const eventSummary = byId('cc-event-summary');
+    if (eventSummary) eventSummary.textContent = `${focusedEvents.length} 条`;
+
+    const lock = byId('cc-focus-lock');
+    if (lock) lock.hidden = !hState.selectedOp;
+
+    const opGrid = byId('cc-op-grid');
+    clearChildren(opGrid);
+    const slugs = getOpSlugs();
+    if (!cc.available && slugs.length === 0) {
+      opGrid?.appendChild(makeEl('div', 'empty-state', '暂无题目状态'));
+    } else {
+      for (const slug of slugs) {
+        const record = ccOpRecord(slug);
+        const status = ccOpStatus(record);
+        const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !['verified', 'failed', 'cancelled'].includes(String(item.status || '').toLowerCase()));
+        const [label, variant] = taskStatusMeta(status);
+        const card = makeEl('button', `command-center-op-chip${hState.selectedOp === slug ? ' is-selected' : ''}`);
+        card.type = 'button';
+        card.title = `聚焦 ${slug}`;
+        card.appendChild(makeEl('span', 'command-center-op-chip-title mono', slug));
+        card.appendChild(makeBadge(label, variant));
+        const score = record.main_best_score ?? record.score ?? record.best_score;
+        const detail = task?.title || record.current_task || record.bottleneck || (score != null ? `得分 ${fmtNum(score, 2)}` : '等待状态');
+        card.appendChild(makeEl('span', 'command-center-op-chip-detail', String(detail).slice(0, 52)));
+        card.addEventListener('click', () => selectOp(slug));
+        opGrid?.appendChild(card);
+      }
+    }
+
+    const agentList = byId('cc-agent-list');
+    clearChildren(agentList);
+    if (focusedAgents.length === 0) {
+      agentList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无 Agent 状态' : '等待 Agent 状态接口'));
+    } else {
+      for (const agent of focusedAgents.slice(0, 8)) {
+        const status = String(agent.status || 'idle').toLowerCase();
+        const [label, variant] = agentStatusMeta(status);
+        const row = makeEl('div', 'command-center-agent-row');
+        const left = makeEl('div', 'command-center-agent-main');
+        left.appendChild(makeEl('span', `dot ${variant === 'emerald' ? 'dot-emerald' : variant === 'crimson' ? 'dot-crimson' : variant === 'amber' ? 'dot-amber' : 'dot-cobalt'}`));
+        left.appendChild(makeEl('strong', 'mono', String(agent.agent_id || agent.id || agent.name || 'Agent').slice(0, 34)));
+        left.appendChild(makeEl('span', 'command-center-agent-role', String(agent.role || agent.role_kind || (agent.op_slug ? '单题 Agent' : 'Agent'))));
+        row.appendChild(left);
+        const right = makeEl('div', 'command-center-agent-meta');
+        right.appendChild(makeBadge(label, variant));
+        const op = agent.op_slug || agent.opSlug;
+        if (op) right.appendChild(makeEl('span', 'mono panel-subtitle', String(op)));
+        row.appendChild(right);
+        const note = agent.last_report || agent.current_task || agent.progress_note || agent.blocked_reason;
+        if (note) row.appendChild(makeEl('div', 'command-center-agent-note', String(note).slice(0, 110)));
+        agentList?.appendChild(row);
+      }
+    }
+
+    const taskList = byId('cc-task-list');
+    clearChildren(taskList);
+    if (focusedTasks.length === 0) {
+      taskList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无任务状态' : '等待任务接口'));
+    } else {
+      for (const task of focusedTasks.slice(0, 6)) {
+        const status = String(task.status || 'proposed').toLowerCase();
+        const [label, variant] = taskStatusMeta(status);
+        const row = makeEl('div', 'command-center-task-row');
+        const head = makeEl('div', 'command-center-task-head');
+        head.appendChild(makeEl('strong', '', String(task.title || task.goal || '未命名任务').slice(0, 80)));
+        head.appendChild(makeBadge(label, variant));
+        row.appendChild(head);
+        const op = task.op_slug || task.opSlug;
+        const meta = [op, task.owner_agent_id || task.target_agent, task.updated_at || task.created_at].filter(Boolean);
+        if (meta.length) row.appendChild(makeEl('div', 'command-center-task-meta mono', meta.join(' · ')));
+        taskList?.appendChild(row);
+      }
+    }
+
+    const eventList = byId('cc-event-list');
+    clearChildren(eventList);
+    if (focusedEvents.length === 0) {
+      eventList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无结构化事件' : '等待事件接口'));
+    } else {
+      for (const event of focusedEvents.slice(0, 8)) {
+        const row = makeEl('div', 'command-center-event-row');
+        row.appendChild(makeEl('span', 'command-center-event-dot'));
+        const body = makeEl('div', 'command-center-event-body');
+        body.appendChild(makeEl('strong', '', String(event.summary || event.title || event.kind || '状态更新').slice(0, 100)));
+        const meta = [event.op_slug || event.opSlug, event.actor_name || event.actor, event.created_at || event.at].filter(Boolean);
+        if (meta.length) body.appendChild(makeEl('span', 'command-center-event-meta mono', meta.join(' · ')));
+        row.appendChild(body);
+        eventList?.appendChild(row);
+      }
+    }
   }
 
   function opArchetype(slug) {
@@ -439,6 +737,7 @@ export function initCommanderModule(ctx) {
   function selectOp(slug) {
     hState.selectedOp = slug;
     renderRail();
+    renderCommandCenter();
     renderStageHeader();
     renderStream();
     renderProbes();
@@ -448,6 +747,8 @@ export function initCommanderModule(ctx) {
     if (byId('cmd-probe-rec-op')) byId('cmd-probe-rec-op').value = targetOp;
     if (byId('cmd-dossier-op')) byId('cmd-dossier-op').value = targetOp;
     loadDossier(targetOp);
+    // Refresh the focused-op snapshot without blocking the existing workbench.
+    loadCommandCenterState();
   }
 
   function renderStageHeader() {
@@ -456,10 +757,10 @@ export function initCommanderModule(ctx) {
     if (hState.selectedOp) {
       const arch = opArchetype(hState.selectedOp);
       if (titleEl) titleEl.textContent = hState.selectedOp;
-      if (subEl) subEl.textContent = ARCHETYPE_LABEL[arch] || arch;
+      if (subEl) subEl.textContent = `${ARCHETYPE_LABEL[arch] || arch} · 当前请求仅限本题`;
     } else {
       if (titleEl) titleEl.textContent = '全局指挥线程 · 10 题总览';
-      if (subEl) subEl.textContent = '从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案';
+      if (subEl) subEl.textContent = '从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案。全局模式允许比较题目，但不会自动改派你的任务';
     }
   }
 
@@ -1423,6 +1724,9 @@ export function initCommanderModule(ctx) {
         apiFetch('/api/v1/commander/overview'),
         apiFetch('/api/v1/probes'),
       ]);
+      // Command-center status is additive. A missing endpoint must not prevent
+      // the legacy commander and probe ledger from loading.
+      await loadCommandCenterState();
       hState.providers = overview.providers || [];
       hState.profiles = overview.profiles || [];
       hState.templates = overview.templates || [];
@@ -1442,6 +1746,7 @@ export function initCommanderModule(ctx) {
       }
 
       renderTopBar();
+      renderCommandCenter();
       renderRail();
       renderStageHeader();
       renderStream();
@@ -1491,6 +1796,7 @@ export function initCommanderModule(ctx) {
   });
 
   byId('btn-refresh-commander')?.addEventListener('click', () => loadCommanderTab());
+  byId('cc-clear-focus')?.addEventListener('click', () => selectOp(''));
   byId('btn-harness-open-settings')?.addEventListener('click', () => setStageTab('settings'));
   byId('btn-insp-open-settings')?.addEventListener('click', () => setStageTab('settings'));
 
@@ -1884,5 +2190,15 @@ export function initCommanderModule(ctx) {
   });
 
   setComposerMode('call');
+  // Keep the observability strip fresh even when no SSE event is emitted. This
+  // only reloads command-center state and leaves the slower legacy workbench
+  // queries untouched.
+  hState.commandCenterRefreshTimer = window.setInterval(() => {
+    if (state.activeTab !== 'commander' || hState.commandCenterRefreshInFlight) return;
+    hState.commandCenterRefreshInFlight = true;
+    loadCommandCenterState().finally(() => {
+      hState.commandCenterRefreshInFlight = false;
+    });
+  }, 15000);
   return { loadCommanderTab };
 }
