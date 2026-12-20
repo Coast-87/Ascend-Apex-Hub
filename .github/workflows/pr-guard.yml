@@ -1,0 +1,93 @@
+name: PR Guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  check-conventions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check cache-busting versions and high-risk paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          base = os.environ["BASE_SHA"]
+          head = os.environ["HEAD_SHA"]
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", f"{base}...{head}"], text=True
+          ).splitlines()
+          changed_set = set(changed)
+
+          high_risk_prefixes = (
+              "migrations/",
+              "app/governance/",
+              "app/publisher/",
+              ".github/workflows/",
+          )
+          high_risk_files = {
+              "app/auth.py",
+              "app/db.py",
+              "app/models.py",
+              "app/platform/models.py",
+              "AGENTS.md",
+              "SECURITY.md",
+              ".github/CODEOWNERS",
+          }
+          hit_risk = sorted(
+              p for p in changed if p in high_risk_files or p.startswith(high_risk_prefixes)
+          )
+
+          warnings = []
+          asset_changes = sorted(
+              p for p in changed if re.match(r"^app/web/assets/.+\.(js|css)$", p)
+          )
+          if asset_changes:
+              diff_index = subprocess.check_output(
+                  ["git", "diff", f"{base}...{head}", "--", "app/web/index.html"], text=True
+              )
+              diff_platform = subprocess.check_output(
+                  ["git", "diff", f"{base}...{head}", "--", "app/web/assets/platform.js"],
+                  text=True,
+              )
+              bumped_v = bool(re.search(r"^\+.*\?v=\d+", diff_index + "\n" + diff_platform, re.M))
+              if not bumped_v:
+                  msg = (
+                      "检测到前端静态资源改动，但未在 `app/web/index.html` 或 "
+                      "`app/web/assets/platform.js` 中发现递增 `?v=` 查询版本号："
+                      + ", ".join(asset_changes)
+                  )
+                  warnings.append(msg)
+                  print(f"::warning::{msg}")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("### PR Guard 检查结果\n\n")
+                  if hit_risk:
+                      fh.write("#### 高风险路径（需 CODEOWNER 人工审查）\n")
+                      for p in hit_risk:
+                          fh.write(f"- `{p}`\n")
+                      fh.write("\n")
+                  if warnings:
+                      fh.write("#### 规范提醒\n")
+                      for w in warnings:
+                          fh.write(f"- {w}\n")
+                      fh.write("\n")
+                  if not hit_risk and not warnings:
+                      fh.write("未命中高风险路径，前端资源版本号检查通过。\n")
+          if warnings:
+              sys.exit(0)
+          PY

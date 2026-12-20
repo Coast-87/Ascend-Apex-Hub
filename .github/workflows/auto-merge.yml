@@ -1,0 +1,48 @@
+name: Auto-Merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable-auto-merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        if: github.actor == 'dependabot[bot]'
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable squash auto-merge for eligible PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_ACTOR: ${{ github.actor }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          HAS_AUTOMERGE_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'automerge') }}
+          HAS_BLOCKING_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'needs-review') || contains(github.event.pull_request.labels.*.name, 'security') || contains(github.event.pull_request.labels.*.name, 'area:db-migration') }}
+        run: |
+          if [[ "$PR_ACTOR" == "dependabot[bot]" ]]; then
+            if [[ "$UPDATE_TYPE" == "version-update:semver-patch" || "$UPDATE_TYPE" == "version-update:semver-minor" ]]; then
+              gh pr merge --auto --squash "$PR_NUMBER"
+            else
+              echo "Skipping auto-merge for Dependabot update type: ${UPDATE_TYPE:-unknown}"
+            fi
+          elif [[ "$SAME_REPO" == "true" && "$HAS_AUTOMERGE_LABEL" == "true" && "$HAS_BLOCKING_LABEL" != "true" ]]; then
+            CHANGED=$(gh pr diff --name-only "$PR_NUMBER")
+            if printf '%s\n' "$CHANGED" | grep -Eq '^(migrations/|app/governance/|app/publisher/|\.github/workflows/|app/auth\.py$|app/db\.py$|app/models\.py$|app/platform/models\.py$|AGENTS\.md$|SECURITY\.md$|\.github/CODEOWNERS$)'; then
+              echo "Skipping auto-merge for PR #$PR_NUMBER because it touches high-risk paths."
+            else
+              gh pr merge --auto --squash "$PR_NUMBER"
+            fi
+          else
+            echo "PR #$PR_NUMBER does not match auto-merge criteria."
+          fi
