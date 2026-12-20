@@ -14,8 +14,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
-  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=6">
-  <script type="module" src="/manage/assets/platform.js?v=29"></script>
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=11">
+  <script type="module" src="/manage/assets/platform.js?v=34"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -792,178 +792,231 @@
         </div>
       </section>
 
-      <!-- Tab 4: 总指挥与探针 (Codex Harness 3-Pane Command Center) -->
+      <!-- Tab 4: 总指挥与探针 (Chat-First Apple Pro V2 Redesign) -->
       <section class="tab-panel" id="panel-commander" role="tabpanel" aria-labelledby="tab-btn-commander" hidden>
-        <div class="harness-shell">
-          <!-- Top Harness Status Bar -->
-          <div class="harness-topbar">
+        <div class="harness-shell cc-shell-v2">
+          <!-- Single-row Clean Top Bar -->
+          <div class="harness-topbar cc-topbar-v2">
             <div class="harness-status-group">
               <span class="dot dot-amber" id="harness-status-dot" aria-hidden="true"></span>
               <span class="harness-status-text" id="harness-status-text">总指挥初始化中...</span>
               <span class="badge badge-amber" id="harness-mode-pill">分级自动</span>
+              <span class="badge badge-neutral" id="cc-status-pill">加载中</span>
             </div>
+
+            <div class="harness-tabs harness-top-tabs" role="tablist" aria-label="总指挥视图">
+              <button class="harness-tab is-active" role="tab" aria-selected="true" data-stage-tab="stream" type="button">对话</button>
+              <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="ops" type="button">任务与督战</button>
+              <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="probes" type="button">探针</button>
+              <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="dossier" type="button">档案</button>
+              <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="settings" type="button">设置</button>
+            </div>
+
             <div class="harness-bar-actions">
-              <span class="badge badge-neutral mono num" id="harness-kpi-pending">待审 0</span>
-              <span class="badge badge-neutral mono num" id="harness-kpi-active">生效指令 0</span>
-              <span class="badge badge-neutral mono num" id="harness-kpi-facts">探针事实 0</span>
-              <button class="btn btn-ghost btn-xs" id="btn-cmd-scan-tickets" type="button">扫描异常</button>
-              <button class="btn btn-ghost btn-xs" id="btn-harness-open-settings" type="button">模型与模板</button>
+              <span class="badge badge-amber mono num" id="harness-kpi-pending" hidden>待审 0</span>
+              <button class="btn btn-primary btn-xs" id="btn-cc-open-create-task" type="button" hidden>+ 新建任务</button>
               <button class="btn btn-ghost btn-xs" id="btn-refresh-commander" type="button">刷新</button>
             </div>
           </div>
 
-          <!-- Command Center observability strip. This is intentionally separate from
-               the historical ticket stream so operators can see live work state at a glance. -->
-          <section class="command-center-observability" aria-label="总指挥工作状态">
-            <div class="command-center-status-card">
-              <div class="command-center-card-head">
-                <div>
-                  <div class="command-center-eyebrow">COMMAND CENTER · LIVE</div>
-                  <h2 class="command-center-card-title">总指挥督战状态</h2>
-                </div>
-                <span class="badge badge-amber" id="cc-status-pill">加载中</span>
-              </div>
-              <div class="command-center-status-grid">
-                <div class="command-center-stat">
-                  <span class="command-center-stat-label">当前焦点</span>
-                  <strong class="mono" id="cc-focus-op">全局 10 题</strong>
-                </div>
-                <div class="command-center-stat">
-                  <span class="command-center-stat-label">当前决策</span>
-                  <strong id="cc-current-decision">正在读取战局</strong>
-                </div>
-                <div class="command-center-stat">
-                  <span class="command-center-stat-label">活跃 Agent</span>
-                  <strong class="mono num" id="cc-agent-count">0</strong>
-                </div>
-                <div class="command-center-stat">
-                  <span class="command-center-stat-label">进行中任务</span>
-                  <strong class="mono num" id="cc-task-count">0</strong>
-                </div>
-              </div>
-              <div class="command-center-lock-row" id="cc-focus-lock" hidden>
-                <span class="dot dot-cobalt" aria-hidden="true"></span>
-                <span>单题焦点已锁定，当前请求只允许在本题范围内执行</span>
-                <button class="btn btn-ghost btn-xs" id="cc-clear-focus" type="button">解除锁定</button>
-              </div>
-              <div class="command-center-warn-row" id="cc-context-warning" hidden></div>
-              <div class="command-center-meta mono" id="cc-snapshot-meta" hidden></div>
-            </div>
+          <div class="command-center-warn-row cc-top-warn" id="cc-context-warning" hidden></div>
 
-            <div class="command-center-mini-card">
-              <div class="command-center-card-head">
-                <h3 class="command-center-card-title">Agent 与任务</h3>
-                <div class="command-center-head-actions">
-                  <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
-                  <button class="btn btn-primary btn-xs" id="btn-cc-open-create-task" type="button" hidden>+ 新建任务</button>
-                </div>
-              </div>
-              <div class="command-center-agent-list" id="cc-agent-list">
-                <div class="empty-state">正在读取 Agent 状态...</div>
-              </div>
-              <div class="command-center-task-list" id="cc-task-list">
-                <div class="empty-state">暂无任务状态</div>
-              </div>
-            </div>
-
-            <div class="command-center-mini-card command-center-events-card">
-              <div class="command-center-card-head">
-                <h3 class="command-center-card-title">最近事件</h3>
-                <span class="panel-subtitle mono" id="cc-event-summary">0 条</span>
-              </div>
-              <div class="command-center-event-list" id="cc-event-list">
-                <div class="empty-state">暂无结构化事件</div>
-              </div>
-            </div>
-          </section>
-
-          <details class="command-center-battle-details" id="cc-battle-details">
-            <summary class="command-center-battle-summary">
-              <span class="command-center-battle-title">10 题战局总览</span>
-              <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
-            </summary>
-            <div class="command-center-op-grid" id="cc-op-grid">
-              <div class="empty-state">正在读取题目状态...</div>
-            </div>
-          </details>
-
-          <!-- 3-Pane Workbench Grid -->
-          <div class="harness-grid">
-            <!-- Pane 1: Left Operator Thread Rail -->
-            <aside class="harness-rail" aria-label="算子线程导航">
+          <!-- 2-Pane Chat-First Grid (switches to full-width 1-pane on ops/probes/settings) -->
+          <div class="harness-grid cc-grid-v2" id="harness-main-grid">
+            <!-- Slim Left Operator Thread Rail -->
+            <aside class="harness-rail cc-rail-v2" id="harness-rail" aria-label="算子线程导航">
               <div class="harness-rail-search-wrap">
                 <input class="form-input form-input-sm mono" id="harness-rail-search" type="search" placeholder="筛选题目 01-10...">
               </div>
               <div class="harness-rail-list" id="harness-rail-list"></div>
             </aside>
 
-            <!-- Pane 2: Center Main Stage -->
-            <div class="harness-stage">
-              <div class="harness-stage-head">
+            <!-- Main Stage -->
+            <div class="harness-stage cc-stage-v2">
+              <div class="harness-stage-head cc-stage-head-v2">
                 <div class="harness-stage-title-wrap">
-                  <h2 class="harness-stage-title mono" id="harness-stage-title">全局指挥线程 · 10 题总览</h2>
-                  <div class="panel-subtitle" id="harness-stage-sub">从左侧任选一道算子，即可聚焦该题指挥流、探针事实与单题档案</div>
+                  <div class="cc-stage-title-line">
+                    <h2 class="harness-stage-title mono" id="harness-stage-title">全局总指挥</h2>
+                    <span class="badge badge-cobalt mono" id="cc-focus-op">全局 10 题</span>
+                    <span class="command-center-meta mono" id="cc-snapshot-meta" hidden></span>
+                  </div>
+                  <div class="panel-subtitle" id="harness-stage-sub">直接提问当前战队状况，或从左侧选择单题聚焦诊断</div>
                 </div>
-                <div class="harness-tabs" role="tablist" aria-label="工作台视图">
-                  <button class="harness-tab is-active" role="tab" aria-selected="true" data-stage-tab="stream" type="button">指挥流</button>
-                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="probes" type="button">探针账本</button>
-                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="dossier" type="button">战术档案</button>
-                  <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="settings" type="button">模型与模板</button>
+                <div class="cc-stage-head-actions">
+                  <div class="command-center-lock-pill" id="cc-focus-lock" hidden>
+                    <span class="dot dot-cobalt" aria-hidden="true"></span>
+                    <span class="mono" id="cc-focus-lock-label">已锁定单题</span>
+                    <button class="btn btn-ghost btn-xs" id="cc-clear-focus" type="button">返回全局</button>
+                  </div>
                 </div>
               </div>
 
-              <!-- Stage View 1: Live Command & Approval Stream + Bottom Composer -->
-              <div class="harness-stage-pane harness-stream-layout" id="harness-pane-stream">
-                <div class="harness-stream-scroll">
+              <!-- View 1: Pure Chat Stream + Minimal Sticky Composer -->
+              <div class="harness-stage-pane harness-stream-layout cc-chat-pane" id="harness-pane-stream">
+                <div class="harness-stream-scroll cc-chat-scroll">
                   <div class="harness-approval-gates" id="harness-approval-gates" hidden></div>
-                  <div class="harness-stream-list" id="harness-thread-stream"></div>
+                  <div class="cc-chat-list" id="harness-thread-stream"></div>
                 </div>
 
-                <!-- Sticky Bottom Command Composer (Codex Harness style) -->
-                <form class="harness-composer" id="harness-composer">
-                  <div class="harness-composer-bar">
-                    <div class="harness-composer-modes" role="group" aria-label="发送模式">
-                      <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">呼叫 AI 总指挥</button>
-                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">请求下发指令</button>
-                      <button class="harness-mode-btn" data-composer-mode="fact" type="button">沉淀探针事实</button>
+                <div class="cc-composer-dock">
+                  <form class="harness-composer cc-claude-composer" id="harness-composer">
+                    <div class="harness-comp-extra" id="harness-comp-dir-opts" hidden>
+                      <select class="form-select form-input-sm" id="harness-comp-dir-kind" aria-label="指令类型">
+                        <option value="REDIRECT">切方向任务卡 (REDIRECT)</option>
+                        <option value="BAN_HYPOTHESIS">拉黑死胡同 (BAN_HYPOTHESIS)</option>
+                        <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
+                        <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
+                      </select>
+                      <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
                     </div>
-                    <select class="form-select form-input-sm mono harness-comp-op" id="harness-composer-op" aria-label="目标题目"></select>
-                  </div>
-                  <div class="harness-quick-chips" role="group" aria-label="快捷指令建议">
-                    <button class="harness-qchip" type="button" data-qprompt="请诊断本题当前核心性能瓶颈与下一步单变量实验建议。">诊断瓶颈</button>
-                    <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换优化方向或强制换班。">评估换方向</button>
-                    <button class="harness-qchip" type="button" data-qprompt="请核对本题已共享探针事实，给出最省配额的下一发二分探针签名。">精准探针</button>
-                  </div>
 
-                  <div class="harness-comp-extra" id="harness-comp-dir-opts" hidden>
-                    <select class="form-select form-input-sm" id="harness-comp-dir-kind" aria-label="指令类型">
-                      <option value="REDIRECT">切方向任务卡 (REDIRECT)</option>
-                      <option value="BAN_HYPOTHESIS">拉黑死胡同 (BAN_HYPOTHESIS)</option>
-                      <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
-                      <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
-                    </select>
-                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
-                  </div>
+                    <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
+                      <select class="form-select form-input-sm" id="harness-comp-fact-cat" aria-label="探针分类">
+                        <option value="hidden_score">隐藏分摸底</option>
+                        <option value="shape_bisect">二分探形状</option>
+                        <option value="cold_scalar">冷热标量差</option>
+                        <option value="node_noise">节点噪声基线</option>
+                        <option value="ab_verify">平台 A/B 对照</option>
+                      </select>
+                      <input class="form-input form-input-sm mono" id="harness-comp-fact-sig" type="text" placeholder="目标防重签名（如 dim=T:256+）">
+                    </div>
 
-                  <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
-                    <select class="form-select form-input-sm" id="harness-comp-fact-cat" aria-label="探针分类">
-                      <option value="hidden_score">隐藏分摸底</option>
-                      <option value="shape_bisect">二分探形状</option>
-                      <option value="cold_scalar">冷热标量差</option>
-                      <option value="node_noise">节点噪声基线</option>
-                      <option value="ab_verify">平台 A/B 对照</option>
-                    </select>
-                    <input class="form-input form-input-sm mono" id="harness-comp-fact-sig" type="text" placeholder="目标防重签名（如 dim=T:256+）">
-                  </div>
+                    <textarea class="cc-claude-textarea" id="harness-comp-text" rows="2" placeholder="向总指挥提问，例如：现在战队状况怎么样？"></textarea>
 
-                  <div class="harness-composer-input-row">
-                    <textarea class="form-textarea harness-comp-textarea" id="harness-comp-text" rows="2" placeholder="输入给总指挥的补充聚焦问题（⌘+Enter 发送）..."></textarea>
-                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">发送问题</button>
+                    <div class="cc-claude-toolbar">
+                      <div class="cc-claude-tools-left">
+                        <div class="harness-composer-modes cc-claude-modes" role="group" aria-label="发送模式">
+                          <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">问答</button>
+                          <button class="harness-mode-btn" data-composer-mode="directive" type="button">指令</button>
+                          <button class="harness-mode-btn" data-composer-mode="fact" type="button">事实</button>
+                        </div>
+                        <select class="form-select form-input-sm mono cc-claude-op-select" id="harness-composer-op" aria-label="目标题目"></select>
+                      </div>
+                      <div class="cc-claude-tools-right">
+                        <span class="cc-claude-hint">Enter 发送 · Shift+Enter 换行</span>
+                        <button class="cc-claude-send-btn" id="harness-comp-send" type="submit" aria-label="发送" title="发送 (Enter)">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 19V5"/>
+                            <path d="m5 12 7-7 7 7"/>
+                          </svg>
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                  <div class="cc-composer-chips" id="cc-composer-chips" role="group" aria-label="快捷提问">
+                    <button class="harness-qchip" type="button" data-qprompt="现在战队状况怎么样？NPU 算力与提测队列有没有堵住？">现在战队状况</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请诊断当前最值得投入的瓶颈题与下一步单变量实验建议。">诊断瓶颈</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换方向。">评估换方向</button>
                   </div>
-                </form>
+                </div>
               </div>
 
-              <!-- Stage View 2: Unified Probe Ledger -->
+              <!-- View 2: Dedicated Ops & Tasks Control Room -->
+              <div class="harness-stage-pane harness-scroll-pane cc-ops-pane" id="harness-pane-ops" hidden>
+                <section class="command-center-observability cc-ops-top" aria-label="总指挥督战总览">
+                  <div class="command-center-status-card">
+                    <div class="command-center-card-head">
+                      <div>
+                        <div class="command-center-eyebrow">COMMAND CENTER · LIVE</div>
+                        <h3 class="command-center-card-title">当前决策与态势</h3>
+                      </div>
+                      <span class="badge badge-emerald" id="harness-insp-handoff">运行正常</span>
+                    </div>
+                    <div class="command-center-status-grid">
+                      <div class="command-center-stat">
+                        <span class="command-center-stat-label">活跃 Agent</span>
+                        <strong class="mono num" id="cc-agent-count">0</strong>
+                      </div>
+                      <div class="command-center-stat">
+                        <span class="command-center-stat-label">进行中任务</span>
+                        <strong class="mono num" id="cc-task-count">0</strong>
+                      </div>
+                      <div class="command-center-stat cc-stat-wide">
+                        <span class="command-center-stat-label">最新战略决策</span>
+                        <strong id="cc-current-decision">正在读取战局</strong>
+                      </div>
+                    </div>
+                    <div class="cc-infra-pulse" id="cc-infra-pulse">
+                      <div class="cc-infra-block">
+                        <div class="cc-infra-head">
+                          <span>NPU 算力刀片阵列</span>
+                          <div class="cc-infra-head-right">
+                            <span class="mono num" id="cc-infra-npu-val">--</span>
+                            <button class="cc-infra-link" id="btn-cc-jump-compute" type="button">算力详情 →</button>
+                          </div>
+                        </div>
+                        <div class="cc-infra-blades" id="cc-infra-blades" aria-label="NPU 节点状态阵列"></div>
+                      </div>
+                      <div class="cc-infra-pills">
+                        <span class="cc-infra-pill"><span class="dot dot-emerald" aria-hidden="true"></span><span id="cc-infra-judge-val">Judge --</span></span>
+                        <span class="cc-infra-pill"><span class="dot dot-cobalt" aria-hidden="true"></span><span id="cc-infra-eval-val">评测队列 --</span></span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="command-center-mini-card">
+                    <div class="command-center-card-head">
+                      <h3 class="command-center-card-title">Agent 与任务队列</h3>
+                      <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
+                    </div>
+                    <div class="cc-sub-label">在线 Agent</div>
+                    <div class="command-center-agent-list" id="cc-agent-list">
+                      <div class="empty-state">正在读取 Agent 状态...</div>
+                    </div>
+                    <div class="cc-sub-label cc-sub-label-gap">任务队列与审批</div>
+                    <div class="command-center-task-list" id="cc-task-list">
+                      <div class="empty-state">暂无任务状态</div>
+                    </div>
+                  </div>
+
+                  <div class="command-center-mini-card command-center-events-card">
+                    <div class="command-center-card-head">
+                      <h3 class="command-center-card-title">最近结构化事件</h3>
+                      <span class="panel-subtitle mono" id="cc-event-summary">0 条</span>
+                    </div>
+                    <div class="command-center-event-list" id="cc-event-list">
+                      <div class="empty-state">暂无结构化事件</div>
+                    </div>
+                  </div>
+                </section>
+
+                <div class="command-center-mini-card cc-ops-matrix-card">
+                  <div class="command-center-card-head">
+                    <h3 class="command-center-card-title">算子作战入口 <span class="panel-subtitle">（点击卡片直接进入该题对话）</span></h3>
+                    <span class="panel-subtitle mono" id="cc-battle-summary">等待同步</span>
+                  </div>
+                  <div class="command-center-op-grid cc-op-grid-wide" id="cc-op-grid">
+                    <div class="empty-state">正在读取题目状态...</div>
+                  </div>
+                </div>
+
+                <div class="cc-ops-bottom-grid">
+                  <div class="command-center-mini-card">
+                    <div class="command-center-card-head">
+                      <h3 class="command-center-card-title">MCP 实时注入上下文</h3>
+                    </div>
+                    <div class="harness-insp-sub">生效强制指令</div>
+                    <div class="harness-insp-list" id="harness-insp-dirs"></div>
+                    <div class="harness-insp-sub">已共享探针事实</div>
+                    <div class="harness-insp-list" id="harness-insp-facts"></div>
+                    <div class="harness-insp-sub">踩坑墓地（禁止重踩）</div>
+                    <div class="harness-insp-list" id="harness-insp-deadends"></div>
+                  </div>
+
+                  <details class="command-center-mini-card harness-legacy-details" id="cc-legacy-details">
+                    <summary class="cc-legacy-summary">
+                      <span class="command-center-card-title">历史督察工单与旧指令</span>
+                      <div class="command-center-head-actions">
+                        <span class="panel-subtitle mono" id="cc-legacy-count">0 条</span>
+                        <button class="btn btn-ghost btn-xs" id="btn-cmd-scan-tickets" type="button">扫描异常</button>
+                      </div>
+                    </summary>
+                    <div class="harness-stream-list cc-legacy-list" id="harness-legacy-stream"></div>
+                  </details>
+                </div>
+              </div>
+
+              <!-- View 3: Unified Probe Ledger -->
               <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-probes" hidden>
                 <div class="harness-strip-bar">
                   <span>全队探针防重共享：<strong>不设次数上限</strong>，相同目标签名自动复用历史结论或合并等待。</span>
@@ -1029,8 +1082,8 @@
                   <span class="badge badge-neutral" id="cmd-dossier-readonly-hint" hidden>只读视图</span>
                 </div>
                 <form class="cmd-stack-form harness-doc-form" id="cmd-dossier-form">
-                  <div class="cmd-row-2">
-                    <label class="cmd-mini-field"><span>目标题目</span><select class="form-select form-input-sm mono" id="cmd-dossier-op"></select></label>
+                  <div class="cmd-row-2 cc-dossier-top-row">
+                    <label class="cmd-mini-field cc-dossier-op-field"><span>目标题目</span><select class="form-select form-input-sm mono" id="cmd-dossier-op"></select></label>
                     <label class="cmd-mini-field"><span>昇腾 910B 瓶颈家族</span><select class="form-select form-input-sm" id="cmd-dossier-arch"></select></label>
                   </div>
                   <label class="cmd-mini-field"><span>本题硬约束（不可破坏的语义/同步红线）</span><textarea class="form-textarea" id="cmd-dossier-constraints" rows="3"></textarea></label>
@@ -1043,8 +1096,21 @@
                 </form>
               </div>
 
-              <!-- Stage View 4: Server-side LLM Providers, Context & Preset Templates -->
+              <!-- View 5: Server-side LLM Providers, Context & Preset Templates -->
               <div class="harness-stage-pane harness-scroll-pane" id="harness-pane-settings" hidden>
+                <div class="harness-insp-section harness-insp-titanium harness-quota-banner">
+                  <div class="harness-insp-head">
+                    <span class="insp-tit-title">今日总指挥调用额度与上下文</span>
+                  </div>
+                  <div class="health-meter-row">
+                    <div class="health-meter-head">
+                      <span>今日 LLM 调用</span>
+                      <span class="mono num" id="harness-insp-quota-val">0 / 40 次</span>
+                    </div>
+                    <progress class="health-progress is-ok" id="harness-insp-quota-bar" max="100" value="0"></progress>
+                  </div>
+                  <div class="panel-subtitle mono insp-tit-sub" id="harness-insp-ctx-val">输入 8192 tok · 输出 2048 tok · 最近 8 次实验</div>
+                </div>
                 <div class="harness-subtabs-bar" role="tablist" aria-label="配置子视图">
                   <button class="harness-tab is-active" role="tab" aria-selected="true" data-settings-tab="providers" type="button">模型接口 API</button>
                   <button class="harness-tab" role="tab" aria-selected="false" data-settings-tab="profiles" type="button">上下文与触发策略</button>
@@ -1178,50 +1244,6 @@
                 </div>
               </div>
             </div>
-
-            <!-- Pane 3: Right Context & Telemetry Inspector -->
-            <aside class="harness-inspector" aria-label="实时上下文检查器">
-              <div class="harness-insp-section harness-insp-titanium">
-                <div class="harness-insp-head">
-                  <span class="insp-tit-title">6.3Astra · 流式在线</span>
-                  <button class="btn btn-ghost btn-xs insp-tit-btn" id="btn-insp-open-settings" type="button">配置</button>
-                </div>
-                <div class="ai-waveform ai-waveform-dark" aria-hidden="true">
-                  <span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-                </div>
-                <div class="health-meter-row">
-                  <div class="health-meter-head">
-                    <span>今日 LLM 调用</span>
-                    <span class="mono num" id="harness-insp-quota-val">0 / 40 次</span>
-                  </div>
-                  <progress class="health-progress is-ok" id="harness-insp-quota-bar" max="100" value="0"></progress>
-                </div>
-                <div class="panel-subtitle mono insp-tit-sub" id="harness-insp-ctx-val">输入 8192 tok · 输出 2048 tok · 最近 8 次实验</div>
-              </div>
-
-              <div class="harness-insp-section">
-                <div class="harness-insp-head">
-                  <span>MCP 实时注入状态</span>
-                  <span class="badge badge-emerald" id="harness-insp-handoff">运行正常</span>
-                </div>
-                <div class="harness-insp-sub">生效强制指令</div>
-                <div class="harness-insp-list" id="harness-insp-dirs"></div>
-              </div>
-
-              <div class="harness-insp-section">
-                <div class="harness-insp-head">
-                  <span>已共享探针事实</span>
-                </div>
-                <div class="harness-insp-list" id="harness-insp-facts"></div>
-              </div>
-
-              <div class="harness-insp-section">
-                <div class="harness-insp-head">
-                  <span>踩坑墓地（禁止重踩）</span>
-                </div>
-                <div class="harness-insp-list" id="harness-insp-deadends"></div>
-              </div>
-            </aside>
           </div>
         </div>
       </section>

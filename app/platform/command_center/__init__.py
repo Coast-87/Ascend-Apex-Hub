@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -31,6 +31,8 @@ from app.platform.models import (
     EvalJob,
     ExperimentRun,
     JudgeSubmission,
+    JudgeSubmitter,
+    NpuNode,
     OpBucket,
     OpConfig,
     OpState,
@@ -1290,6 +1292,60 @@ def get_global_snapshot(session: Session, space_id: UUID) -> dict[str, Any]:
     release_seq, invalidation_epoch, release_available = _release_metadata(
         session, space_id
     )
+    team_infra: dict[str, int] = {
+        "npu_total": 0,
+        "npu_online": 0,
+        "npu_busy": 0,
+        "eval_queue_depth": 0,
+        "judge_submitters_online": 0,
+        "judge_queue_depth": 0,
+    }
+    try:
+        npu_rows = session.execute(
+            select(NpuNode.status, func.count())
+            .where(NpuNode.space_id == space_id)
+            .group_by(NpuNode.status)
+        ).all()
+        for status_val, cnt in npu_rows:
+            st = str(status_val or "").lower()
+            n = int(cnt or 0)
+            team_infra["npu_total"] += n
+            if st in {"online", "busy"}:
+                team_infra["npu_online"] += n
+            if st == "busy":
+                team_infra["npu_busy"] += n
+        team_infra["eval_queue_depth"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(EvalJob)
+                .where(EvalJob.space_id == space_id, EvalJob.status == "queued")
+            )
+            or 0
+        )
+        team_infra["judge_submitters_online"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(JudgeSubmitter)
+                .where(
+                    JudgeSubmitter.space_id == space_id,
+                    JudgeSubmitter.status == "online",
+                )
+            )
+            or 0
+        )
+        team_infra["judge_queue_depth"] = int(
+            session.scalar(
+                select(func.count())
+                .select_from(JudgeSubmission)
+                .where(
+                    JudgeSubmission.space_id == space_id,
+                    JudgeSubmission.queue_status == "queued",
+                )
+            )
+            or 0
+        )
+    except Exception:
+        pass
     payload = {
         "status": commander["status"],
         "current_decision": decision,
@@ -1322,6 +1378,7 @@ def get_global_snapshot(session: Session, space_id: UUID) -> dict[str, Any]:
         "agents": agents,
         "recent_reports": [_serialize_report(r) for r in latest_reports],
         "events": list_events(session, space_id, limit=12),
+        "team_infra": team_infra,
         "release_seq": release_seq,
         "invalidation_epoch": invalidation_epoch,
         "context_complete": bool(states) and release_available,
@@ -1457,7 +1514,6 @@ def build_context(
             "scope_policy": "STRICT_OP",
             "allow_cross_op_tasks": False,
             **snap,
-            "snapshot": snap,
         }
     snap = get_global_snapshot(session, space_id)
     snap["recent_reports"] = list(snap.get("recent_reports") or [])[
@@ -1470,7 +1526,6 @@ def build_context(
         "scope_policy": "GLOBAL",
         "allow_cross_op_tasks": True,
         **snap,
-        "snapshot": snap,
     }
 
 
