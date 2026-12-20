@@ -1,5 +1,5 @@
 /* Ascend Apex Platform — Zero-Build ESM Console */
-import { initCommanderModule } from './commander.js?v=27';
+import { initCommanderModule } from './commander.js?v=28';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'apex-platform-theme-v3';

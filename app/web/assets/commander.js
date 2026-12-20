@@ -834,18 +834,37 @@ export function initCommanderModule(ctx) {
     const infra = cc.teamInfra;
     const npuVal = byId('cc-infra-npu-val');
     const npuBar = byId('cc-infra-npu-bar');
+    const bladesBox = byId('cc-infra-blades');
     const judgeVal = byId('cc-infra-judge-val');
     const evalVal = byId('cc-infra-eval-val');
+    clearChildren(bladesBox);
     if (infra) {
       const total = Number(infra.npu_total || 0);
       const online = Number(infra.npu_online || 0);
       const busy = Number(infra.npu_busy || 0);
       const idle = Math.max(0, online - busy);
+      const offline = Math.max(0, total - online);
       if (npuVal) npuVal.textContent = total > 0 ? `${idle} 空闲 · ${online}/${total} 在线` : '暂无节点';
       if (npuBar) {
         const pct = total > 0 ? Math.min(100, Math.round((online * 100) / total)) : 0;
         npuBar.style.width = `${pct}%`;
         npuBar.className = `cc-infra-fill ${busy > 0 && idle === 0 ? 'is-busy' : online > 0 ? 'is-ok' : ''}`;
+      }
+      if (bladesBox) {
+        const slots = Math.min(12, Math.max(total, 0));
+        if (slots === 0) {
+          bladesBox.appendChild(makeEl('span', 'cc-blade-empty', '待接入 NPU 节点'));
+        } else {
+          for (let i = 0; i < slots; i += 1) {
+            const cls = i < idle ? 'is-idle' : i < idle + busy ? 'is-busy' : 'is-offline';
+            const seg = makeEl('span', `cc-blade-seg ${cls}`);
+            seg.title = cls === 'is-idle' ? `NPU #${i + 1} 空闲可用` : cls === 'is-busy' ? `NPU #${i + 1} 独占评测中` : `NPU #${i + 1} 离线`;
+            bladesBox.appendChild(seg);
+          }
+          if (offline > 0 && slots < total) {
+            bladesBox.appendChild(makeEl('span', 'cc-blade-more mono', `+${total - slots}`));
+          }
+        }
       }
       if (judgeVal) judgeVal.textContent = `Judge ${Number(infra.judge_submitters_online || 0)} 在线 · ${Number(infra.judge_queue_depth || 0)} 排队`;
       if (evalVal) evalVal.textContent = `评测队列 ${Number(infra.eval_queue_depth || 0)}`;
@@ -870,15 +889,25 @@ export function initCommanderModule(ctx) {
         const scoreNum = scoreRaw != null && Number.isFinite(Number(scoreRaw)) ? Number(scoreRaw) : null;
         const roiNum = record.estimated_roi != null && Number.isFinite(Number(record.estimated_roi)) ? Number(record.estimated_roi) : null;
         const streak = Number(record.no_gain_streak || 0);
+        const rankNum = record.online_rank != null && Number.isFinite(Number(record.online_rank)) ? Number(record.online_rank) : null;
+        const isLive = Number(record.active_task_count || 0) > 0 || Number(record.agent_count || 0) > 0 || Boolean(task);
+        const isTop3 = rankNum != null && rankNum >= 1 && rankNum <= 3;
         const tone = scoreNum == null ? 'neutral' : scoreNum >= 85 ? 'emerald' : scoreNum >= 78 ? 'cobalt' : scoreNum >= 70 ? 'amber' : 'crimson';
 
-        const card = makeEl('button', `cc-battle-card is-${variant}${hState.selectedOp === slug ? ' is-selected' : ''}`);
+        const card = makeEl('button', `cc-battle-card is-${variant}${isTop3 ? ' is-top3' : ''}${isLive ? ' is-live' : ''}${hState.selectedOp === slug ? ' is-selected' : ''}`);
         card.type = 'button';
         card.title = `点击进入 ${slug} 对话`;
 
         const top = makeEl('div', 'cc-battle-card-top');
-        top.appendChild(makeEl('span', 'cc-battle-slug mono', slug));
-        top.appendChild(makeBadge(label, variant));
+        const slugWrap = makeEl('span', 'cc-battle-slug-wrap');
+        if (isLive) slugWrap.appendChild(makeEl('span', 'cc-live-pulse'));
+        slugWrap.appendChild(makeEl('span', 'cc-battle-slug mono', slug));
+        top.appendChild(slugWrap);
+        if (isTop3) {
+          top.appendChild(makeEl('span', 'cc-battle-rank-gold mono', `#${rankNum}`));
+        } else {
+          top.appendChild(makeBadge(label, variant));
+        }
         card.appendChild(top);
 
         const mid = makeEl('div', 'cc-battle-score-row');
@@ -1367,39 +1396,60 @@ export function initCommanderModule(ctx) {
     // The human-facing commander thread is rendered before the legacy ticket
     // stream so the latest question and its structured preview stay visible.
     for (const message of dialogueMessages) {
+      const isUser = message.role === 'user';
+      const stateKey = String(message.processing_status || 'completed').toLowerCase();
+      const isPending = stateKey === 'queued' || stateKey === 'running';
       const row = makeEl(
         'div',
-        `harness-stream-row command-dialogue-row ${message.role === 'user' ? 'is-user' : 'is-assistant'}`
+        `harness-stream-row command-dialogue-row ${isUser ? 'is-user' : 'is-assistant'}${isPending ? ' is-thinking' : ''}`
       );
-      const head = makeEl('div', 'harness-row-head');
+      if (isUser) {
+        row.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
+        const meta = makeEl('div', 'cc-msg-foot');
+        if (message.focus_op_slug) meta.appendChild(makeBadge(message.focus_op_slug, 'cobalt', true));
+        if (stateKey !== 'completed') {
+          const stateMap = { queued: ['排队中', 'amber'], running: ['分析中…', 'cobalt'], failed: ['失败', 'crimson'], cancelled: ['已取消', 'neutral'] };
+          const [msgLabel, msgVariant] = stateMap[stateKey] || ['处理中', 'neutral'];
+          meta.appendChild(makeBadge(msgLabel, msgVariant));
+        }
+        meta.appendChild(makeEl('span', 'cc-msg-time mono', fmtRelativeAge(message.created_at)));
+        row.appendChild(meta);
+        if (message.error_message) {
+          row.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
+        }
+        streamBox?.appendChild(row);
+        continue;
+      }
+
+      const avatar = makeEl('div', 'cc-ai-avatar', '✦');
+      avatar.setAttribute('aria-hidden', 'true');
+      const bodyWrap = makeEl('div', 'cc-ai-body');
+      const head = makeEl('div', 'cc-ai-head');
       const left = makeEl('div', 'op-tags-row');
-      left.appendChild(makeBadge(message.role === 'user' ? '你' : '总指挥', message.role === 'user' ? 'neutral' : 'cobalt'));
+      left.appendChild(makeEl('span', 'cc-ai-name', '总指挥'));
       if (message.focus_op_slug) left.appendChild(makeBadge(message.focus_op_slug, 'cobalt', true));
-      const stateKey = String(message.processing_status || 'completed').toLowerCase();
-      const stateMap = {
-        queued: ['排队中', 'amber'],
-        running: ['执行中', 'cobalt'],
-        completed: ['已完成', 'emerald'],
-        failed: ['失败', 'crimson'],
-        cancelled: ['已取消', 'neutral'],
-      };
-      const [msgLabel, msgVariant] = stateMap[stateKey] || ['处理中', 'neutral'];
-      left.appendChild(makeBadge(msgLabel, msgVariant));
+      if (stateKey !== 'completed') {
+        const stateMap = { queued: ['排队中', 'amber'], running: ['思考中…', 'cobalt'], failed: ['失败', 'crimson'], cancelled: ['已取消', 'neutral'] };
+        const [msgLabel, msgVariant] = stateMap[stateKey] || ['处理中', 'neutral'];
+        left.appendChild(makeBadge(msgLabel, msgVariant));
+      }
       head.appendChild(left);
-      head.appendChild(makeEl('span', 'panel-subtitle mono', fmtRelativeAge(message.created_at)));
-      row.appendChild(head);
-      row.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
+      head.appendChild(makeEl('span', 'cc-msg-time mono', fmtRelativeAge(message.created_at)));
+      bodyWrap.appendChild(head);
+      bodyWrap.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
       if (message.error_message) {
-        row.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
+        bodyWrap.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
       }
       const response = message.response && typeof message.response === 'object' ? message.response : {};
-      if (message.role === 'assistant' && response.decision) {
-        row.appendChild(makeEl('div', 'command-dialogue-decision', `当前判断：${String(response.decision).slice(0, 1200)}`));
+      if (response.decision) {
+        const decBox = makeEl('div', 'command-dialogue-decision');
+        decBox.appendChild(makeEl('span', 'cc-decision-kicker', '✦ 核心判断'));
+        decBox.appendChild(makeEl('span', 'cc-decision-text', String(response.decision).slice(0, 1200)));
+        bodyWrap.appendChild(decBox);
       }
-      const answer = message.role === 'assistant' ? response : {};
-      const previews = Array.isArray(answer.task_previews) ? answer.task_previews : [];
-      const taskItems = Array.isArray(answer.created_tasks) && answer.created_tasks.length
-        ? answer.created_tasks.map((task) => {
+      const previews = Array.isArray(response.task_previews) ? response.task_previews : [];
+      const taskItems = Array.isArray(response.created_tasks) && response.created_tasks.length
+        ? response.created_tasks.map((task) => {
           const live = currentTasks.get(task.id);
           const preview = previews.find((item) =>
             item.op_slug === task.op_slug && item.task_kind === task.task_kind && item.title === task.title
@@ -1411,15 +1461,15 @@ export function initCommanderModule(ctx) {
         : previews;
       if (taskItems.length) {
         const previewBox = makeEl('div', 'command-dialogue-preview-box');
-        previewBox.appendChild(makeEl('div', 'command-dialogue-preview-title', '结构化任务预览'));
+        previewBox.appendChild(makeEl('div', 'command-dialogue-preview-title', '可执行任务提案'));
         for (const task of taskItems) {
           if (filterOp && task.op_slug !== filterOp) continue;
           if (task.result?.legacy_directive_id) mirroredDirectiveIds.add(task.result.legacy_directive_id);
           previewBox.appendChild(renderDialogueTask(task, message.id));
         }
-        row.appendChild(previewBox);
+        bodyWrap.appendChild(previewBox);
       }
-      const directives = Array.isArray(answer.directive_previews) ? answer.directive_previews : [];
+      const directives = Array.isArray(response.directive_previews) ? response.directive_previews : [];
       if (directives.length) {
         const directiveBox = makeEl('div', 'command-dialogue-preview-box');
         directiveBox.appendChild(makeEl('div', 'command-dialogue-preview-title', '指令预览'));
@@ -1430,11 +1480,12 @@ export function initCommanderModule(ctx) {
           item.appendChild(makeEl('span', 'command-dialogue-task-meta', String(directive.body || '').slice(0, 500)));
           directiveBox.appendChild(item);
         }
-        row.appendChild(directiveBox);
+        bodyWrap.appendChild(directiveBox);
       }
-      for (const rejection of answer.rejected_items || []) {
-        row.appendChild(makeEl('div', 'command-dialogue-error', rejection.message || '预览未通过校验'));
+      for (const rejection of response.rejected_items || []) {
+        bodyWrap.appendChild(makeEl('div', 'command-dialogue-error', rejection.message || '预览未通过校验'));
       }
+      row.append(avatar, bodyWrap);
       streamBox?.appendChild(row);
     }
 
