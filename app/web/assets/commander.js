@@ -336,6 +336,7 @@ export function initCommanderModule(ctx) {
       decisionOpSlug: String(root.decision_op_slug || '').trim(),
       releaseSeq: root.release_seq ?? null,
       invalidationEpoch: root.invalidation_epoch ?? null,
+      teamInfra: root.team_infra && typeof root.team_infra === 'object' ? root.team_infra : null,
       contextComplete: root.context_complete !== false,
       missingSections: Array.isArray(root.missing_sections) ? root.missing_sections : [],
       opSnapshot: null,
@@ -830,6 +831,30 @@ export function initCommanderModule(ctx) {
     const lock = byId('cc-focus-lock');
     if (lock) lock.hidden = !hState.selectedOp;
 
+    const infra = cc.teamInfra;
+    const npuVal = byId('cc-infra-npu-val');
+    const npuBar = byId('cc-infra-npu-bar');
+    const judgeVal = byId('cc-infra-judge-val');
+    const evalVal = byId('cc-infra-eval-val');
+    if (infra) {
+      const total = Number(infra.npu_total || 0);
+      const online = Number(infra.npu_online || 0);
+      const busy = Number(infra.npu_busy || 0);
+      const idle = Math.max(0, online - busy);
+      if (npuVal) npuVal.textContent = total > 0 ? `${idle} 空闲 · ${online}/${total} 在线` : '暂无节点';
+      if (npuBar) {
+        const pct = total > 0 ? Math.min(100, Math.round((online * 100) / total)) : 0;
+        npuBar.style.width = `${pct}%`;
+        npuBar.className = `cc-infra-fill ${busy > 0 && idle === 0 ? 'is-busy' : online > 0 ? 'is-ok' : ''}`;
+      }
+      if (judgeVal) judgeVal.textContent = `Judge ${Number(infra.judge_submitters_online || 0)} 在线 · ${Number(infra.judge_queue_depth || 0)} 排队`;
+      if (evalVal) evalVal.textContent = `评测队列 ${Number(infra.eval_queue_depth || 0)}`;
+    } else {
+      if (npuVal) npuVal.textContent = '等待同步';
+      if (judgeVal) judgeVal.textContent = 'Judge --';
+      if (evalVal) evalVal.textContent = '评测队列 --';
+    }
+
     const opGrid = byId('cc-op-grid');
     clearChildren(opGrid);
     const slugs = getOpSlugs();
@@ -841,14 +866,42 @@ export function initCommanderModule(ctx) {
         const status = ccOpStatus(record);
         const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !TERMINAL_TASK_STATUSES.has(String(item.status || '').toLowerCase()));
         const [label, variant] = taskStatusMeta(status);
-        const card = makeEl('button', `command-center-op-chip${hState.selectedOp === slug ? ' is-selected' : ''}`);
+        const scoreRaw = record.main_best_score ?? record.score ?? record.best_score;
+        const scoreNum = scoreRaw != null && Number.isFinite(Number(scoreRaw)) ? Number(scoreRaw) : null;
+        const roiNum = record.estimated_roi != null && Number.isFinite(Number(record.estimated_roi)) ? Number(record.estimated_roi) : null;
+        const streak = Number(record.no_gain_streak || 0);
+        const tone = scoreNum == null ? 'neutral' : scoreNum >= 85 ? 'emerald' : scoreNum >= 78 ? 'cobalt' : scoreNum >= 70 ? 'amber' : 'crimson';
+
+        const card = makeEl('button', `cc-battle-card is-${variant}${hState.selectedOp === slug ? ' is-selected' : ''}`);
         card.type = 'button';
-        card.title = `聚焦 ${slug}`;
-        card.appendChild(makeEl('span', 'command-center-op-chip-title mono', slug));
-        card.appendChild(makeBadge(label, variant));
-        const score = record.main_best_score ?? record.score ?? record.best_score;
-        const detail = task?.title || record.current_task || record.bottleneck || (score != null ? `得分 ${fmtNum(score, 2)}` : '等待状态');
-        card.appendChild(makeEl('span', 'command-center-op-chip-detail', String(detail).slice(0, 52)));
+        card.title = `点击进入 ${slug} 对话`;
+
+        const top = makeEl('div', 'cc-battle-card-top');
+        top.appendChild(makeEl('span', 'cc-battle-slug mono', slug));
+        top.appendChild(makeBadge(label, variant));
+        card.appendChild(top);
+
+        const mid = makeEl('div', 'cc-battle-score-row');
+        mid.appendChild(makeEl('span', 'cc-battle-score mono num', scoreNum != null ? fmtNum(scoreNum, 1) : '--'));
+        if (roiNum != null && roiNum > 0) {
+          mid.appendChild(makeEl('span', `cc-battle-roi mono num${roiNum >= 2.5 ? ' is-hot' : ''}`, `ROI ${fmtNum(roiNum, 1)}`));
+        }
+        card.appendChild(mid);
+
+        const barTrack = makeEl('div', 'cc-battle-bar-track');
+        const barFill = makeEl('div', `cc-battle-bar-fill is-${tone}`);
+        barFill.style.width = `${scoreNum != null ? Math.max(4, Math.min(100, scoreNum)) : 0}%`;
+        barTrack.appendChild(barFill);
+        card.appendChild(barTrack);
+
+        const foot = makeEl('div', 'cc-battle-foot');
+        const detail = task?.title || record.current_task || record.bottleneck || (scoreNum != null ? `第 ${record.online_rank ?? '--'} 名` : '等待状态');
+        foot.appendChild(makeEl('span', 'cc-battle-note', String(detail).slice(0, 26)));
+        if (streak >= 2) {
+          foot.appendChild(makeEl('span', `cc-battle-streak${streak >= 3 ? ' is-crit' : ''}`, `连败 ${streak}`));
+        }
+        card.appendChild(foot);
+
         card.addEventListener('click', () => {
           selectOp(slug);
           setStageTab('stream');
@@ -899,7 +952,8 @@ export function initCommanderModule(ctx) {
         head.appendChild(makeBadge(label, variant));
         row.appendChild(head);
         const op = task.op_slug || task.opSlug;
-        const meta = [op, task.target_agent_id || task.owner_agent_id || task.target_agent, task.started_at || task.updated_at || task.created_at].filter(Boolean);
+        const taskTime = task.started_at || task.updated_at || task.created_at;
+        const meta = [op, task.target_agent_id || task.owner_agent_id || task.target_agent, taskTime ? fmtRelativeAge(taskTime) : ''].filter(Boolean);
         if (meta.length) row.appendChild(makeEl('div', 'command-center-task-meta mono', meta.join(' · ')));
         const note = task.result?.failure_reason || task.result?.summary;
         if (note) row.appendChild(makeEl('div', 'command-center-task-meta', String(note).slice(0, 160)));
@@ -933,7 +987,9 @@ export function initCommanderModule(ctx) {
     } else {
       for (const event of focusedEvents.slice(0, 8)) {
         const row = makeEl('div', 'command-center-event-row');
-        row.appendChild(makeEl('span', 'command-center-event-dot'));
+        const sev = String(event.severity || 'info').toLowerCase();
+        const sevCls = sev === 'success' ? 'is-success' : sev === 'warn' || sev === 'warning' ? 'is-warn' : sev === 'error' ? 'is-error' : '';
+        row.appendChild(makeEl('span', `command-center-event-dot ${sevCls}`.trim()));
         const body = makeEl('div', 'command-center-event-body');
         body.appendChild(makeEl('strong', '', String(event.summary || event.title || event.kind || '状态更新').slice(0, 100)));
         const evTime = event.created_at || event.at;
@@ -1272,8 +1328,9 @@ export function initCommanderModule(ctx) {
       }
     }
     if (sendBtn) {
-      sendBtn.textContent =
-        mode === 'call' ? '发送' : mode === 'directive' ? '提交指令' : '记录事实';
+      const label = mode === 'call' ? '发送 (Enter)' : mode === 'directive' ? '提交指令' : '记录事实';
+      sendBtn.title = label;
+      sendBtn.setAttribute('aria-label', label);
     }
   }
 

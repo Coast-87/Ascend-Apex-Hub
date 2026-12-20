@@ -14,8 +14,8 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
-  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=8">
-  <script type="module" src="/manage/assets/platform.js?v=31"></script>
+  <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=9">
+  <script type="module" src="/manage/assets/platform.js?v=32"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -861,49 +861,57 @@
                   <div class="cc-chat-list" id="harness-thread-stream"></div>
                 </div>
 
-                <form class="harness-composer cc-composer-v2" id="harness-composer">
-                  <div class="harness-composer-bar">
-                    <div class="harness-composer-modes" role="group" aria-label="发送模式">
-                      <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">问答</button>
-                      <button class="harness-mode-btn" data-composer-mode="directive" type="button">下发指令</button>
-                      <button class="harness-mode-btn" data-composer-mode="fact" type="button">记事实</button>
+                <div class="cc-composer-dock">
+                  <form class="harness-composer cc-claude-composer" id="harness-composer">
+                    <div class="harness-comp-extra" id="harness-comp-dir-opts" hidden>
+                      <select class="form-select form-input-sm" id="harness-comp-dir-kind" aria-label="指令类型">
+                        <option value="REDIRECT">切方向任务卡 (REDIRECT)</option>
+                        <option value="BAN_HYPOTHESIS">拉黑死胡同 (BAN_HYPOTHESIS)</option>
+                        <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
+                        <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
+                      </select>
+                      <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
                     </div>
-                    <div class="cc-composer-right">
-                      <div class="harness-quick-chips" role="group" aria-label="快捷提问">
-                        <button class="harness-qchip" type="button" data-qprompt="现在战队状况怎么样？NPU 算力与提测队列有没有堵住？">现在战队状况</button>
-                        <button class="harness-qchip" type="button" data-qprompt="请诊断当前最值得投入的瓶颈题与下一步单变量实验建议。">诊断瓶颈</button>
-                        <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换方向。">评估换方向</button>
+
+                    <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
+                      <select class="form-select form-input-sm" id="harness-comp-fact-cat" aria-label="探针分类">
+                        <option value="hidden_score">隐藏分摸底</option>
+                        <option value="shape_bisect">二分探形状</option>
+                        <option value="cold_scalar">冷热标量差</option>
+                        <option value="node_noise">节点噪声基线</option>
+                        <option value="ab_verify">平台 A/B 对照</option>
+                      </select>
+                      <input class="form-input form-input-sm mono" id="harness-comp-fact-sig" type="text" placeholder="目标防重签名（如 dim=T:256+）">
+                    </div>
+
+                    <textarea class="cc-claude-textarea" id="harness-comp-text" rows="2" placeholder="向总指挥提问，例如：现在战队状况怎么样？"></textarea>
+
+                    <div class="cc-claude-toolbar">
+                      <div class="cc-claude-tools-left">
+                        <div class="harness-composer-modes cc-claude-modes" role="group" aria-label="发送模式">
+                          <button class="harness-mode-btn is-active" data-composer-mode="call" type="button">问答</button>
+                          <button class="harness-mode-btn" data-composer-mode="directive" type="button">指令</button>
+                          <button class="harness-mode-btn" data-composer-mode="fact" type="button">事实</button>
+                        </div>
+                        <select class="form-select form-input-sm mono cc-claude-op-select" id="harness-composer-op" aria-label="目标题目"></select>
                       </div>
-                      <select class="form-select form-input-sm mono harness-comp-op" id="harness-composer-op" aria-label="目标题目"></select>
+                      <div class="cc-claude-tools-right">
+                        <span class="cc-claude-hint">Enter 发送 · Shift+Enter 换行</span>
+                        <button class="cc-claude-send-btn" id="harness-comp-send" type="submit" aria-label="发送" title="发送 (Enter)">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M12 19V5"/>
+                            <path d="m5 12 7-7 7 7"/>
+                          </svg>
+                        </button>
+                      </div>
                     </div>
+                  </form>
+                  <div class="cc-composer-chips" role="group" aria-label="快捷提问">
+                    <button class="harness-qchip" type="button" data-qprompt="现在战队状况怎么样？NPU 算力与提测队列有没有堵住？">现在战队状况</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请诊断当前最值得投入的瓶颈题与下一步单变量实验建议。">诊断瓶颈</button>
+                    <button class="harness-qchip" type="button" data-qprompt="请结合近期连败与踩坑墓地，评估是否需要切换方向。">评估换方向</button>
                   </div>
-
-                  <div class="harness-comp-extra" id="harness-comp-dir-opts" hidden>
-                    <select class="form-select form-input-sm" id="harness-comp-dir-kind" aria-label="指令类型">
-                      <option value="REDIRECT">切方向任务卡 (REDIRECT)</option>
-                      <option value="BAN_HYPOTHESIS">拉黑死胡同 (BAN_HYPOTHESIS)</option>
-                      <option value="FORCE_HANDOFF">强制换班清上下文 (FORCE_HANDOFF)</option>
-                      <option value="REQUEST_PROBE">精准探针建议 (REQUEST_PROBE)</option>
-                    </select>
-                    <input class="form-input form-input-sm" id="harness-comp-title" type="text" placeholder="指令标题">
-                  </div>
-
-                  <div class="harness-comp-extra" id="harness-comp-fact-opts" hidden>
-                    <select class="form-select form-input-sm" id="harness-comp-fact-cat" aria-label="探针分类">
-                      <option value="hidden_score">隐藏分摸底</option>
-                      <option value="shape_bisect">二分探形状</option>
-                      <option value="cold_scalar">冷热标量差</option>
-                      <option value="node_noise">节点噪声基线</option>
-                      <option value="ab_verify">平台 A/B 对照</option>
-                    </select>
-                    <input class="form-input form-input-sm mono" id="harness-comp-fact-sig" type="text" placeholder="目标防重签名（如 dim=T:256+）">
-                  </div>
-
-                  <div class="harness-composer-input-row">
-                    <textarea class="form-textarea harness-comp-textarea" id="harness-comp-text" rows="2" placeholder="直接问总指挥，例如：现在战队状况如何？（Enter 发送，Shift+Enter 换行）"></textarea>
-                    <button class="btn btn-primary btn-sm" id="harness-comp-send" type="submit">发送</button>
-                  </div>
-                </form>
+                </div>
               </div>
 
               <!-- View 2: Dedicated Ops & Tasks Control Room -->
@@ -931,6 +939,19 @@
                         <strong id="cc-current-decision">正在读取战局</strong>
                       </div>
                     </div>
+                    <div class="cc-infra-pulse" id="cc-infra-pulse">
+                      <div class="cc-infra-block">
+                        <div class="cc-infra-head">
+                          <span>NPU 算力池</span>
+                          <span class="mono num" id="cc-infra-npu-val">--</span>
+                        </div>
+                        <div class="cc-infra-track"><div class="cc-infra-fill" id="cc-infra-npu-bar" style="width:0%"></div></div>
+                      </div>
+                      <div class="cc-infra-pills">
+                        <span class="cc-infra-pill"><span class="dot dot-emerald" aria-hidden="true"></span><span id="cc-infra-judge-val">Judge --</span></span>
+                        <span class="cc-infra-pill"><span class="dot dot-cobalt" aria-hidden="true"></span><span id="cc-infra-eval-val">评测队列 --</span></span>
+                      </div>
+                    </div>
                   </div>
 
                   <div class="command-center-mini-card">
@@ -938,9 +959,11 @@
                       <h3 class="command-center-card-title">Agent 与任务队列</h3>
                       <span class="panel-subtitle mono" id="cc-agent-summary">0 个工作中</span>
                     </div>
+                    <div class="cc-sub-label">在线 Agent</div>
                     <div class="command-center-agent-list" id="cc-agent-list">
                       <div class="empty-state">正在读取 Agent 状态...</div>
                     </div>
+                    <div class="cc-sub-label cc-sub-label-gap">任务队列与审批</div>
                     <div class="command-center-task-list" id="cc-task-list">
                       <div class="empty-state">暂无任务状态</div>
                     </div>
