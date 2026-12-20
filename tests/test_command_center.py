@@ -275,3 +275,80 @@ def test_recent_messages_and_scoped_timeline(command_db) -> None:
     assert command_center.get_global_snapshot(session, space)["decision"] == "判断 200"
     assert command_center.get_op_snapshot(session, space, "synthetic-a")["events"]
     assert not command_center.get_op_snapshot(session, space, "synthetic-b")["events"]
+
+
+def _presence_row(
+    *,
+    status: str,
+    heartbeat_age: timedelta | None = timedelta(minutes=1),
+    current_task_id: UUID | None = None,
+    now: datetime | None = None,
+) -> SimpleNamespace:
+    current = now or datetime(2026, 12, 20, 16, 0, 0, tzinfo=UTC)
+    return SimpleNamespace(
+        id=uuid4(),
+        agent_id="supervisor-synthetic-a",
+        role="supervisor",
+        op_slug="synthetic-a",
+        status=status,
+        current_task_id=current_task_id,
+        last_heartbeat_at=(None if heartbeat_age is None else current - heartbeat_age),
+        last_report="",
+        blocked_reason="",
+        metadata_json={},
+        updated_at=current,
+    )
+
+
+def test_serialize_presence_distinguishes_observing_working_and_stale() -> None:
+    now = datetime(2026, 12, 20, 16, 0, 0, tzinfo=UTC)
+
+    observing = command_center._serialize_presence(
+        _presence_row(status="observing", now=now), now=now
+    )
+    assert observing["status"] == "observing"
+    assert observing["is_stale"] is False
+    assert observing["is_working"] is False
+
+    reporting = command_center._serialize_presence(
+        _presence_row(status="reporting", now=now), now=now
+    )
+    assert reporting["status"] == "reporting"
+    assert reporting["is_stale"] is False
+    assert reporting["is_working"] is False
+
+    planning = command_center._serialize_presence(
+        _presence_row(status="planning", now=now), now=now
+    )
+    assert planning["status"] == "planning"
+    assert planning["is_stale"] is False
+    assert planning["is_working"] is True
+
+    idle_with_task = command_center._serialize_presence(
+        _presence_row(status="idle", current_task_id=uuid4(), now=now), now=now
+    )
+    assert idle_with_task["is_working"] is False
+
+    stale_supervisor = command_center._serialize_presence(
+        _presence_row(status="observing", heartbeat_age=timedelta(minutes=16), now=now),
+        now=now,
+    )
+    assert stale_supervisor["status"] == "stale"
+    assert stale_supervisor["reported_status"] == "observing"
+    assert stale_supervisor["is_stale"] is True
+    assert stale_supervisor["is_working"] is False
+
+    stale_planning = command_center._serialize_presence(
+        _presence_row(status="planning", heartbeat_age=timedelta(minutes=20), now=now),
+        now=now,
+    )
+    assert stale_planning["status"] == "stale"
+    assert stale_planning["is_stale"] is True
+    assert stale_planning["is_working"] is False
+
+    missing_heartbeat = command_center._serialize_presence(
+        _presence_row(status="observing", heartbeat_age=None, now=now), now=now
+    )
+    assert missing_heartbeat["status"] == "stale"
+    assert missing_heartbeat["is_stale"] is True
+    assert missing_heartbeat["is_working"] is False

@@ -279,9 +279,11 @@ export function initCommanderModule(ctx) {
     planning: ['规划中', 'amber'],
     issuing_command: ['下发指令', 'amber'],
     waiting_user: ['等待你确认', 'amber'],
+    reporting: ['已汇报', 'cobalt'],
     blocked: ['已阻塞', 'crimson'],
     degraded: ['降级运行', 'amber'],
     offline: ['离线', 'crimson'],
+    stale: ['心跳超时', 'neutral'],
   };
 
   const AGENT_STATUS_ZH = {
@@ -773,16 +775,29 @@ export function initCommanderModule(ctx) {
     '',
     'idle',
     'observing',
+    'reporting',
     'blocked',
     'offline',
     'stale',
   ]);
 
+  function isAgentStale(agent) {
+    return Boolean(agent?.is_stale) || ['offline', 'stale'].includes(String(agent?.status || '').toLowerCase());
+  }
+
+  function isWorkingAgent(agent) {
+    if (isAgentStale(agent)) return false;
+    if (typeof agent?.is_working === 'boolean') return agent.is_working;
+    const status = String(agent?.status || '').toLowerCase();
+    if (status === 'idle') return false;
+    return Boolean(agent?.current_task_id) || !PASSIVE_AGENT_STATUSES.has(status);
+  }
+
   function hasActiveOpAgent(cc, slug) {
     const agents = Array.isArray(cc?.agents) ? cc.agents : [];
     return agents.some((a) => {
       if (String(a.op_slug || a.opSlug || '') !== slug) return false;
-      return !PASSIVE_AGENT_STATUSES.has(String(a.status || '').toLowerCase());
+      return isWorkingAgent(a);
     });
   }
 
@@ -855,14 +870,31 @@ export function initCommanderModule(ctx) {
     const focusedAgents = (snapshot?.agents || cc.agents || []).filter(inFocus);
     const focusedTasks = (snapshot?.tasks || cc.tasks || []).filter(inFocus);
     const focusedEvents = (snapshot?.events || cc.events || []).filter(inFocus);
-    const activeAgents = focusedAgents.filter((agent) => !['idle', 'offline', 'stale'].includes(String(agent.status || '').toLowerCase()));
+    const isObservingAgent = (agent) =>
+      !isAgentStale(agent) && !isWorkingAgent(agent) && String(agent.status || '').toLowerCase() === 'observing';
+    const agentRank = (agent) => {
+      if (isWorkingAgent(agent)) return 0;
+      if (!isAgentStale(agent) && String(agent.status || '').toLowerCase() === 'blocked') return 1;
+      if (!isAgentStale(agent)) return 2;
+      return 3;
+    };
+    const sortedAgents = [...focusedAgents].sort((a, b) => agentRank(a) - agentRank(b));
+    const activeAgents = focusedAgents.filter(isWorkingAgent);
+    const observingAgents = focusedAgents.filter(isObservingAgent);
+    const staleAgents = focusedAgents.filter(isAgentStale);
     const activeTasks = focusedTasks.filter((task) => !TERMINAL_TASK_STATUSES.has(String(task.status || '').toLowerCase()));
     const agentCountEl = byId('cc-agent-count');
     const taskCountEl = byId('cc-task-count');
     if (agentCountEl) agentCountEl.textContent = String(activeAgents.length);
     if (taskCountEl) taskCountEl.textContent = String(activeTasks.length);
     const agentSummary = byId('cc-agent-summary');
-    if (agentSummary) agentSummary.textContent = `${activeAgents.length} 个工作中 · ${focusedAgents.length} 个已登记`;
+    if (agentSummary) {
+      const parts = [`${activeAgents.length} 个工作中`];
+      if (observingAgents.length) parts.push(`${observingAgents.length} 个观察中`);
+      if (staleAgents.length) parts.push(`${staleAgents.length} 个超时`);
+      parts.push(`${focusedAgents.length} 个已登记`);
+      agentSummary.textContent = parts.join(' · ');
+    }
     const taskSummary = byId('cc-battle-summary');
     if (taskSummary) taskSummary.textContent = `${hState.selectedOp ? hState.selectedOp : `${getOpSlugs().length} 题`} · ${activeTasks.length} 个进行中`;
     const eventSummary = byId('cc-event-summary');
@@ -985,14 +1017,16 @@ export function initCommanderModule(ctx) {
     if (focusedAgents.length === 0) {
       agentList?.appendChild(makeEl('div', 'empty-state', cc.available ? '暂无 Agent 状态' : '等待 Agent 状态接口'));
     } else {
-      for (const agent of focusedAgents.slice(0, 8)) {
+      for (const agent of sortedAgents) {
         const status = String(agent.status || 'idle').toLowerCase();
         const [label, variant] = agentStatusMeta(status);
         const row = makeEl('div', 'command-center-agent-row');
         const left = makeEl('div', 'command-center-agent-main');
         left.appendChild(makeEl('span', `dot ${variant === 'emerald' ? 'dot-emerald' : variant === 'crimson' ? 'dot-crimson' : variant === 'amber' ? 'dot-amber' : 'dot-cobalt'}`));
         left.appendChild(makeEl('strong', 'mono', String(agent.agent_id || agent.id || agent.name || 'Agent').slice(0, 34)));
-        left.appendChild(makeEl('span', 'command-center-agent-role', String(agent.role || agent.role_kind || (agent.op_slug ? '单题 Agent' : 'Agent'))));
+        const roleKey = String(agent.role || agent.role_kind || '');
+        const roleLabel = ROLE_KIND_ZH[roleKey] || roleKey || (agent.op_slug ? '单题 Agent' : 'Agent');
+        left.appendChild(makeEl('span', 'command-center-agent-role', roleLabel));
         row.appendChild(left);
         const right = makeEl('div', 'command-center-agent-meta');
         right.appendChild(makeBadge(label, variant));

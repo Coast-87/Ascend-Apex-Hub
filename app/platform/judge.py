@@ -23,6 +23,7 @@ from app.platform.correlation import (
 )
 from app.platform.events import emit_activity
 from app.platform.models import (
+    ActivityEvent,
     BucketLease,
     ExperimentRun,
     JudgeSubmission,
@@ -37,6 +38,7 @@ from app.platform.ranking import compute_op_roi
 COOLDOWN_SECONDS = 180
 DEFAULT_MAIN_DROP_ROLLBACK = 1.5
 COOKIE_EXPIRY_WARN_HOURS = 48
+COOKIE_EXPIRY_WARN_COOLDOWN_HOURS = 6
 
 VALID_SUBMITTER_KINDS = frozenset({"main", "probe"})
 VALID_SUBMITTER_STATUS = frozenset({"online", "offline", "cooldown"})
@@ -137,6 +139,21 @@ def _check_cookie_expiry_warning(
     if not _is_cookie_expiring_soon(submitter.cookie_expires_at, now):
         return False
     assert submitter.cookie_expires_at is not None
+    expiry_iso = submitter.cookie_expires_at.isoformat()
+    recent_warn = session.scalar(
+        select(ActivityEvent.id)
+        .where(
+            ActivityEvent.space_id == space_id,
+            ActivityEvent.kind == "judge.cookie_expiring",
+            ActivityEvent.payload_json["submitter_id"].as_string() == str(submitter.id),
+            ActivityEvent.payload_json["cookie_expires_at"].as_string() == expiry_iso,
+            ActivityEvent.created_at
+            >= now - timedelta(hours=COOKIE_EXPIRY_WARN_COOLDOWN_HOURS),
+        )
+        .limit(1)
+    )
+    if recent_warn is not None:
+        return False
     hours_left = round((submitter.cookie_expires_at - now).total_seconds() / 3600.0, 1)
     kind_zh = "主号" if submitter.kind == "main" else "探针号"
     emit_activity(
@@ -154,7 +171,7 @@ def _check_cookie_expiry_warning(
             "label": submitter.label,
             "kind": submitter.kind,
             "hours_remaining": hours_left,
-            "cookie_expires_at": submitter.cookie_expires_at.isoformat(),
+            "cookie_expires_at": expiry_iso,
         },
     )
     return True
