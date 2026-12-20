@@ -1,6 +1,6 @@
 area:backend:
   - changed-files:
-      - any-glob-to-any-file:
+      - all-globs-to-any-file:
           - "app/**"
           - "!app/web/**"
           - "!app/platform/command_center/**"
@@ -8,6 +8,10 @@ area:backend:
           - "!app/platform/probes.py"
           - "!app/platform/compute.py"
           - "!app/platform/judge.py"
+          - "!app/api/command_center_routes.py"
+          - "!app/api/commander_routes.py"
+          - "!app/worker.py"
+      - any-glob-to-any-file:
           - "clients/**"
           - "pyproject.toml"
           - "uv.lock"
