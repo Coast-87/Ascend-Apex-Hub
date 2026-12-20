@@ -4,12 +4,15 @@ set -euo pipefail
 # Lightweight production health, disk, submitter/cookie, and NPU heartbeat check.
 # Optional webhook config (mode 600, never committed): ~/.config/apex-hub/monitor.env
 #   ALERT_WEBHOOK_URL=https://...
-#   ALERT_FORMAT=json|feishu|wecom|dingtalk   (default: json)
+#   ALERT_FORMAT=json|feishu|wecom|dingtalk|bark   (default: json)
+#   ALERT_BARK_GROUP=AscendApexHub
+#   ALERT_BARK_LEVEL=timeSensitive
 #   ALERT_COOLDOWN_MIN=60
 #   HEALTH_URL=https://apex-hub.youoy77.top/health/ready
 #   DISK_WARN_PCT=80
 #   HEARTBEAT_MAX_MIN=10
 #   COOKIE_WARN_HOURS=24
+# Run with --test-alert to send a synthetic test push via the configured webhook.
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 APP_DIR=${APEX_APP_DIR:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
@@ -25,8 +28,53 @@ HEARTBEAT_MAX_MIN=${HEARTBEAT_MAX_MIN:-10}
 COOKIE_WARN_HOURS=${COOKIE_WARN_HOURS:-24}
 ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-""}
 ALERT_FORMAT=${ALERT_FORMAT:-"json"}
+ALERT_BARK_GROUP=${ALERT_BARK_GROUP:-"AscendApexHub"}
+ALERT_BARK_LEVEL=${ALERT_BARK_LEVEL:-"timeSensitive"}
 ALERT_COOLDOWN_MIN=${ALERT_COOLDOWN_MIN:-60}
 STATE_FILE=${ALERT_STATE_FILE:-"$HOME/.cache/apex-hub-alert.state"}
+
+send_alert() {
+    local title="$1"
+    local msg="$2"
+    local target_url="${ALERT_WEBHOOK_URL%/}"
+    local payload
+    payload=$(TITLE_TEXT="$title" MSG_TEXT="$msg" FMT="$ALERT_FORMAT" BARK_GROUP="$ALERT_BARK_GROUP" BARK_LEVEL="$ALERT_BARK_LEVEL" python3 - <<'PY'
+import json, os
+title = os.environ["TITLE_TEXT"]
+msg = os.environ["MSG_TEXT"]
+fmt = os.environ.get("FMT", "json").lower()
+if fmt == "bark":
+    body = {
+        "title": title,
+        "body": msg,
+        "group": os.environ.get("BARK_GROUP", "AscendApexHub"),
+        "level": os.environ.get("BARK_LEVEL", "timeSensitive"),
+    }
+elif fmt == "feishu":
+    body = {"msg_type": "text", "content": {"text": f"{title}\n{msg}"}}
+elif fmt in ("wecom", "dingtalk"):
+    body = {"msgtype": "text", "text": {"content": f"{title}\n{msg}"}}
+else:
+    body = {"title": title, "text": f"{title}\n{msg}", "service": "ascend-apex-hub"}
+print(json.dumps(body, ensure_ascii=False))
+PY
+    )
+    curl -sf --max-time 8 -H 'Content-Type: application/json' -d "$payload" "$target_url" > /dev/null
+}
+
+if [[ "${1:-}" == "--test-alert" ]]; then
+    if [[ -z "$ALERT_WEBHOOK_URL" ]]; then
+        printf '[ERROR] ALERT_WEBHOOK_URL is not configured in %s\n' "$MONITOR_ENV_FILE" >&2
+        exit 2
+    fi
+    NOW_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if send_alert "Ascend Apex Hub 测试推送" "这是一条巡检测试通知（${NOW_ISO}）。配置已生效。"; then
+        printf '[OK] Test alert sent (format=%s)\n' "$ALERT_FORMAT"
+        exit 0
+    fi
+    printf '[ERROR] Failed to deliver test alert (format=%s)\n' "$ALERT_FORMAT" >&2
+    exit 1
+fi
 
 ALERTS=()
 add_alert() {
@@ -131,11 +179,12 @@ if [[ ${#ALERTS[@]} -eq 0 ]]; then
     exit 0
 fi
 
-MSG="[Ascend Apex Hub 告警] ${NOW_ISO}"
+TITLE="Ascend Apex Hub 告警"
+BODY="${NOW_ISO}"
 for a in "${ALERTS[@]}"; do
-    MSG="${MSG}"$'\n'"- ${a}"
+    BODY="${BODY}"$'\n'"- ${a}"
 done
-printf '%s\n' "$MSG" >&2
+printf '[%s]\n%s\n' "$TITLE" "$BODY" >&2
 
 # Optional webhook with dedupe cooldown
 if [[ -n "$ALERT_WEBHOOK_URL" ]]; then
@@ -148,23 +197,10 @@ if [[ -n "$ALERT_WEBHOOK_URL" ]]; then
     fi
     COOLDOWN_SEC=$((ALERT_COOLDOWN_MIN * 60))
     if [[ "$SIG" != "$LAST_SIG" || $((NOW_TS - LAST_TS)) -ge "$COOLDOWN_SEC" ]]; then
-        PAYLOAD=$(MSG_TEXT="$MSG" FMT="$ALERT_FORMAT" python3 - <<'PY'
-import json, os
-msg = os.environ["MSG_TEXT"]
-fmt = os.environ.get("FMT", "json").lower()
-if fmt == "feishu":
-    body = {"msg_type": "text", "content": {"text": msg}}
-elif fmt in ("wecom", "dingtalk"):
-    body = {"msgtype": "text", "text": {"content": msg}}
-else:
-    body = {"text": msg, "service": "ascend-apex-hub"}
-print(json.dumps(body, ensure_ascii=False))
-PY
-        )
-        if curl -sf --max-time 8 -H 'Content-Type: application/json' -d "$PAYLOAD" "$ALERT_WEBHOOK_URL" > /dev/null; then
+        if send_alert "$TITLE" "$BODY"; then
             printf '%s %s\n' "$SIG" "$NOW_TS" > "$STATE_FILE"
         else
-            printf '[WARN] Failed to deliver webhook alert\n' >&2
+            printf '[WARN] Failed to deliver webhook alert (format=%s)\n' "$ALERT_FORMAT" >&2
         fi
     fi
 fi

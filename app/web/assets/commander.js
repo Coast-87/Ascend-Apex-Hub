@@ -757,7 +757,24 @@ export function initCommanderModule(ctx) {
     return { ...legacy, ...(found || {}), ...focusedState, ...(focusedSlug === slug ? focused : {}) };
   }
 
-  function ccOpStatus(record, task = null) {
+  const PASSIVE_AGENT_STATUSES = new Set([
+    '',
+    'idle',
+    'observing',
+    'blocked',
+    'offline',
+    'stale',
+  ]);
+
+  function hasActiveOpAgent(cc, slug) {
+    const agents = Array.isArray(cc?.agents) ? cc.agents : [];
+    return agents.some((a) => {
+      if (String(a.op_slug || a.opSlug || '') !== slug) return false;
+      return !PASSIVE_AGENT_STATUSES.has(String(a.status || '').toLowerCase());
+    });
+  }
+
+  function ccOpStatus(record, task = null, hasActiveAgent = false) {
     const benchMode = String(record.bench_mode || '').toUpperCase();
     const raw = String(record.status || record.state || record.phase || '').toLowerCase();
     if (benchMode === 'HALT_FOR_HUMAN' || raw === 'blocked' || raw === 'halted') return 'blocked';
@@ -766,7 +783,7 @@ export function initCommanderModule(ctx) {
     if (task && task.status) return String(task.status).toLowerCase();
     if (raw === 'running' || raw === 'active' || raw === 'executing'
       || Number(record.active_task_count || 0) > 0
-      || Number(record.agent_count || 0) > 0) {
+      || hasActiveAgent) {
       return 'running';
     }
     return 'idle';
@@ -890,7 +907,8 @@ export function initCommanderModule(ctx) {
       for (const slug of slugs) {
         const record = ccOpRecord(slug);
         const task = (cc.tasks || []).find((item) => String(item.op_slug || item.opSlug || '') === slug && !TERMINAL_TASK_STATUSES.has(String(item.status || '').toLowerCase()));
-        const status = ccOpStatus(record, task);
+        const activeAgent = hasActiveOpAgent(cc, slug);
+        const status = ccOpStatus(record, task, activeAgent);
         const [label, variant] = status === 'idle'
           ? ['空闲', 'neutral']
           : status === 'paused'
@@ -901,7 +919,7 @@ export function initCommanderModule(ctx) {
         const roiNum = record.estimated_roi != null && Number.isFinite(Number(record.estimated_roi)) ? Number(record.estimated_roi) : null;
         const streak = Number(record.no_gain_streak || 0);
         const rankNum = record.online_rank != null && Number.isFinite(Number(record.online_rank)) ? Number(record.online_rank) : null;
-        const isLive = Number(record.active_task_count || 0) > 0 || Number(record.agent_count || 0) > 0 || Boolean(task);
+        const isLive = Number(record.active_task_count || 0) > 0 || activeAgent || Boolean(task);
         const isTop3 = rankNum != null && rankNum >= 1 && rankNum <= 3;
         const tone = scoreNum == null ? 'neutral' : scoreNum >= 85 ? 'emerald' : scoreNum >= 78 ? 'cobalt' : scoreNum >= 70 ? 'amber' : 'crimson';
 
