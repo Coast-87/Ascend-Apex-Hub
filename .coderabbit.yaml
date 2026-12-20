@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+  path_filters:
+    - "!uv.lock"
+    - "!**/*.png"
+    - "!**/*.ico"
+  path_instructions:
+    - path: "migrations/**"
+      instructions: "重点检查迁移链连续性、向后兼容性、回滚安全性，以及 PostgreSQL RLS 与非所有者角色（apex_api / apex_hub_worker）授权是否完整。"
+    - path: "app/auth.py"
+      instructions: "重点检查多租户/空间隔离、token 摘要存储、权限越界、Cookie/凭据不落盘与不打日志。"
+    - path: "app/governance/**"
+      instructions: "严格对照 AGENTS.md：确保晋升与发布依据可核验的证据和确定性门禁，不以模型输出或来源数量替代硬门禁。"
+    - path: "app/platform/**"
+      instructions: "检查 space_id 过滤、并发锁顺序、异常吞噬、幂等性以及与 Skill 协议/兼容性的边界。"
+    - path: "app/web/**"
+      instructions: "检查改动 app/web/assets/* 时是否同步递增 app/web/index.html 与 app/web/assets/platform.js 中的 ?v= 查询版本号，避免浏览器缓存旧文件；同时检查 CSP 兼容性（避免内联样式/脚本）与 XSS 转义。"
+    - path: "skills/**"
+      instructions: "对照 AGENTS.md 的 Skill 兼容性约定，确认未破坏四阶段/B1-B5/提测硬门禁/只读目录运行要求。"
+    - path: "tests/**"
+      instructions: "确认测试夹具只使用自建合成数据，不包含真实凭据、Cookie 或内部私有数据。"
+
+chat:
+  auto_reply: true

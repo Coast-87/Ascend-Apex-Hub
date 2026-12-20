@@ -1,0 +1,79 @@
+area:backend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "app/**"
+          - "!app/web/**"
+          - "!app/platform/command_center/**"
+          - "!app/platform/commander.py"
+          - "!app/platform/probes.py"
+          - "!app/platform/compute.py"
+          - "!app/platform/judge.py"
+          - "clients/**"
+          - "pyproject.toml"
+          - "uv.lock"
+
+area:frontend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "app/web/**"
+
+area:db-migration:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "migrations/**"
+          - "alembic.ini"
+          - "app/models.py"
+          - "app/platform/models.py"
+          - "app/db.py"
+
+area:command-center:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "app/platform/command_center/**"
+          - "app/platform/commander.py"
+          - "app/platform/probes.py"
+          - "app/api/command_center_routes.py"
+          - "app/api/commander_routes.py"
+          - "clients/apex_probe_runner.py"
+
+area:compute:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "app/platform/compute.py"
+          - "app/platform/judge.py"
+          - "app/worker.py"
+          - "clients/apex_edge.py"
+
+area:ci:
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/**"
+          - "Dockerfile"
+          - "docker-compose.yml"
+          - "scripts/**"
+          - "docs/caddy-snippet.Caddyfile"
+          - ".coderabbit.yaml"
+
+security:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "app/auth.py"
+          - "app/governance/**"
+          - "app/publisher/**"
+          - "SECURITY.md"
+          - "AGENTS.md"
+
+needs-review:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "migrations/**"
+          - "app/auth.py"
+          - "app/db.py"
+          - "app/models.py"
+          - "app/platform/models.py"
+          - "app/governance/**"
+          - "app/publisher/**"
+          - "AGENTS.md"
+          - "SECURITY.md"
+          - ".github/CODEOWNERS"
+          - ".github/workflows/**"
