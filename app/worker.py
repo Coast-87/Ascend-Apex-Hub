@@ -403,6 +403,15 @@ def run_platform_maintenance(
     return summary
 
 
+def process_one_command_center_message(engine) -> bool:
+    """Consume one human commander dialogue message outside the API request path."""
+    from app.platform.command_center.executor import (
+        process_one_command_center_message as process,
+    )
+
+    return process(engine)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Process durable knowledge governance jobs"
@@ -431,6 +440,13 @@ def main() -> None:
                 publish=args.publish,
                 auto_verify_evidence=args.auto_verify_evidence,
             )
+            try:
+                command_center_processed = process_one_command_center_message(engine)
+            except Exception:
+                # A model/provider or queue failure must not stop deterministic
+                # governance maintenance from running.
+                logger.exception("Command-center worker cycle failed")
+                command_center_processed = False
             now = time.monotonic()
             should_sync_board = (
                 args.once
@@ -453,6 +469,10 @@ def main() -> None:
                 evolve_skills_flag=should_evolve_skills,
                 scan_commander=should_scan_commander,
             )
+            if command_center_processed:
+                # The worker loop reports this through normal logging and then
+                # immediately checks for another queued dialogue message.
+                processed = True
             if should_sync_board:
                 last_board_sync = now
             if should_evolve_skills:

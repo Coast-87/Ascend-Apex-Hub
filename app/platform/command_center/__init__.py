@@ -685,6 +685,51 @@ def verify_task(
     return _serialize_task(task)
 
 
+def review_task(
+    session: Session,
+    space_id: UUID,
+    task_id: UUID,
+    *,
+    approved: bool,
+    actor_id: str = "user",
+    reason: str = "",
+    op_slug: str | None = None,
+) -> dict[str, Any]:
+    """Approve or reject a proposed command-center task before execution."""
+    task = _load_task(session, space_id, task_id)
+    if op_slug and task.op_slug != _clean(op_slug, 80):
+        raise ApiError(409, "COMMAND_SCOPE_VIOLATION", "任务不属于请求的题目")
+    if task.status != "proposed" or task.approval_status not in {
+        "pending",
+        "not_required",
+    }:
+        raise ApiError(
+            409,
+            "TASK_NOT_REVIEWABLE",
+            f"任务当前状态 {task.status}/{task.approval_status} 不能审批",
+        )
+    if approved:
+        task.approval_status = "approved"
+        _transition_task(
+            session,
+            task,
+            "queued",
+            actor_id=actor_id,
+            reason=reason or "用户批准总指挥任务",
+        )
+    else:
+        task.approval_status = "rejected"
+        _transition_task(
+            session,
+            task,
+            "cancelled",
+            actor_id=actor_id,
+            reason=reason or "用户驳回总指挥任务",
+        )
+    session.flush()
+    return _serialize_task(task)
+
+
 def list_tasks(
     session: Session,
     space_id: UUID,
@@ -1153,6 +1198,18 @@ def get_thread(session: Session, space_id: UUID, thread_id: UUID) -> dict[str, A
             "focus_op_slug": message.focus_op_slug,
             "context_hash": message.context_hash,
             "response": dict(message.response_json or {}),
+            "processing_status": message.processing_status,
+            "attempt_count": message.attempt_count,
+            "available_at": message.available_at.isoformat()
+            if message.available_at
+            else None,
+            "claimed_at": message.claimed_at.isoformat()
+            if message.claimed_at
+            else None,
+            "completed_at": message.completed_at.isoformat()
+            if message.completed_at
+            else None,
+            "error_message": message.error_message,
             "created_at": message.created_at.isoformat()
             if message.created_at
             else None,
@@ -1174,6 +1231,7 @@ def append_message(
     response: dict[str, Any] | None = None,
     request_command: bool = False,
     actor_id: str | None = None,
+    processing_status: str | None = None,
 ) -> dict[str, Any]:
     thread = session.scalar(
         select(CommandCenterThread)
@@ -1205,6 +1263,17 @@ def append_message(
         response_payload.setdefault("request_command", True)
     if actor_id:
         response_payload.setdefault("actor_id", _clean(actor_id, 120))
+    effective_processing_status = processing_status or (
+        "queued" if _clean(role, 24) == "user" else "completed"
+    )
+    if effective_processing_status not in {
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "cancelled",
+    }:
+        raise ApiError(422, "INVALID_MESSAGE_STATUS", "不支持的消息处理状态")
     row = CommandCenterMessage(
         space_id=space_id,
         thread_id=thread_id,
@@ -1214,6 +1283,8 @@ def append_message(
         focus_op_slug=effective_op,
         context_hash=context_hash,
         response_json=response_payload,
+        processing_status=effective_processing_status,
+        completed_at=_now() if effective_processing_status == "completed" else None,
     )
     session.add(row)
     thread.updated_at = _now()
@@ -1227,6 +1298,12 @@ def append_message(
         "focus_op_slug": row.focus_op_slug,
         "context_hash": row.context_hash,
         "response": dict(row.response_json or {}),
+        "processing_status": row.processing_status,
+        "attempt_count": row.attempt_count,
+        "available_at": row.available_at.isoformat() if row.available_at else None,
+        "claimed_at": row.claimed_at.isoformat() if row.claimed_at else None,
+        "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        "error_message": row.error_message,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }
 
@@ -1247,5 +1324,6 @@ __all__ = [
     "list_tasks",
     "list_threads",
     "report_task_result",
+    "review_task",
     "verify_task",
 ]

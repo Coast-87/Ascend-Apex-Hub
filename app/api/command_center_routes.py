@@ -72,6 +72,12 @@ class TaskVerifyBody(BaseModel):
     evidence_refs: list[str] = Field(default_factory=list, max_length=30)
 
 
+class TaskApprovalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    approved: bool
+    reason: str = Field(default="", max_length=1000)
+
+
 class ThreadCreateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str = Field(default="总指挥会话", max_length=160)
@@ -248,6 +254,7 @@ def command_center_ack_task(
         principal.space_id,
         task_id,
         agent_id=body.agent_id,
+        note=body.note,
     )
     session.commit()
     return result
@@ -293,6 +300,26 @@ def command_center_verify_task(
     return result
 
 
+@router.post("/tasks/{task_id}/approval")
+def command_center_review_task(
+    task_id: UUID,
+    body: TaskApprovalBody,
+    session: Database,
+    principal: Contributor,
+):
+    result = _call(
+        "review_task",
+        session,
+        principal.space_id,
+        task_id,
+        approved=body.approved,
+        actor_id=principal.display_name or principal.username or "user",
+        reason=body.reason,
+    )
+    session.commit()
+    return result
+
+
 @router.get("/threads")
 def command_center_threads(session: Database, principal: Reader):
     return {"items": _call("list_threads", session, principal.space_id)}
@@ -314,7 +341,7 @@ def command_center_event_list(
 
 @router.post("/threads", status_code=201)
 def command_center_create_thread(
-    body: ThreadCreateBody, session: Database, principal: Reader
+    body: ThreadCreateBody, session: Database, principal: Contributor
 ):
     mode = body.mode.strip().lower()
     policy = body.scope_policy.strip().upper()
@@ -348,7 +375,7 @@ def command_center_message(
     thread_id: UUID,
     body: MessageCreateBody,
     session: Database,
-    principal: Reader,
+    principal: Contributor,
 ):
     # This endpoint only persists/enqueues the message.  It never calls an LLM inline.
     thread = _get_thread(session, principal.space_id, thread_id)

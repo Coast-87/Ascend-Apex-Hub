@@ -686,6 +686,16 @@ class CommandCenterMessage(Base):
     __tablename__ = "command_center_messages"
     __table_args__ = (
         Index("ix_command_center_messages_thread_time", "thread_id", "created_at"),
+        Index(
+            "ix_command_center_messages_queue",
+            "processing_status",
+            "available_at",
+            "created_at",
+        ),
+        CheckConstraint(
+            "processing_status IN ('queued','running','completed','failed','cancelled')",
+            name="ck_command_center_messages_processing_status",
+        ),
     )
 
     id: Mapped[UUID] = uuid_primary_key()
@@ -701,6 +711,14 @@ class CommandCenterMessage(Base):
     response_json: Mapped[dict[str, Any]] = mapped_column(
         JSONB, server_default=text("'{}'::jsonb")
     )
+    processing_status: Mapped[str] = mapped_column(
+        String(24), server_default=text("'queued'")
+    )
+    attempt_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    available_at: Mapped[datetime] = created_timestamp()
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error_message: Mapped[str] = mapped_column(String(1000), server_default=text("''"))
     created_at: Mapped[datetime] = created_timestamp()
 
 
