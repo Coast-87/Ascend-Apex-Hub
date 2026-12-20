@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -72,6 +72,7 @@ PRESENCE_STATUSES = frozenset(
         "stale",
     }
 )
+AGENT_STALE_AFTER = timedelta(minutes=15)
 ACTIVE_AGENT_STATUSES = frozenset(
     {
         "running",
@@ -81,7 +82,6 @@ ACTIVE_AGENT_STATUSES = frozenset(
         "waiting_probe",
         "waiting_eval",
         "waiting_evidence",
-        "reporting",
     }
 )
 _TRANSITIONS: dict[str, frozenset[str]] = {
@@ -216,13 +216,31 @@ def _serialize_task(row: CommandCenterTask) -> dict[str, Any]:
     }
 
 
-def _serialize_presence(row: CommandCenterAgentPresence) -> dict[str, Any]:
+def _serialize_presence(
+    row: CommandCenterAgentPresence, *, now: datetime | None = None
+) -> dict[str, Any]:
+    current = now or _now()
+    heartbeat = row.last_heartbeat_at
+    if heartbeat is not None and heartbeat.tzinfo is None:
+        heartbeat = heartbeat.replace(tzinfo=UTC)
+    is_stale = row.status not in {"offline", "stale"} and (
+        heartbeat is None or (current - heartbeat.astimezone(UTC)) >= AGENT_STALE_AFTER
+    )
+    effective_status = "stale" if is_stale else row.status
+    is_working = (
+        not is_stale
+        and row.status not in {"idle", "offline", "stale"}
+        and (row.current_task_id is not None or row.status in ACTIVE_AGENT_STATUSES)
+    )
     return {
         "id": str(row.id),
         "agent_id": row.agent_id,
         "role": row.role,
         "op_slug": row.op_slug,
-        "status": row.status,
+        "status": effective_status,
+        "reported_status": row.status,
+        "is_stale": is_stale,
+        "is_working": is_working,
         "current_task_id": str(row.current_task_id) if row.current_task_id else None,
         "last_heartbeat_at": row.last_heartbeat_at.isoformat()
         if row.last_heartbeat_at
@@ -1121,7 +1139,8 @@ def list_agents(
             stmt.order_by(CommandCenterAgentPresence.updated_at.desc())
         ).all()
     )
-    return [_serialize_presence(r) for r in rows]
+    now = _now()
+    return [_serialize_presence(r, now=now) for r in rows]
 
 
 def list_events(
@@ -1383,8 +1402,7 @@ def get_global_snapshot(session: Session, space_id: UUID) -> dict[str, Any]:
                 "agent_count": sum(
                     1
                     for a in agents
-                    if a["op_slug"] == st.op_slug
-                    and str(a.get("status") or "").lower() in ACTIVE_AGENT_STATUSES
+                    if a["op_slug"] == st.op_slug and bool(a.get("is_working"))
                 ),
             }
             for st in states
