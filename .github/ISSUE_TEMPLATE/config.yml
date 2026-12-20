@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞反馈（请勿在公开 Issue 披露）
+    url: https://github.com/Coast-87/Ascend-Apex-Hub/security/advisories/new
+    about: 涉及 Token、RLS 跨租户越权、凭据泄露或远程执行风险，请通过私密安全通道提交。
