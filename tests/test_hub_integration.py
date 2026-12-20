@@ -763,6 +763,102 @@ def test_idle_op_is_skipped_by_supervisor_and_commander_scan(hub):
     assert process_one_supervisor_cycle(engine, space_id=space, op_slug=active_op)
 
 
+def test_single_xray_probe_auto_opens_probe_summary_without_being_blocked(hub):
+    from app.platform.commander import scan_supervisor_tickets
+    from app.platform.models import OpState, ProbeRecord, SupervisorTicket
+
+    _, engine, [(space, _, _), _] = hub
+    now = datetime.now(UTC)
+    op = "synthetic-xray-op"
+    old_op = "synthetic-xray-idle-op"
+
+    with Session(engine) as db, db.begin():
+        db.add(OpState(space_id=space, op_slug=op, no_gain_streak=4))
+        # Unrelated pending_approval ticket must NOT block X-Ray auto-summarization.
+        db.add(
+            SupervisorTicket(
+                space_id=space,
+                op_slug=op,
+                trigger_kind="CONTEXT_BLOAT",
+                status="pending_approval",
+                summary="unrelated pending handoff",
+                updated_at=now - timedelta(hours=3),
+            )
+        )
+        # Single non-noise completed X-Ray probe is enough (no longer requires >=2).
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=op,
+                probe_kind="custom",
+                target_signature="xray_bucket_m2_100ms",
+                status="completed",
+                score=58.2,
+                is_noise_only=False,
+                created_at=now - timedelta(minutes=2),
+            )
+        )
+        # Idle op with only an old (>60m) X-Ray probe must NOT open a summary ticket.
+        db.add(OpState(space_id=space, op_slug=old_op))
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=old_op,
+                probe_kind="custom",
+                target_signature="xray_old_100ms",
+                status="completed",
+                score=55.0,
+                is_noise_only=False,
+                created_at=now - timedelta(minutes=120),
+            )
+        )
+
+    with Session(engine) as db, db.begin():
+        opened = scan_supervisor_tickets(db, space)
+        xray_tickets = [
+            t
+            for t in opened
+            if t["op_slug"] == op and t["trigger_kind"] == "PRE_MAIN_REVIEW"
+        ]
+        assert len(xray_tickets) == 1
+        assert all(t["op_slug"] != old_op for t in opened)
+        # Unrelated pending_approval ticket prevented STUCK_NO_GAIN from duplicating.
+        assert all(
+            not (t["op_slug"] == op and t["trigger_kind"] == "STUCK_NO_GAIN")
+            for t in opened
+        )
+
+        # Re-scan immediately must not duplicate the open PRE_MAIN_REVIEW ticket.
+        opened_again = scan_supervisor_tickets(db, space)
+        assert opened_again == []
+
+        # Simulate ticket resolved past cooldown, then a second X-Ray probe arrives.
+        t_row = db.get(SupervisorTicket, UUID(xray_tickets[0]["id"]))
+        assert t_row is not None
+        t_row.status = "resolved"
+        t_row.created_at = now - timedelta(minutes=30)
+        t_row.updated_at = now - timedelta(minutes=25)
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=op,
+                probe_kind="custom",
+                target_signature="xray_bucket_m3_100ms",
+                status="completed",
+                score=56.4,
+                is_noise_only=False,
+                created_at=now - timedelta(seconds=10),
+            )
+        )
+        db.flush()
+
+        opened_next = scan_supervisor_tickets(db, space)
+        assert any(
+            t["op_slug"] == op and t["trigger_kind"] == "PRE_MAIN_REVIEW"
+            for t in opened_next
+        )
+
+
 def test_configured_probe_runner_claims_runs_and_reports(hub, tmp_path):
     from app.platform import command_center as cc
     from app.platform.command_center.dispatcher import dispatch_one_command_center_task
