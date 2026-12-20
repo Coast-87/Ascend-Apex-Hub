@@ -2028,6 +2028,7 @@ button:active:not(:disabled),
 }
 
 .cc-topbar-v2 {
+  flex-shrink: 0;
   flex-wrap: wrap;
   gap: 10px 14px;
   padding: 9px 14px;
@@ -2087,20 +2088,23 @@ button:active:not(:disabled),
   display: grid;
   grid-template-columns: 236px minmax(0, 1fr);
   gap: 14px;
-  height: calc(100vh - 156px);
-  min-height: 520px;
+  flex: 1;
+  min-height: 0;
   align-items: stretch;
+  overflow: hidden;
 }
 
 .cc-grid-v2.is-full-width {
   grid-template-columns: minmax(0, 1fr);
-  height: auto;
+  flex: 1;
   min-height: 0;
+  overflow: hidden;
 }
 
 .cc-grid-v2.is-full-width .cc-stage-v2 {
-  height: auto;
+  height: 100%;
   min-height: 0;
+  overflow: hidden;
 }
 
 .cc-rail-v2 {
@@ -2852,12 +2856,27 @@ button:active:not(:disabled),
 .command-center-event-dot.is-warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-soft); }
 .command-center-event-dot.is-error { background: var(--crimson); box-shadow: 0 0 0 3px var(--crimson-soft); }
 
+.cc-stage-v2 > .harness-scroll-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  padding-bottom: 28px;
+}
+
 .cc-ops-pane {
-  padding: 16px 18px;
+  padding: 16px 18px 28px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  overflow: visible;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
 }
 
 .cc-ops-pane > * {
