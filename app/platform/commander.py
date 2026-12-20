@@ -2731,7 +2731,13 @@ def scan_supervisor_tickets(session: Session, space_id: UUID) -> list[dict[str, 
     )
     created: list[dict[str, Any]] = []
 
+    from app.platform.command_center.supervisor import op_has_active_work
+
     for st in states:
+        # Skip idle ops before acquiring locks or computing stall metrics so
+        # stale historical streaks never open tickets or burn LLM quota.
+        if not op_has_active_work(session, space_id, st.op_slug, now=now):
+            continue
         # Per-op advisory lock prevents duplicate ticket creation when API scan & governor run concurrently
         session.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:lk, 0))"),
