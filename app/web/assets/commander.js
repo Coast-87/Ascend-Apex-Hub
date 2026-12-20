@@ -936,7 +936,8 @@ export function initCommanderModule(ctx) {
         row.appendChild(makeEl('span', 'command-center-event-dot'));
         const body = makeEl('div', 'command-center-event-body');
         body.appendChild(makeEl('strong', '', String(event.summary || event.title || event.kind || '状态更新').slice(0, 100)));
-        const meta = [event.op_slug || event.opSlug, event.actor_name || event.actor, event.created_at || event.at].filter(Boolean);
+        const evTime = event.created_at || event.at;
+        const meta = [event.op_slug || event.opSlug, event.actor_name || event.actor, evTime ? fmtRelativeAge(evTime) : ''].filter(Boolean);
         if (meta.length) body.appendChild(makeEl('span', 'command-center-event-meta mono', meta.join(' · ')));
         row.appendChild(body);
         eventList?.appendChild(row);
@@ -1221,6 +1222,12 @@ export function initCommanderModule(ctx) {
     if (grid) grid.classList.toggle('is-full-width', !showRail);
     const stageHead = document.querySelector('#panel-commander .cc-stage-head-v2');
     if (stageHead) stageHead.hidden = tab === 'ops' || tab === 'settings';
+    if (tab === 'probes') {
+      const subEl = byId('harness-stage-sub');
+      if (subEl) subEl.textContent = hState.selectedOp ? `当前筛选 ${hState.selectedOp} 的探针共享事实与发射记录` : '全队探针共享事实与发射记录（按当前筛选范围展示）';
+    } else if (tab === 'stream' || tab === 'dossier') {
+      renderStageHeader();
+    }
     if (tab === 'dossier') {
       const dossierOp = hState.selectedOp || byId('cmd-dossier-op')?.value || activeOpOrDefault();
       loadDossier(dossierOp);
