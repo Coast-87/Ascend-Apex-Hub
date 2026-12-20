@@ -1452,6 +1452,15 @@ def _run_custom_eval_cmd(
     }
 
 
+def _format_patch_output(tool: str, root: Path, out: str, err: str) -> str:
+    """Combine stderr and stdout from patch/git apply so rejections are never dropped."""
+    parts = [p.strip() for p in (err, out) if p and p.strip()]
+    detail = " | ".join(parts)
+    if len(detail) > 360:
+        detail = detail[:360] + "..."
+    return f"{tool}@{root.name}: {detail or 'no output'}"
+
+
 def _apply_patch_chain(
     target_dir: Path,
     patch_chain: list[str] | None,
@@ -1479,11 +1488,13 @@ def _apply_patch_chain(
         tmp_patch = target_dir / f".apex_apply_{idx}.patch"
         tmp_patch.write_text(ptext, encoding="utf-8")
         applied = False
-        last_err = ""
+        attempts: list[str] = []
         try:
+            if not git_bin and not patch_bin:
+                attempts.append("neither git nor patch binary found in PATH")
             for root in roots_to_try:
                 if git_bin:
-                    rc, _out, err, _ = _run_cmd_with_capture(
+                    rc, out, err, _ = _run_cmd_with_capture(
                         [git_bin, "apply", "--whitespace=nowarn", str(tmp_patch)],
                         cwd=root,
                         env=env,
@@ -1492,9 +1503,29 @@ def _apply_patch_chain(
                     if rc == 0:
                         applied = True
                         break
-                    last_err = err.strip()
+                    attempts.append(_format_patch_output("git-apply", root, out, err))
                 if patch_bin:
-                    rc, _out, err, _ = _run_cmd_with_capture(
+                    # Dry-run first so a failed root cannot leave half-applied files behind.
+                    dry_rc, dry_out, dry_err, _ = _run_cmd_with_capture(
+                        [
+                            patch_bin,
+                            "--dry-run",
+                            "-p1",
+                            "--batch",
+                            "--forward",
+                            "-i",
+                            str(tmp_patch),
+                        ],
+                        cwd=root,
+                        env=env,
+                        timeout=30.0,
+                    )
+                    if dry_rc != 0:
+                        attempts.append(
+                            _format_patch_output("patch", root, dry_out, dry_err)
+                        )
+                        continue
+                    rc, out, err, _ = _run_cmd_with_capture(
                         [
                             patch_bin,
                             "-p1",
@@ -1510,13 +1541,14 @@ def _apply_patch_chain(
                     if rc == 0:
                         applied = True
                         break
-                    last_err = err.strip()
+                    attempts.append(_format_patch_output("patch", root, out, err))
         finally:
             tmp_patch.unlink(missing_ok=True)
         if not applied:
+            detail = " ; ".join(attempts)[:800]
             raise EdgeError(
                 "PATCH_APPLY_FAILED",
-                f"Failed to apply unified diff #{idx}: {last_err[:300]}",
+                f"Failed to apply unified diff #{idx}: {detail}",
             )
 
 

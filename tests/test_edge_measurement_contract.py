@@ -366,3 +366,72 @@ def test_failed_evaluation_echoes_attempt_and_registered_node(monkeypatch, tmp_p
     assert report["attempt_id"] == "second-token"
     assert report["dispatch_attempt"] == 2
     assert report["metrics"]["failure_class"] == "infrastructure"
+
+
+def test_apply_patch_chain_retains_stdout_and_git_apply_diagnostics(
+    monkeypatch, tmp_path
+):
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return {"git": "/usr/bin/git", "patch": "/usr/bin/patch"}.get(name)
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if cmd[0] == "/usr/bin/git":
+            return 1, "", "error: patch failed: kernel.cpp:12", 0.01
+        if "--dry-run" in cmd:
+            return (
+                1,
+                "1 out of 1 hunk FAILED -- saving rejects to file kernel.cpp.rej",
+                "",
+                0.01,
+            )
+        raise AssertionError("real patch must not run after --dry-run fails")
+
+    monkeypatch.setattr(apex_edge.shutil, "which", fake_which)
+    monkeypatch.setattr(apex_edge, "_run_cmd_with_capture", fake_run)
+
+    with pytest.raises(apex_edge.EdgeError) as exc_info:
+        apex_edge._apply_patch_chain(tmp_path, ["--- a/kernel.cpp\n+++ b/kernel.cpp\n"])
+
+    assert exc_info.value.code == "PATCH_APPLY_FAILED"
+    assert "git-apply@" in exc_info.value.message
+    assert "kernel.cpp:12" in exc_info.value.message
+    assert "1 out of 1 hunk FAILED" in exc_info.value.message
+    assert len(calls) == 2
+
+
+def test_apply_patch_chain_reports_missing_tools(monkeypatch, tmp_path):
+    monkeypatch.setattr(apex_edge.shutil, "which", lambda _name: None)
+
+    with pytest.raises(apex_edge.EdgeError) as exc_info:
+        apex_edge._apply_patch_chain(tmp_path, ["--- a/x.cpp\n+++ b/x.cpp\n"])
+
+    assert exc_info.value.code == "PATCH_APPLY_FAILED"
+    assert "neither git nor patch binary found" in exc_info.value.message
+
+
+def test_apply_patch_chain_applies_via_patch_after_dry_run_passes(
+    monkeypatch, tmp_path
+):
+    calls: list[list[str]] = []
+
+    def fake_which(name: str) -> str | None:
+        return {"git": "/usr/bin/git", "patch": "/usr/bin/patch"}.get(name)
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        if cmd[0] == "/usr/bin/git":
+            return 1, "", "corrupt patch header", 0.01
+        if "--dry-run" in cmd:
+            return 0, "checking file kernel.cpp", "", 0.01
+        return 0, "patching file kernel.cpp", "", 0.01
+
+    monkeypatch.setattr(apex_edge.shutil, "which", fake_which)
+    monkeypatch.setattr(apex_edge, "_run_cmd_with_capture", fake_run)
+
+    apex_edge._apply_patch_chain(tmp_path, ["--- a/kernel.cpp\n+++ b/kernel.cpp\n"])
+    assert len(calls) == 3
+    assert "--dry-run" in calls[1]
+    assert "--dry-run" not in calls[2]
