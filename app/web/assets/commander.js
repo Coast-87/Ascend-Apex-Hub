@@ -154,6 +154,23 @@ const REASONING_ZH = {
 
 const DEFAULT_OP_SLUGS = Object.keys(DEFAULT_OP_ARCH);
 
+export function parseDialogueMarkdown(value) {
+  const text = String(value ?? '');
+  const parts = [];
+  const bold = /\*\*([^*\n]+)\*\*/g;
+  let cursor = 0;
+  let match;
+  while ((match = bold.exec(text))) {
+    if (match.index > cursor) parts.push({ text: text.slice(cursor, match.index), strong: false });
+    parts.push({ text: match[1], strong: true });
+    cursor = bold.lastIndex;
+  }
+  if (cursor < text.length || parts.length === 0) {
+    parts.push({ text: text.slice(cursor), strong: false });
+  }
+  return parts;
+}
+
 function makeSvgIcon(pathD, cls = 'harness-svg') {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -191,6 +208,20 @@ export function initCommanderModule(ctx) {
     fmtRelativeAge,
     fmtNum,
   } = ctx;
+
+  const makeDialogueContent = (value) => {
+    const content = makeEl('div', 'command-dialogue-content');
+    for (const part of parseDialogueMarkdown(String(value || '').slice(0, 8000))) {
+      if (part.strong) {
+        const strong = document.createElement('strong');
+        strong.textContent = part.text;
+        content.appendChild(strong);
+      } else {
+        content.appendChild(document.createTextNode(part.text));
+      }
+    }
+    return content;
+  };
 
   const hState = {
     selectedOp: '', // '' = all 10 ops
@@ -1516,7 +1547,7 @@ export function initCommanderModule(ctx) {
       head.appendChild(left);
       head.appendChild(makeEl('span', 'cc-msg-time mono', fmtRelativeAge(message.created_at)));
       bodyWrap.appendChild(head);
-      bodyWrap.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
+      bodyWrap.appendChild(makeDialogueContent(message.content));
       if (message.error_message) {
         bodyWrap.appendChild(makeEl('div', 'command-dialogue-error', message.error_message));
       }
