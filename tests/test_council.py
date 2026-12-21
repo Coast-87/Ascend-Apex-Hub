@@ -69,7 +69,20 @@ def room(council_db, monkeypatch):
     calls = []
 
     def reply(**kw):
-        calls.append(json.loads(kw["req_body"]["messages"][1]["content"]))
+        messages = kw["req_body"]["messages"]
+        material = json.loads(messages[-1]["content"].split("\n")[1])
+        calls.append(
+            dict(
+                messages=messages,
+                reports=material["受邀顾问意见"],
+                agreement=material["已确认个人约定"],
+                history=[
+                    json.loads(m["content"])
+                    for m in messages
+                    if m["role"] == "assistant"
+                ],
+            )
+        )
         return "synthetic reply", "hidden", {}, ""
 
     monkeypatch.setattr(council_worker, "_complete", reply)
@@ -121,9 +134,14 @@ def test_council_handoff(room):
         and len(calls[-1]["reports"]) == 2
         and not any(x["reports"] for x in calls[:2])
     )
+    assert [x["姓名"] for x in calls[-1]["reports"]] == ["回声", "知衡"]
     assert "hidden" not in str(data)
     assert c.post(path + "/rounds", json=question(v, "supervisor")).is_success
     assert process() and len(calls[-1]["history"]) == 1
+    messages = calls[-1]["messages"]
+    assert [x["role"] for x in messages] == ["system", "user", "assistant", "user"]
+    assert messages[1]["content"] == body["question"]
+    assert "凌峰" in messages[2]["content"]
     owners.reverse()
     assert c.get("").json()["threads"] == []
     assert c.delete(path).status_code == 404
@@ -152,6 +170,7 @@ def test_council_revision(room):
     assert c.get("", params=topic).json()["rounds"][-1]["status"] == "stale"
     assert c.post(path + "/rounds", json=question(v | dict(revision=2))).is_success
     assert process() and not calls[-1]["agreement"] and not calls[-1]["history"]
+    assert "private" not in str(calls[-1]["messages"])
 
 
 def test_council_late_and_partial(room, monkeypatch):
@@ -237,7 +256,7 @@ def test_history_excerpts_and_new_thread(room):
     for _ in range(5):
         assert c.post(path + "/rounds", json=question(v)).is_success
         assert process()
-    assert [t["excerpt"] for t in calls[-1]["history"]] == [True, False, False, False]
+    assert [t["摘录"] for t in calls[-1]["history"]] == [True, False, False, False]
     path, v = setup(c)
     assert c.post(path + "/rounds", json=question(v)).is_success
     assert process() and not calls[-1]["history"]
