@@ -2955,11 +2955,13 @@ function bindEvents() {
     state.profileBusy = true;
     const save = byId('btn-profile-save');
     const currentName = state.me?.user?.display_name || state.me?.user?.username || '';
+    let profileUpdated = false;
     if (save) { save.disabled = true; save.textContent = '保存中…'; }
     try {
       if (displayName !== currentName) {
         const result = await apiFetch('/api/v1/auth/profile', { method: 'PATCH', body: JSON.stringify({ display_name: displayName }) });
         state.me.user.display_name = result?.user?.display_name || displayName;
+        profileUpdated = true;
       }
       if (newPassword) {
         await apiFetch('/api/v1/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) });
@@ -2970,7 +2972,7 @@ function bindEvents() {
       closeProfile();
     } catch (err) {
       if (byId('profile-hint')) byId('profile-hint').textContent = err.message || '保存失败，请稍后重试';
-      showToast(newPassword && displayName !== currentName ? '显示名称已更新，但密码修改失败' : (err.message || '保存失败'), 'error');
+      showToast(profileUpdated ? '显示名称已更新，但密码修改失败' : (err.message || '保存失败'), 'error');
     } finally {
       state.profileBusy = false;
       if (save) { save.disabled = false; save.textContent = '保存设置'; }

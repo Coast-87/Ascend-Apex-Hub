@@ -293,10 +293,12 @@ def change_password(
         body.current_password, str(user.get("password_hash") or "")
     ):
         raise ApiError(400, "INVALID_CURRENT_PASSWORD", "当前密码不正确")
-    session.execute(
+    updated = session.execute(
         text("SELECT hub_auth_change_password(:uid, :new_hash)"),
         {"uid": identity.user_id, "new_hash": hash_password(body.new_password)},
-    )
+    ).scalar_one()
+    if not updated:
+        raise ApiError(404, "ACCOUNT_NOT_FOUND", "当前登录账号不存在或已停用")
     session.commit()
     return {"updated": True}
 
