@@ -252,3 +252,50 @@ header .tools{gap:4px}
     padding: 5px;
   }
 }
+
+
+/* Commander secondary views — Apple Pro stage system */
+#panel-commander .harness-grid.cc-grid-v2{display:grid;grid-template-columns:235px minmax(0,1fr);gap:16px;height:auto;min-height:640px;padding:0;background:transparent}
+#panel-commander .harness-grid.cc-grid-v2.is-full-width{grid-template-columns:minmax(0,1fr)}
+#panel-commander .harness-rail,#panel-commander .harness-stage{background:var(--card);border:1px solid var(--line);border-radius:23px;box-shadow:var(--shadow)}
+#panel-commander .harness-rail{min-height:640px}#panel-commander .harness-stage{min-height:640px;overflow:hidden}
+#panel-commander .harness-stage-head{padding:21px 24px;background:linear-gradient(180deg,color-mix(in srgb,var(--blue) 4%,var(--card)),var(--card));border-bottom:1px solid var(--line)}
+#panel-commander .harness-stage-title{color:var(--ink);font-size:20px;letter-spacing:-.5px}
+#panel-commander .harness-stage-pane{background:var(--card);color:var(--ink)}
+#panel-commander .harness-scroll-pane{padding:22px}
+#panel-commander .harness-stream-layout{background:var(--card)}
+#panel-commander .harness-topbar.cc-topbar-v2{background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow);border-radius:21px;padding:8px 12px}
+#panel-commander .harness-top-tabs{background:var(--soft)}
+#panel-commander .harness-top-tabs .harness-tab{color:var(--secondary);border-radius:17px}
+#panel-commander .harness-top-tabs .harness-tab.is-active{color:var(--blue);background:var(--card);box-shadow:0 2px 7px #142a5214}
+#panel-commander .cc-ops-pane{padding:22px;gap:16px;background:var(--base)}
+#panel-commander .cc-ops-pane .command-center-status-card,#panel-commander .cc-ops-pane .command-center-mini-card,#panel-commander .cc-ops-matrix-card,#panel-commander .cc-ops-bottom-grid>*{border:1px solid var(--line);border-radius:20px;background:var(--card);box-shadow:var(--shadow)}
+#panel-commander .cc-ops-pane .command-center-status-card{background:linear-gradient(135deg,color-mix(in srgb,var(--blue) 8%,var(--card)),var(--card) 62%)}
+#panel-commander .cc-ops-pane .command-center-status-card,#panel-commander .cc-ops-pane .command-center-mini-card{padding:20px}
+#panel-commander .cc-ops-pane .command-center-stat{background:var(--soft);border:1px solid var(--line);border-radius:14px}
+#panel-commander .cc-ops-pane .command-center-stat strong,#panel-commander .cc-ops-pane .command-center-card-title,#panel-commander .cc-ops-pane .command-center-stat-label{color:var(--ink)}
+#panel-commander .cc-ops-pane .cc-infra-pulse{border-top-color:var(--line)}
+#panel-commander .cc-ops-pane .cc-infra-pill{background:var(--soft);border-color:var(--line);color:var(--secondary)}
+#panel-commander .cc-ops-pane .cc-op-grid-wide{gap:10px}
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card{background:var(--soft);border:1px solid var(--line);border-radius:16px;box-shadow:none}
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card:hover{border-color:color-mix(in srgb,var(--blue) 45%,var(--line));background:color-mix(in srgb,var(--blue) 5%,var(--card))}
+#panel-commander .cc-probes-pane{background:var(--base);padding:22px}
+#panel-commander .cc-probes-strip,#panel-commander .cc-probe-strategy-card,#panel-commander .cc-probe-section-card,#panel-commander .cc-probe-op-card,#panel-commander .cc-probe-record-fold{border:1px solid var(--line);background:var(--card);box-shadow:var(--shadow);border-radius:20px}
+#panel-commander .cc-probes-strip{padding:14px 17px;color:var(--secondary)}
+#panel-commander .cc-probe-op-pill{border-color:var(--line);background:var(--card);color:var(--secondary)}
+#panel-commander .cc-probe-op-pill.is-active{background:var(--blue);border-color:var(--blue);color:#fff}
+#panel-commander .cc-probe-section-head{background:color-mix(in srgb,var(--soft) 72%,var(--card));border-bottom-color:var(--line)}
+#panel-commander .cc-probe-op-slug,#panel-commander .cc-probe-stat-box strong,#panel-commander .cc-probe-col-title{color:var(--ink)}
+#panel-commander .cc-probe-stat-box,#panel-commander .cc-probe-policy-col,#panel-commander .cc-probe-headroom-row{background:var(--soft);border-color:var(--line)}
+#panel-commander .cc-probe-op-snippet.is-fact{background:color-mix(in srgb,var(--blue) 5%,var(--card));border-color:var(--line)}
+#panel-commander .harness-strip-bar{padding:14px 17px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--blue) 4%,var(--card));color:var(--secondary)}
+#panel-commander .harness-doc-form{padding:22px;border:1px solid var(--line);border-radius:20px;background:var(--card);box-shadow:var(--shadow)}
+#panel-commander .harness-doc-form .cmd-mini-field>span,#panel-commander .harness-doc-form label>span{color:var(--secondary)}
+#panel-commander .harness-doc-form textarea,#panel-commander .harness-doc-form input,#panel-commander .harness-doc-form select{border-color:var(--line);background:var(--base);color:var(--ink);border-radius:12px}
+#panel-commander .harness-settings-pane{padding:18px 0 0}
+#panel-commander .harness-quota-banner{border:1px solid color-mix(in srgb,var(--blue) 22%,var(--line));background:linear-gradient(135deg,color-mix(in srgb,var(--blue) 11%,var(--card)),var(--card));color:var(--ink);box-shadow:var(--shadow)}
+#panel-commander .harness-subtabs-bar{background:var(--soft);border-radius:18px;padding:4px}
+#panel-commander .harness-subtabs-bar .harness-tab{color:var(--secondary);border-radius:14px}
+#panel-commander .harness-subtabs-bar .harness-tab.is-active{color:var(--blue);background:var(--card);box-shadow:0 2px 7px #142a5214}
+#panel-commander .harness-stream-list .harness-stream-row,#panel-commander .harness-stream-list .command-center-event-row,#panel-commander .harness-stream-list .command-center-task-row{border-color:var(--line);background:var(--card)}
+@media(max-width:1000px){#panel-commander .harness-grid.cc-grid-v2{display:block;min-height:0}#panel-commander .harness-rail{min-height:0;margin-bottom:12px}#panel-commander .harness-stage{min-height:0}#panel-commander .harness-stage-head{padding:17px}#panel-commander .harness-scroll-pane,#panel-commander .cc-ops-pane,#panel-commander .cc-probes-pane{padding:14px}}
