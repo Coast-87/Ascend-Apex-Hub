@@ -38,6 +38,7 @@ const state = {
   onboardSubKind: 'probe',
   confirmHandler: null,
   profileBusy: false,
+  profileTrigger: null,
   tickTimer: null,
 };
 
@@ -2891,8 +2892,11 @@ function bindEvents() {
   const closeProfile = () => {
     const modal = byId('profile-modal');
     if (modal) modal.hidden = true;
+    if (state.profileTrigger instanceof HTMLElement) state.profileTrigger.focus();
+    state.profileTrigger = null;
   };
   const openProfile = () => {
+    state.profileTrigger = document.activeElement;
     const me = state.me?.user || {};
     const ws = state.activeWorkspace || {};
     const displayName = me.display_name || me.username || '成员';
@@ -2950,9 +2954,9 @@ function bindEvents() {
     if (newPassword && newPassword.length < 8) return showToast('新密码至少需要 8 位', 'warn');
     state.profileBusy = true;
     const save = byId('btn-profile-save');
+    const currentName = state.me?.user?.display_name || state.me?.user?.username || '';
     if (save) { save.disabled = true; save.textContent = '保存中…'; }
     try {
-      const currentName = state.me?.user?.display_name || state.me?.user?.username || '';
       if (displayName !== currentName) {
         const result = await apiFetch('/api/v1/auth/profile', { method: 'PATCH', body: JSON.stringify({ display_name: displayName }) });
         state.me.user.display_name = result?.user?.display_name || displayName;
@@ -2966,7 +2970,7 @@ function bindEvents() {
       closeProfile();
     } catch (err) {
       if (byId('profile-hint')) byId('profile-hint').textContent = err.message || '保存失败，请稍后重试';
-      showToast(err.message || '保存失败', 'error');
+      showToast(newPassword && displayName !== currentName ? '显示名称已更新，但密码修改失败' : (err.message || '保存失败'), 'error');
     } finally {
       state.profileBusy = false;
       if (save) { save.disabled = false; save.textContent = '保存设置'; }
@@ -3567,7 +3571,8 @@ function bindEvents() {
   // Escape closes modals / drawer
   window.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
-    if (!byId('confirm-modal')?.hidden) closeConfirm();
+    if (!byId('profile-modal')?.hidden) closeProfile();
+    else if (!byId('confirm-modal')?.hidden) closeConfirm();
     else if (!byId('diff-modal')?.hidden) byId('diff-modal').hidden = true;
     else if (!byId('onboard-modal')?.hidden) closeOnboardingModal();
     else if (!byId('op-drawer')?.hidden) closeOpDrawer();

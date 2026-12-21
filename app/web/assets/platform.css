@@ -1548,21 +1548,21 @@ a:hover {
 .profile-card-title { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 37px; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 12px; font-weight: 650; letter-spacing: .01em; text-align: left; }
 .profile-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 44px; border-top: 1px solid color-mix(in srgb, var(--border) 76%, transparent); color: var(--text-secondary); font-size: 13px; }
 .profile-row strong { color: var(--text-primary); font-size: 13px; font-weight: 550; }
-.profile-row input { min-width: 0; width: 230px; border: 0; outline: 0; padding: 8px 0; background: transparent; color: var(--text-primary); font: inherit; text-align: right; }
+.profile-row input { min-width: 0; width: min(230px, 58%); border: 0; outline: 0; padding: 8px 0; background: transparent; color: var(--text-primary); font: inherit; text-align: right; }
 .profile-row input:focus { color: var(--cobalt); }
 .profile-password-toggle { cursor: pointer; }
 .profile-password-toggle span:last-child { color: var(--cobalt); font-weight: 550; }
 .profile-password-toggle b { display: inline-block; margin-left: 4px; font-size: 20px; font-weight: 400; line-height: 10px; transform: translateY(1px); transition: transform .16s ease; }
 .profile-password-toggle[aria-expanded="true"] b { transform: rotate(90deg) translateX(-1px); }
 .profile-password-panel { padding-bottom: 3px; }
-.profile-password-row input { width: 210px; }
+.profile-password-row input { width: min(210px, 58%); }
 .profile-hint { padding: 7px 0 9px; }
 .profile-actions { padding: 3px 2px 1px; }
 .profile-logout { width: 100%; min-height: 34px; margin: 1px 0 0; padding: 5px 12px 2px; border: 0; border-radius: 10px; background: transparent; color: var(--text-muted); text-align: center; justify-content: center; font-size: 12px; box-shadow: none; }
 .profile-logout::before { content: ''; width: 5px; height: 5px; margin-right: 7px; border-radius: 50%; background: var(--crimson); opacity: .8; }
 .profile-logout:hover { color: var(--crimson); background: transparent; filter: none; }
 .profile-logout:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
-@media (max-width: 520px) { .modal-backdrop { padding: 12px; } .profile-context-grid { grid-template-columns: 1fr; } .profile-dialog { max-height: 92vh; } }
+@media (max-width: 520px) { .modal-backdrop { padding: 12px; } .profile-context-grid { grid-template-columns: 1fr; } .profile-dialog { max-height: 92vh; } .profile-row { gap: 8px; } .profile-row input { width: min(100%, 58%); } }
 
 /* Onboarding Modal Specifics */
 .token-strip {
