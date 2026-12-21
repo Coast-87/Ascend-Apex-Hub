@@ -363,7 +363,7 @@ html,body{height:auto!important;min-height:100%;overflow-y:auto!important;overfl
 #desk{height:auto;min-height:100dvh;overflow:visible}
 #desk main{height:auto;min-height:100dvh;overflow:visible}
 #pages{height:auto;min-height:100dvh;max-height:none;overflow:visible!important}
-#panel-commander .cc-shell-v2,#panel-commander .harness-grid,#panel-commander .harness-stage{height:auto;max-height:none;overflow:visible}
+#panel-commander .cc-shell-v2,#panel-commander .harness-grid{height:auto;max-height:none;overflow:visible}
 #panel-commander .harness-stage-pane{max-height:none;overflow:visible}
 @media(min-width:1001px){
   #desk{min-height:100dvh}
