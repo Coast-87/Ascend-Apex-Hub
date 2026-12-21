@@ -259,7 +259,17 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     }
     return box;
   }
+  function renderCurrent() {
+    const root = $('current'), slug = topic.op_slug, op = state.opConfigMap.get(slug);
+    const row = (data.sources.standings || []).find(x => x.op === slug);
+    root.replaceChildren(el('h3', '', slug ? '当前算子' : '全局总览'));
+    if (!slug) { root.append(el('small', '', '选择算子可查看单题指标')); return; }
+    const stats = el('div', 'co-stats');
+    for (const [label,val] of [['排名',op?.online_rank ? '#'+op.online_rank : '—'],['最高分',row?.score ?? op?.main_best_score ?? '—'],['相关性 ρ',op?.corr_rho?.toFixed?.(2) ?? '—']]) { const cell=el('div'); cell.append(el('small','',label),el('b','',val)); stats.append(cell); }
+    root.append(el('strong','',op?.display_name || slug),stats);
+  }
   function render() {
+    renderCurrent();
     select('op', data.ops, topic.op_slug, '全局总览');
     select('bucket', data.buckets, topic.bucket_key, '全部分桶');
     $('bucket').hidden = !data.buckets.length;
@@ -598,6 +608,11 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     if (!picker.contains(e.target) && e.target !== $('mention')) picker.hidden = true;
   });
   return {
+    openOperator: (op_slug) => {
+      if (busy) return false;
+      switchTo({ op_slug, bucket_key: '' });
+      return true;
+    },
     open: () => {
       if (data && document.activeElement === input) return;
       run(() => refresh(remembered.get(scope()), !data));

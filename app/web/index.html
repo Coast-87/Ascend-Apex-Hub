@@ -15,195 +15,115 @@
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
   <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=14">
-  <link rel="stylesheet" href="/manage/assets/workbench.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/council.css?v=1">
-  <script type="module" src="/manage/assets/platform.js?v=41"></script>
+  <link rel="stylesheet" href="/manage/assets/workbench.css?v=2">
+  <link rel="stylesheet" href="/manage/assets/council.css?v=2">
+  <script type="module" src="/manage/assets/platform.js?v=42"></script>
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Topbar -->
-    <header class="topbar">
-      <div class="topbar-left">
-        <span class="brand-lockup">
-          <span class="brand-mark" aria-hidden="true">
-            <img src="/manage/assets/apex-icon-64.png?v=3" alt="" width="30" height="30">
-          </span>
-          <span>Ascend Apex</span>
-        </span>
-        <span class="topbar-sep" aria-hidden="true">/</span>
-        <span class="team-name-static" id="team-name-static">加载中...</span>
-        <select class="team-switcher" id="team-switcher" aria-label="切换战队" hidden></select>
-      </div>
-
-      <nav class="topbar-tabs" role="tablist" aria-label="工作台主导航">
-        <button class="nav-tab is-active" id="tab-btn-progress" role="tab" aria-selected="true" data-tab="progress" type="button">冲榜进度</button>
-        <button class="nav-tab" id="tab-btn-compute" role="tab" aria-selected="false" data-tab="compute" type="button">算力与提测</button>
-        <button class="nav-tab" id="tab-btn-commander" role="tab" aria-selected="false" data-tab="commander" type="button">总指挥与探针</button>
-        <button class="nav-tab" id="tab-btn-team" role="tab" aria-selected="false" data-tab="team" type="button">战队与知识库</button>
-      </nav>
-
-      <nav class="quick-nav" aria-label="快速访问">
-        <button data-jump="progress" data-dest="activity-feed">团队动态</button>
-        <button data-jump="compute" data-dest="filter-run-op">实验流水</button>
-        <button data-jump="team" data-dest="skills-pending-review-section">待审提案</button>
-      </nav>
-      <div class="topbar-right">
-        <button class="icon-btn" id="theme-toggle" type="button" title="切换深色 / 浅色主题" aria-label="切换主题">
-          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-          </svg>
-        </button>
-        <div class="user-chip">
-          <span class="user-avatar" id="user-avatar">--</span>
-          <span class="user-name" id="user-name">--</span>
-          <span class="badge badge-neutral" id="user-role-badge">队员</span>
+  <div id="wall" aria-hidden="true"></div>
+  <div id="desk">
+    <main>
+      <aside id="sidebar">
+        <div class="dots"><i></i><i></i><i></i><div class="grow"></div>
+          <button id="collapse" aria-label="收起侧栏"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#panel-left"></use></svg></button>
         </div>
-        <button class="btn btn-ghost btn-sm" id="btn-logout" type="button">退出</button>
-      </div>
-    </header>
-
-    <!-- Main Workspace -->
-    <main class="workspace-main">
-      <div class="work-heading">
-        <h1 id="work-title">冲榜进度</h1>
-        <button class="btn btn-primary" id="btn-open-onboard" type="button">＋ 接入节点</button>
-      </div>
-      <!-- Tab 1: 冲榜进度 -->
-      <section class="tab-panel" id="panel-progress" role="tabpanel" aria-labelledby="tab-btn-progress">
-        <div class="work-overview">
-          <section class="panel-card standings">
-            <div class="work-row">
-              <h2 id="rank-title">战队总排名</h2>
-              <div id="rank-range" aria-label="历史范围">
-                <button data-days="1">24 小时</button>
-                <button data-days="7" aria-pressed="true">7 天</button>
-                <button data-days="30">30 天</button>
+        <div class="brand"><img src="/manage/assets/apex-icon-64.png?v=3" alt="">
+          <div><strong>Ascend Apex</strong><small id="team-name-static"></small>
+            <select id="team-switcher" aria-label="切换战队" hidden></select></div>
+        </div>
+        <label>工作台</label>
+        <nav role="tablist" aria-label="工作台主导航"><button class="navitem" data-tab="progress" id="tab-btn-progress" role="tab" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chart-no-axes-combined"></use></svg>冲榜进度</button>
+<button class="navitem" data-tab="compute" id="tab-btn-compute" role="tab" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#cpu"></use></svg>算力与提测</button>
+<button class="navitem" data-tab="commander" id="tab-btn-commander" role="tab" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#messages-square"></use></svg>总指挥与探针</button>
+<button class="navitem" data-tab="team" id="tab-btn-team" role="tab" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#book-open"></use></svg>战队与知识库</button></nav>
+        <label class="quick">快速访问</label>
+        <nav aria-label="快速访问">
+          <button class="navitem" data-jump="progress" id="jump-feed"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#activity"></use></svg>团队动态</button>
+          <button class="navitem" data-jump="compute" data-compute="runs"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#clipboard-list"></use></svg>实验流水</button>
+          <button class="navitem" data-jump="team" id="jump-review"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#git-pull-request"></use></svg>待审提案<em id="pending" hidden></em></button>
+        </nav>
+        <div class="grow"></div>
+        <button class="navitem" id="theme-toggle"><span class="day"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#moon"></use></svg>深色外观</span><span class="night"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#sun"></use></svg>浅色外观</span></button>
+        <button class="navitem" id="open-settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#settings"></use></svg>设置</button>
+        <div class="account flex"><span class="avatar" id="user-avatar"></span>
+          <div class="grow"><b id="user-name"></b><br><small id="user-role-badge"></small></div>
+          <button id="btn-logout" title="退出登录" aria-label="退出登录"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#arrow-up-from-line"></use></svg></button>
+        </div>
+      </aside>
+      <article id="pages">
+        <header>
+          <div class="flex">
+            <button id="expand" aria-label="打开侧栏" aria-controls="sidebar"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#panel-left"></use></svg></button>
+            <button id="account-menu" class="onlymobile" aria-label="战队与账户"><img width="35" alt="" src="/manage/assets/apex-icon-64.png?v=3"></button>
+            <h1 id="work-title">冲榜进度</h1>
+          </div>
+          <div class="tools">
+            <small id="sse-status"><i class="dot dot-amber" id="sse-dot"></i><span id="sse-label">连接中</span></small>
+            <button class="tool" id="btn-refresh-progress" aria-label="刷新当前页面"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#refresh-cw"></use></svg></button>
+            <button class="primary" id="btn-open-onboard"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#plus"></use></svg>接入节点</button>
+            <button class="primary" id="page-action" hidden><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#plus"></use></svg><span></span></button>
+          </div>
+        </header>
+      <div class="page" id="panel-progress" role="tabpanel" aria-labelledby="tab-btn-progress">
+        <div class="grid">
+          <section class="rank">
+            <div class="title"><h2 id="rank-title">战队总排名</h2>
+              <div class="segment" id="rank-range" aria-label="历史范围">
+                <button data-days="1">24 小时</button><button data-days="7" aria-pressed="true">7 天</button><button data-days="30">30 天</button>
               </div>
             </div>
-            <div class="rank-readout">
-              <strong id="kpi-rank">--</strong>
-              <span id="rank-change"></span>
-              <span id="kpi-gap"></span>
-              <button class="btn btn-ghost btn-xs" id="btn-kpi-board-action" type="button" hidden>绑定队名</button>
+            <div class="value"><strong id="kpi-rank">—</strong><span class="flex gain" id="rank-change"></span>
+              <small id="kpi-gap"></small><button class="blue" id="btn-kpi-board-action" hidden>绑定队名</button>
             </div>
-            <div id="rank-chart"></div>
-            <div id="rank-labels"></div>
+            <div class="plot" id="rank-chart"></div>
           </section>
-          <section class="panel-card resources">
-            <div class="work-row">
-              <h2>资源概况</h2>
-              <button class="btn btn-ghost btn-xs" data-jump="compute">算力池 ›</button>
+          <section class="status">
+            <div class="title"><h2>资源概况</h2><button class="muted" data-jump="compute" aria-label="打开算力池"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button></div>
+            <div class="resource"><svg class="rings" viewBox="-92 -92 184 184" id="resource-rings" aria-hidden="true"></svg><div class="metrics" id="resource-values"></div></div>
+            <div class="spread strip"><button data-jump="team" data-team="rules"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#package-check"></use></svg><span id="kpi-skill-ver"></span></button><span id="kpi-skill-status"></span></div>
+          </section>
+          <section class="ops">
+            <div class="title"><h2>算子战局</h2><label class="flex ghost muted"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#list-filter"></use></svg>
+              <select id="op-filter" aria-label="筛选算子"><option value="all">全部</option><option value="active">优化中</option><option value="sealed">前五或封口</option></select><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-down"></use></svg></label>
             </div>
-            <div class="resource-body">
-              <svg viewBox="0 0 160 160" id="resource-rings" aria-hidden="true"></svg>
-              <div id="resource-values"></div>
+            <div class="table">
+              <div class="line head"><span>算子</span><span>排名</span><span>最高分</span><span>距榜首</span><span>优化方向</span></div>
+              <div id="ops-active-matrix"></div><div class="empty-state" id="ops-empty" hidden>暂无匹配的算子</div>
             </div>
-            <div class="work-row resource-foot">
-              <span>动态规则 <b id="kpi-skill-ver">--</b></span>
-              <span id="kpi-skill-status"></span>
-            </div>
+            <button class="foot" id="more-ops" hidden></button>
+          </section>
+          <section class="feed">
+            <div class="title"><h2>团队动态</h2><button class="blue" id="more-events">查看全部</button></div>
+            <div class="timeline" id="activity-feed"></div>
           </section>
         </div>
-
-        <!-- 2-Column Battle Board + SSE Feed -->
-        <div class="progress-grid">
-          <div class="panel-card">
-            <div class="panel-header">
-              <div class="panel-title-group">
-                <h2 class="panel-title">算子战局</h2>
-                <span class="panel-subtitle">选择算子查看分桶与实验详情</span>
-              </div>
-              <div class="panel-actions">
-                <button class="btn btn-sm" id="btn-refresh-progress" type="button">刷新战局</button>
-              </div>
-            </div>
-            <div class="panel-body">
-              <div class="ops-matrix" id="ops-active-matrix"></div>
-              <div class="empty-state" id="ops-empty" hidden>暂无算子战局数据，请先同步看板或初始化题目配置。</div>
-
-              <details class="sealed-ops-details" id="ops-sealed-wrap" hidden>
-                <summary class="sealed-ops-summary" id="ops-sealed-summary">已稳居前 5 / 已封口题目 (0)</summary>
-                <div class="sealed-ops-body">
-                  <div class="ops-matrix" id="ops-sealed-matrix"></div>
-                </div>
-              </details>
-            </div>
-          </div>
-
-          <aside class="panel-card feed-panel" aria-label="团队动态">
-            <div class="panel-header">
-              <div class="panel-title-group">
-                <h2 class="panel-title">团队动态</h2>
-              </div>
-              <span class="sse-status" id="sse-status">
-                <span class="dot dot-amber" id="sse-dot" aria-hidden="true"></span>
-                <span id="sse-label">连接中</span>
-              </span>
-            </div>
-            <div class="feed-list" id="activity-feed">
-              <div class="empty-state">等待实时事件...</div>
-            </div>
-          </aside>
+      </div>
+      <div class="page" id="panel-compute" role="tabpanel" aria-labelledby="tab-btn-compute" hidden>
+        <div class="grid compute" id="compute-home">
+          <section class="wide">
+            <div class="title"><h2>算力池</h2><button class="muted" data-compute="nodes">节点管理 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button></div>
+            <div class="value"><strong id="node-ratio"></strong><small>设备在线</small><div class="grow"></div><small>平均 AI Core 利用率　<b id="core-average"></b></small></div>
+            <div class="rack" id="chips"></div>
+          </section>
+          <section>
+            <div class="title"><h2>实验与提测流水</h2><div class="segment"><button data-channel="all" aria-pressed="true">全部</button><button data-channel="main" aria-pressed="false">主号</button><button data-channel="probe" aria-pressed="false">探针</button></div></div>
+            <div class="table"><div class="line head"><span>实验</span><span>算子</span><span>分桶</span><span>提交人</span><span>回传分</span><span>裁决</span></div><div id="recent-runs"></div></div>
+            <button class="foot" data-compute="runs">查看全部流水 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button>
+          </section>
+          <section class="queue">
+            <div class="title"><h2>算力队列</h2><button class="muted" data-compute="nodes"><span id="queue-count"></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button></div>
+            <div id="waiting"></div>
+            <div class="title channels"><h2>提测通道</h2><button data-compute="judge" aria-label="管理提测通道"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button></div>
+            <div id="channel-summary"></div>
+          </section>
         </div>
-      </section>
-
-      <!-- Tab 2: 算力与提测 -->
-      <section class="tab-panel" id="panel-compute" role="tabpanel" aria-labelledby="tab-btn-compute" hidden>
-        <!-- V2 Creative Silicon Cluster & Dual-Channel Isolation Hero -->
-        <div class="compute-hero">
-          <div class="compute-titanium-card">
-            <div class="compute-tit-head">
-              <div>
-                <div class="hero-tit-eyebrow">Ascend 910B · 算力节点</div>
-                <div class="compute-tit-metrics">
-                  <span class="compute-tit-big mono num" id="compute-hero-online">0 / 0</span>
-                  <span class="compute-tit-pill mono num" id="compute-hero-aicore">均载 --%</span>
-                  <span class="compute-tit-pill is-quiet mono num" id="compute-hero-queue-stat">队列 0</span>
-                </div>
-              </div>
-              <span class="ai-live-chip compute-bus-chip"><i class="ai-pulse-dot"></i>物理卡锁护航</span>
-            </div>
-            <div class="silicon-bus-track" aria-hidden="true">
-              <span class="silicon-bus-pulse"></span>
-              <span class="silicon-bus-pulse is-delay"></span>
-            </div>
-            <div class="compute-die-rack" id="compute-die-rack" aria-label="NPU 刀片阵列实时状态"></div>
-          </div>
-
-          <div class="kpi-card compute-gate-card">
-            <div class="kpi-label">
-              <span>双通道提测隔离闸门</span>
-              <span class="badge badge-emerald">Cookie 零上云</span>
-            </div>
-            <div class="isolation-flow" aria-label="探针与主号隔离流程">
-              <div class="iso-node is-probe">
-                <span class="iso-dot"></span>
-                <span class="iso-title">探针隔离池</span>
-                <span class="iso-sub mono num" id="compute-gate-probes">0 在线</span>
-              </div>
-              <div class="iso-link" aria-hidden="true"><span></span></div>
-              <div class="iso-node is-gate">
-                <span class="iso-dot"></span>
-                <span class="iso-title">6条件闸门</span>
-                <span class="iso-sub mono">自动核验</span>
-              </div>
-              <div class="iso-link is-emerald" aria-hidden="true"><span></span></div>
-              <div class="iso-node is-main">
-                <span class="iso-dot"></span>
-                <span class="iso-title">主号冲榜盾</span>
-                <span class="iso-sub mono num" id="compute-gate-remain">剩 --</span>
-              </div>
-            </div>
-            <div class="compute-gate-foot">
-              <span class="panel-subtitle">探针先探 · 去噪复验 · 达标自动晋升主号</span>
-              <span class="mono num panel-subtitle" id="compute-gate-cookie">主号 Cookie --</span>
-            </div>
-          </div>
+        <div id="compute-tools" class="spread subbar" hidden>
+          <button class="blue" data-compute="home"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-left"></use></svg>返回总览</button>
+          <div class="segment"><button data-compute="nodes" aria-pressed="true">节点管理</button><button data-compute="judge" aria-pressed="false">提测通道</button><button data-compute="runs" aria-pressed="false">实验流水</button></div>
         </div>
-
+        <div class="operational" id="compute-admin" hidden>
         <!-- Section 1: NPU 算力池 -->
-        <div class="panel-card">
+        <div data-pane="nodes" class="panel-card" hidden>
           <div class="panel-header">
             <div class="panel-title-group">
               <h2 class="panel-title">NPU 算力池</h2>
@@ -249,7 +169,7 @@
         </div>
 
         <!-- Section 2: 本地提测端与仲裁队列 -->
-        <div class="panel-card">
+        <div data-pane="judge" class="panel-card" hidden>
           <div class="panel-header">
             <div class="panel-title-group">
               <h2 class="panel-title">本地提测端与仲裁队列</h2>
@@ -326,7 +246,7 @@
         </div>
 
         <!-- Section 3: 实验与提测流水 -->
-        <div class="panel-card">
+        <div data-pane="runs" class="panel-card" hidden>
           <div class="panel-header">
             <div class="panel-title-group">
               <h2 class="panel-title">实验与提测流水</h2>
@@ -372,77 +292,28 @@
             </table>
           </div>
         </div>
-      </section>
-
-      <!-- Tab 3: 战队与知识库 -->
-      <section class="tab-panel" id="panel-team" role="tabpanel" aria-labelledby="tab-btn-team" hidden>
-        <!-- V2 Creative Knowledge Evolution Flywheel & Team Constellation -->
-        <div class="kb-flywheel-hero">
-          <div class="kb-titanium-card">
-            <div class="kb-tit-top">
-              <div class="kb-orb-wrap" aria-hidden="true">
-                <span class="kb-orb-ring r1"></span>
-                <span class="kb-orb-ring r2"></span>
-                <span class="kb-orb-core"></span>
-              </div>
-              <div class="kb-tit-info">
-                <div class="hero-tit-eyebrow">战队知识库 · 主战技能包</div>
-                <div class="kb-tit-title-row">
-                  <span class="kb-tit-ver mono num" id="kb-hero-kit-ver">v2.5.1</span>
-                  <span class="compute-tit-pill mono num" id="kb-hero-dyn-ver">动态规则 v0</span>
-                </div>
-                <div class="kb-tit-sub">证据自动提炼 → LLM 候选提案 → 队长审核门禁 → 全员热更新</div>
-              </div>
-            </div>
-            <div class="kb-pipeline" aria-label="知识库演化流水线">
-              <div class="kb-stage is-review">
-                <span class="kb-stage-num mono num" id="kb-stage-review">0</span>
-                <span class="kb-stage-lbl">待审核提案</span>
-              </div>
-              <span class="kb-stage-arrow" aria-hidden="true">›</span>
-              <div class="kb-stage is-canary">
-                <span class="kb-stage-num mono num" id="kb-stage-canary">0</span>
-                <span class="kb-stage-lbl">灰度验证</span>
-              </div>
-              <span class="kb-stage-arrow" aria-hidden="true">›</span>
-              <div class="kb-stage is-active">
-                <span class="kb-stage-num mono num" id="kb-stage-active">0</span>
-                <span class="kb-stage-lbl">已生效规则</span>
-              </div>
-              <span class="kb-stage-arrow" aria-hidden="true">›</span>
-              <div class="kb-stage is-audit">
-                <span class="kb-stage-num mono num" id="kb-stage-audit">0</span>
-                <span class="kb-stage-lbl">仲裁 / 审计</span>
-              </div>
-            </div>
-          </div>
-
-          <div class="kpi-card kb-team-card">
-            <div class="kpi-label">
-              <span>战队协作星图</span>
-              <span class="ai-live-chip"><i class="ai-pulse-dot"></i>MCP 同步</span>
-            </div>
-            <div class="kb-avatar-stack" id="kb-avatar-stack" aria-label="战队成员头像阵列"></div>
-            <div class="kb-team-stats">
-              <div class="kb-stat-pill">
-                <span class="kb-stat-val mono num" id="kb-stat-members">0</span>
-                <span class="kb-stat-lbl">队员</span>
-              </div>
-              <div class="kb-stat-pill">
-                <span class="kb-stat-val mono num" id="kb-stat-mcp">0</span>
-                <span class="kb-stat-lbl">在线 Agent</span>
-              </div>
-              <div class="kb-stat-pill">
-                <span class="kb-stat-val mono num" id="kb-stat-active-cap">0/25</span>
-                <span class="kb-stat-lbl">规则槽位</span>
-              </div>
-            </div>
-          </div>
         </div>
-
-        <div class="team-grid">
-          <!-- Card 1: 成员与邀请 -->
-          <div class="panel-card">
+      </div>
+      <div class="page" id="panel-team" role="tabpanel" aria-labelledby="tab-btn-team" hidden>
+        <div class="spread subbar">
+          <div class="segment"><button data-team="books" aria-pressed="true">知识库</button><button data-team="members" aria-pressed="false">成员与邀请</button><button data-team="agents" aria-pressed="false">在线 Agent</button><button data-team="policy" aria-pressed="false">自动化策略</button></div>
+          <button class="muted" data-team="rules"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#sliders-horizontal"></use></svg>规则管理</button>
+        </div>
+        <section class="books" id="books">
+          <div class="proposals">
+            <div class="title"><h2>规则提案</h2><button id="search-toggle" aria-label="搜索规则"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#search"></use></svg></button></div>
+            <input id="rule-query" placeholder="搜索提案、算子或触发条件" type="search" aria-label="搜索提案" hidden>
+            <div class="flex modes" id="rule-tabs"><div class="segment"><button data-rules="review" aria-pressed="true">待审</button><button data-rules="canary" aria-pressed="false">灰度</button><button data-rules="active" aria-pressed="false">生效</button><button data-rules="audit" aria-pressed="false">审计</button></div></div>
+            <div class="grow" id="proposals"></div>
+            <button class="skill-summary" data-team="rules"><span class="flex"><span class="mini purple"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#package-check"></use></svg></span>
+              <span><b id="kb-hero-kit-ver"></b><br><small id="kb-hero-dyn-ver"></small></span></span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chevron-right"></use></svg></button>
+            <button class="spread members" data-team="members"><span class="flex" id="kb-avatar-stack"></span>
+              <small><span id="kb-stat-members"></span> 名成员 · <span id="kb-stat-mcp"></span> 个 Agent 在线</small></button>
+          </div>
+          <div class="paper" id="rule-paper"></div>
+        </section>
+        <div class="operational" id="team-admin" hidden>
+          <div data-pane="members" class="panel-card" hidden>
             <div class="panel-header">
               <div class="panel-title-group">
                 <h2 class="panel-title">成员与邀请</h2>
@@ -525,6 +396,27 @@
                 </table>
               </div>
 
+              <div id="invites-list-wrap" hidden>
+                <div class="drawer-section-head">
+                  <h3 class="drawer-section-title">有效邀请链接</h3>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>身份</th>
+                        <th>已用 / 上限</th>
+                        <th>有效期至</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="invites-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div data-pane="agents" class="panel-card" hidden>
               <div class="drawer-section">
                 <div class="drawer-section-head">
                   <h3 class="drawer-section-title">在线 MCP Agent</h3>
@@ -547,30 +439,8 @@
                   </table>
                 </div>
               </div>
-
-              <div id="invites-list-wrap" hidden>
-                <div class="drawer-section-head">
-                  <h3 class="drawer-section-title">有效邀请链接</h3>
-                </div>
-                <div class="table-wrap">
-                  <table class="data-table">
-                    <thead>
-                      <tr>
-                        <th>身份</th>
-                        <th>已用 / 上限</th>
-                        <th>有效期至</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody id="invites-tbody"></tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
           </div>
-
-          <!-- Card 2: 自动化策略 -->
-          <div class="panel-card">
+          <div data-pane="policy" class="panel-card" hidden>
             <div class="panel-header">
               <div class="panel-title-group">
                 <h2 class="panel-title">自动化策略</h2>
@@ -626,10 +496,8 @@
               </form>
             </div>
           </div>
-        </div>
-
         <!-- Card 3: Skill 热更新与自动知识库 -->
-        <div class="panel-card">
+        <div data-pane="rules" class="panel-card" hidden>
           <div class="panel-header">
             <div class="panel-title-group">
               <h2 class="panel-title">Skill 热更新与自动知识库</h2>
@@ -705,10 +573,9 @@
             </div>
           </div>
         </div>
-      </section>
-
-      <!-- Tab 4: 总指挥与探针 (Chat-First Apple Pro V2 Redesign) -->
-      <section class="tab-panel" id="panel-commander" role="tabpanel" aria-labelledby="tab-btn-commander" hidden>
+        </div>
+      </div>
+      <section class="operational" id="panel-commander" role="tabpanel" aria-labelledby="tab-btn-commander" hidden>
         <div class="harness-shell cc-shell-v2">
           <!-- Single-row Clean Top Bar -->
           <div class="harness-topbar cc-topbar-v2">
@@ -748,6 +615,7 @@
             </div>
             <div class="co-layout">
               <div class="co-chat">
+                <div class="co-heading"><img src="/manage/assets/ling.png?v=1" alt=""><strong>凌峰</strong><small>总指挥</small></div>
                 <div id="co-log" role="log" aria-label="对话记录" aria-live="polite"></div>
                 <div class="co-compose">
                   <div id="co-people" aria-label="选择发言人"></div>
@@ -761,6 +629,8 @@
                 </div>
               </div>
               <aside id="co-info">
+                <div class="co-sheet" id="co-current"></div>
+                <div class="co-sheet">
                 <h3>上下文与记忆</h3>
                 <div id="co-topic"></div>
                 <h4>个人约定</h4>
@@ -771,6 +641,7 @@
                 <div id="co-facts"></div>
                 <p>仅本人可见。消息和有效约定将发给战队配置的模型。同一范围的新会话只沿用已确认的约定。</p>
                 <p>三位 AI 顾问可能共用模型。这里的答复不会执行指令或提测。</p>
+                </div>
               </aside>
             </div>
             <dialog id="co-confirm">
@@ -1229,18 +1100,21 @@
           </div>
         </div>
       </section>
+      </article>
+      <nav class="onlymobile tabs" aria-label="手机端导航"><button class="navitem" data-tab="progress" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#chart-no-axes-combined"></use></svg>进度</button>
+<button class="navitem" data-tab="compute" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#cpu"></use></svg>算力</button>
+<button class="navitem" data-tab="commander" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#messages-square"></use></svg>总指挥</button>
+<button class="navitem" data-tab="team" ><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#book-open"></use></svg>战队</button></nav>
     </main>
   </div>
-
   <!-- Right Slide-Over Op Detail Drawer -->
-  <div class="drawer-backdrop" id="op-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-op-title" hidden>
+  <div class="operational drawer-backdrop" id="op-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-op-title" hidden>
     <div class="drawer-sheet">
       <div class="drawer-header">
         <div>
           <div class="op-name-wrap">
             <h2 class="modal-title" id="drawer-op-title">--</h2>
             <span class="badge badge-neutral mono num" id="drawer-op-diff">×1</span>
-            <span class="badge badge-cobalt mono num" id="drawer-op-rank">#--</span>
             <span class="mono num op-rev" id="drawer-op-rev">rev#0</span>
           </div>
           <div class="panel-subtitle mono" id="drawer-op-slug">--</div>
@@ -1259,27 +1133,21 @@
         <div class="alert-banner alert-error" id="drawer-calibrate-banner" hidden></div>
 
         <div class="drawer-kpi-row">
+          <div class="drawer-stat"><span class="drawer-stat-label">排名</span><span class="drawer-stat-val" id="drawer-op-rank">—</span></div>
           <div class="drawer-stat">
             <span class="drawer-stat-label">主号最高分</span>
             <span class="drawer-stat-val mono num" id="drawer-main-score">--</span>
           </div>
           <div class="drawer-stat">
-            <span class="drawer-stat-label">可见均值 / 隐藏估算</span>
-            <span class="drawer-stat-val mono num" id="drawer-vis-hid">-- / --</span>
-          </div>
-          <div class="drawer-stat">
-            <span class="drawer-stat-label">原始榜首</span>
-            <span class="drawer-stat-val mono num" id="drawer-leader-raw">--</span>
-          </div>
-          <div class="drawer-stat">
             <span class="drawer-stat-label">去噪榜首</span>
             <span class="drawer-stat-val mono num" id="drawer-leader-clean">--</span>
           </div>
+          <div class="drawer-stat"><span class="drawer-stat-label">距榜首</span><span class="drawer-stat-val" id="drawer-gap">—</span></div>
         </div>
 
         <div class="drawer-section">
           <div class="drawer-section-head">
-            <h3 class="drawer-section-title">分桶优化阶梯 (L1 → L4)</h3>
+            <h3 class="drawer-section-title">分桶优化阶梯</h3>
             <span class="panel-subtitle mono num" id="drawer-bucket-count">0 个桶</span>
           </div>
           <div class="table-wrap">
@@ -1303,13 +1171,23 @@
 
         <div class="drawer-section">
           <div class="drawer-section-head">
-            <h3 class="drawer-section-title">本地代理 vs 线上隐藏分相关性散点</h3>
+            <h3 class="drawer-section-title">本地与线上相关性</h3>
             <div class="panel-actions">
               <span class="badge badge-neutral mono num" id="drawer-rho-badge">ρ = --</span>
               <span class="badge badge-neutral mono num" id="drawer-tau-badge">τ = --</span>
             </div>
           </div>
           <div class="scatter-box" id="drawer-scatter-container"></div>
+        </div>
+        <details><summary>更多指标与操作</summary><div class="drawer-kpi-row">
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">可见均值 / 隐藏估算</span>
+            <span class="drawer-stat-val mono num" id="drawer-vis-hid">-- / --</span>
+          </div>
+          <div class="drawer-stat">
+            <span class="drawer-stat-label">原始榜首</span>
+            <span class="drawer-stat-val mono num" id="drawer-leader-raw">--</span>
+          </div>
         </div>
 
         <div class="captain-controls" id="drawer-captain-controls" hidden>
@@ -1323,7 +1201,9 @@
             <button class="btn btn-sm" id="btn-drawer-download-golden" type="button">下载当前基线快照</button>
           </div>
         </div>
+        </details>
       </div>
+      <div class="drawer-actions"><button class="btn" id="drawer-runs">查看实验流水</button><button class="btn btn-primary" id="drawer-ask"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=1#messages-square"></use></svg>询问总指挥</button></div>
     </div>
   </div>
 
@@ -1572,26 +1452,6 @@
       </div>
     </div>
   </div>
-
-  <!-- Mobile Floating Glass Bottom Tab Bar (<=820px only) -->
-  <nav class="mobile-bottom-nav" aria-label="手机端导航">
-    <button class="mobile-nav-item is-active" data-tab="progress" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 8-8"/><path d="M17 7h4v4"/></svg>
-      <span>进度</span>
-    </button>
-    <button class="mobile-nav-item" data-tab="compute" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>
-      <span>算力</span>
-    </button>
-    <button class="mobile-nav-item" data-tab="commander" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>
-      <span>指挥</span>
-    </button>
-    <button class="mobile-nav-item" data-tab="team" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
-      <span>知识</span>
-    </button>
-  </nav>
 
   <!-- Toast Container -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>

@@ -1,4 +1,4 @@
-import { initCouncil } from './council.js?v=2';
+import { initCouncil } from './council.js?v=3';
 /* Ascend Apex Platform — Codex Harness Style 3-Pane Command Center & Unified Probe Ledger */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -3432,5 +3432,14 @@ export function initCommanderModule(ctx) {
   hState.commandCenterRefreshTimer = window.setInterval(() => {
     refreshCommandCenterFromEvent();
   }, 15000);
-  return { loadCommanderTab };
+  function askAbout(slug) {
+    if (!isContributorOrAbove() || !slug) return false;
+    if (!council.openOperator(slug)) {
+      showToast('正在同步会话，请稍后再试。', 'info');
+      return false;
+    }
+    setStageTab('council');
+    return true;
+  }
+  return { loadCommanderTab, askAbout };
 }
