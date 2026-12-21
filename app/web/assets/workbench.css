@@ -299,3 +299,61 @@ header .tools{gap:4px}
 #panel-commander .harness-subtabs-bar .harness-tab.is-active{color:var(--blue);background:var(--card);box-shadow:0 2px 7px #142a5214}
 #panel-commander .harness-stream-list .harness-stream-row,#panel-commander .harness-stream-list .command-center-event-row,#panel-commander .harness-stream-list .command-center-task-row{border-color:var(--line);background:var(--card)}
 @media(max-width:1000px){#panel-commander .harness-grid.cc-grid-v2{display:block;min-height:0}#panel-commander .harness-rail{min-height:0;margin-bottom:12px}#panel-commander .harness-stage{min-height:0}#panel-commander .harness-stage-head{padding:17px}#panel-commander .harness-scroll-pane,#panel-commander .cc-ops-pane,#panel-commander .cc-probes-pane{padding:14px}}
+
+/* Secondary workbench pass: closer to the approved Apex prototype */
+#panel-commander .cc-ops-pane .command-center-status-card,
+#panel-commander .cc-ops-pane .command-center-status-card *,
+#panel-commander .cc-ops-pane .command-center-mini-card,
+#panel-commander .cc-ops-pane .command-center-mini-card * { color: var(--ink); }
+#panel-commander .cc-ops-pane .command-center-eyebrow,
+#panel-commander .cc-ops-pane .cc-sub-label,
+#panel-commander .cc-ops-pane .command-center-stat-label { color: var(--secondary); }
+#panel-commander .cc-ops-pane .command-center-status-card { padding: 22px; }
+#panel-commander .cc-ops-pane .command-center-status-grid { gap: 10px; }
+#panel-commander .cc-ops-pane .command-center-stat { padding: 13px 14px; }
+#panel-commander .cc-ops-pane .command-center-stat strong { font-size: 20px; }
+#panel-commander .cc-ops-pane .cc-infra-blades { min-height: 52px; }
+#panel-commander .cc-ops-pane .cc-infra-link { color: var(--blue); }
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card { padding: 14px; }
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card * { color: var(--ink); }
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card .panel-subtitle,
+#panel-commander .cc-ops-pane .cc-op-grid-wide .command-center-op-card small { color: var(--secondary); }
+#panel-commander .cc-probes-pane { gap: 16px; }
+#panel-commander .cc-probes-pane .cc-probes-strip { background: linear-gradient(135deg, color-mix(in srgb, var(--blue) 7%, var(--card)), var(--card)); }
+#panel-commander .cc-probes-pane .cc-probe-grouped-view:empty::before {
+  content: '选择一道题查看专属探针规则、共享事实与回流记录';
+  display: block; text-align: center; padding: 68px 20px; border: 1px dashed var(--line);
+  border-radius: 20px; color: var(--hint); background: var(--card);
+}
+#panel-commander .cc-probe-record-fold { padding: 0; overflow: hidden; }
+#panel-commander .cc-probe-record-fold .harness-fold-summary { padding: 16px 18px; color: var(--blue); }
+#panel-commander #harness-pane-dossier { background: var(--base); }
+#panel-commander #harness-pane-dossier .harness-strip-bar { margin-bottom: 14px; }
+#panel-commander #harness-pane-dossier .harness-doc-form {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; align-items: start;
+}
+#panel-commander #harness-pane-dossier .cc-dossier-top-row { grid-column: 1 / -1; }
+#panel-commander #harness-pane-dossier .cmd-mini-field:nth-of-type(3),
+#panel-commander #harness-pane-dossier .cmd-mini-field:nth-of-type(4) { grid-column: span 1; }
+#panel-commander #harness-pane-dossier .cmd-mini-field:nth-of-type(5),
+#panel-commander #harness-pane-dossier .cmd-mini-field:nth-of-type(6),
+#panel-commander #harness-pane-dossier #cmd-dossier-save-row { grid-column: 1 / -1; }
+#panel-commander #harness-pane-dossier .cmd-mini-field { gap: 8px; }
+#panel-commander #harness-pane-dossier .cmd-mini-field textarea { min-height: 112px; }
+#panel-commander #harness-pane-dossier .cc-dossier-top-row select { height: 42px; }
+#panel-commander #harness-pane-settings { background: var(--base); }
+#panel-commander #harness-pane-settings .harness-quota-banner,
+#panel-commander #harness-pane-settings .harness-quota-banner * { color: var(--ink); }
+#panel-commander #harness-pane-settings .harness-quota-banner { padding: 20px 22px; }
+#panel-commander #harness-pane-settings .harness-insp-tit-sub,
+#panel-commander #harness-pane-settings .panel-subtitle { color: var(--secondary); }
+#panel-commander #harness-pane-settings .harness-settings-pane { padding: 16px 0 0; }
+#panel-commander #harness-pane-settings .harness-doc-form { display: grid; gap: 12px; }
+#panel-commander #harness-pane-settings .harness-doc-form .cmd-row-2,
+#panel-commander #harness-pane-settings .harness-doc-form .cmd-row-3 { gap: 10px; }
+#panel-commander #harness-pane-settings .harness-stream-list { display: grid; gap: 10px; }
+#panel-commander #harness-pane-settings .harness-stream-list > * { border: 1px solid var(--line); border-radius: 16px; background: var(--card); box-shadow: var(--shadow); }
+@media (max-width: 700px) {
+  #panel-commander #harness-pane-dossier .harness-doc-form { display: flex; flex-direction: column; }
+  #panel-commander #harness-pane-dossier .cmd-mini-field { width: 100%; }
+}
