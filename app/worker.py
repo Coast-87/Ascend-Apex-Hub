@@ -466,7 +466,10 @@ def main() -> None:
     last_board_sync: float | None = None
     last_skill_evolve: float | None = None
     last_commander_scan: float | None = None
-    model_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="commander")
+    from app.platform.command_center.council_worker import process_one_council
+
+    council = None
+    model_workers = ThreadPoolExecutor(max_workers=3, thread_name_prefix="commander")
     dialogue = None
     scan = None
     try:
@@ -480,6 +483,16 @@ def main() -> None:
             except Exception:
                 logger.exception("Knowledge governance worker cycle failed")
                 processed = False
+            try:
+                if args.once:
+                    processed = process_one_council(engine) or processed
+                elif council is None or council.done():
+                    previous = council
+                    council = model_workers.submit(process_one_council, engine)
+                    if previous is not None:
+                        processed = previous.result() or processed
+            except Exception:
+                logger.exception("Council worker cycle failed")
             command_center_processed = False
             try:
                 if args.once:

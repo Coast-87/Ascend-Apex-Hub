@@ -10,12 +10,14 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>Ascend Apex 战队工作台</title>
-  <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=2">
-  <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=2">
-  <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=2">
+  <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
+  <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
+  <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
   <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=14">
-  <script type="module" src="/manage/assets/platform.js?v=39"></script>
+  <link rel="stylesheet" href="/manage/assets/workbench.css?v=1">
+  <link rel="stylesheet" href="/manage/assets/council.css?v=1">
+  <script type="module" src="/manage/assets/platform.js?v=40"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -24,7 +26,7 @@
       <div class="topbar-left">
         <span class="brand-lockup">
           <span class="brand-mark" aria-hidden="true">
-            <img src="/manage/assets/apex-icon-64.png?v=2" alt="" width="30" height="30">
+            <img src="/manage/assets/apex-icon-64.png?v=3" alt="" width="30" height="30">
           </span>
           <span>Ascend Apex</span>
         </span>
@@ -40,8 +42,12 @@
         <button class="nav-tab" id="tab-btn-team" role="tab" aria-selected="false" data-tab="team" type="button">战队与知识库</button>
       </nav>
 
+      <nav class="quick-nav" aria-label="快速访问">
+        <button data-jump="progress" data-dest="activity-feed">团队动态</button>
+        <button data-jump="compute" data-dest="filter-run-op">实验流水</button>
+        <button data-jump="team" data-dest="skills-pending-review-section">待审提案</button>
+      </nav>
       <div class="topbar-right">
-        <button class="btn btn-primary" id="btn-open-onboard" type="button">+ 接入节点 / Agent</button>
         <button class="icon-btn" id="theme-toggle" type="button" title="切换深色 / 浅色主题" aria-label="切换主题">
           <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
@@ -59,136 +65,45 @@
 
     <!-- Main Workspace -->
     <main class="workspace-main">
+      <div class="work-heading">
+        <h1 id="work-title">冲榜进度</h1>
+        <button class="btn btn-primary" id="btn-open-onboard" type="button">＋ 接入节点</button>
+      </div>
       <!-- Tab 1: 冲榜进度 -->
       <section class="tab-panel" id="panel-progress" role="tabpanel" aria-labelledby="tab-btn-progress">
-        <!-- V2 Spatial Titanium × Liquid Glass Bento Hero -->
-        <div class="bento-hero">
-          <!-- Left Anchor: Titanium Rank & Sprint Arc -->
-          <div class="hero-titanium-card">
-            <div class="hero-tit-top">
-              <div>
-                <div class="hero-tit-eyebrow">团队总榜排名 · LIVE</div>
-                <div class="hero-tit-rank-row">
-                  <span class="kpi-value mono num" id="kpi-rank">--</span>
-                  <span class="hero-tit-target">目标 TOP 10</span>
-                </div>
-                <div class="hero-tit-sub">
-                  <span class="mono num" id="kpi-gap">距前10 --</span>
-                  <span class="hero-tit-sep">·</span>
-                  <span>10/10 金基线已锁定</span>
-                </div>
-              </div>
-              <div class="hero-arc-wrap" aria-hidden="true">
-                <svg viewBox="0 0 120 120" class="hero-arc-svg">
-                  <defs>
-                    <linearGradient id="heroArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                      <stop offset="0%" stop-color="#38bdf8"/>
-                      <stop offset="55%" stop-color="#0a84ff"/>
-                      <stop offset="100%" stop-color="#8b5cf6"/>
-                    </linearGradient>
-                  </defs>
-                  <circle cx="60" cy="60" r="46" class="hero-arc-track" stroke-dasharray="216 290" stroke-dashoffset="0"/>
-                  <circle cx="60" cy="60" r="46" class="hero-arc-fill" id="hero-rank-arc" stroke="url(#heroArcGrad)" stroke-dasharray="216 290" stroke-dashoffset="72"/>
-                </svg>
-                <div class="hero-arc-center">
-                  <span class="hero-arc-pct mono num" id="hero-rank-pct">--</span>
-                  <span class="hero-arc-lbl">冲刺度</span>
-                </div>
+        <div class="work-overview">
+          <section class="panel-card standings">
+            <div class="work-row">
+              <h2 id="rank-title">战队总排名</h2>
+              <div id="rank-range" aria-label="历史范围">
+                <button data-days="1">24 小时</button>
+                <button data-days="7" aria-pressed="true">7 天</button>
+                <button data-days="30">30 天</button>
               </div>
             </div>
-            <div class="hero-spark-wrap">
-              <svg viewBox="0 0 420 56" preserveAspectRatio="none" class="hero-spark-svg" id="hero-score-spark" aria-hidden="true">
-                <defs>
-                  <linearGradient id="sparkAreaGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                    <stop offset="0%" stop-color="#0a84ff" stop-opacity="0.38"/>
-                    <stop offset="100%" stop-color="#0a84ff" stop-opacity="0"/>
-                  </linearGradient>
-                </defs>
-                <path id="hero-spark-area" fill="url(#sparkAreaGrad)" d="M0,56 L420,56 Z"/>
-                <path id="hero-spark-line" fill="none" stroke="#64d2ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M0,40 L420,40"/>
-              </svg>
-              <div class="hero-tit-foot">
-                <span class="hero-live-agents"><span class="dot dot-cobalt" aria-hidden="true"></span>在线 Agent <strong class="mono num" id="kpi-agents">0</strong> <span id="kpi-agents-sub">活跃认领中</span></span>
-                <button class="btn btn-ghost btn-xs hero-bind-btn" id="btn-kpi-board-action" type="button" hidden>绑定队名</button>
-              </div>
+            <div class="rank-readout">
+              <strong id="kpi-rank">--</strong>
+              <span id="rank-change"></span>
+              <span id="kpi-gap"></span>
+              <button class="btn btn-ghost btn-xs" id="btn-kpi-board-action" type="button" hidden>绑定队名</button>
             </div>
-          </div>
-
-          <!-- Right 2x2 Liquid Glass Bento Grid -->
-          <div class="hero-bento-grid">
-            <!-- Tile 1: 910B Silicon Die Thermal Matrix -->
-            <div class="kpi-card bento-tile bento-die-tile">
-              <div class="kpi-label">
-                <span>910B 芯片热力 Die 阵列</span>
-                <span class="dot dot-emerald" id="kpi-npu-dot" aria-hidden="true"></span>
-              </div>
-              <div class="bento-die-body">
-                <div class="npu-die-grid" id="kpi-npu-die-strip" aria-hidden="true"></div>
-                <div class="bento-die-meta">
-                  <span class="kpi-value mono num" id="kpi-npu">0 / 0</span>
-                  <span class="kpi-sub" id="kpi-npu-sub">在线 / 总计</span>
-                </div>
-              </div>
+            <div id="rank-chart"></div>
+            <div id="rank-labels"></div>
+          </section>
+          <section class="panel-card resources">
+            <div class="work-row">
+              <h2>资源概况</h2>
+              <button class="btn btn-ghost btn-xs" data-jump="compute">算力池 ›</button>
             </div>
-
-            <!-- Tile 2: Main Auto-Promote Quota Ring -->
-            <div class="kpi-card bento-tile">
-              <div class="kpi-label">
-                <span>主号自动晋升盾</span>
-                <span class="dot dot-muted" id="kpi-quota-dot" aria-hidden="true"></span>
-              </div>
-              <div class="bento-ring-row">
-                <div class="bento-mini-ring" aria-hidden="true">
-                  <svg viewBox="0 0 56 56">
-                    <circle cx="28" cy="28" r="22" class="bento-ring-track"/>
-                    <circle cx="28" cy="28" r="22" class="bento-ring-arc" id="hero-quota-arc" stroke-dasharray="138.2" stroke-dashoffset="138.2"/>
-                  </svg>
-                  <span class="bento-ring-icon">🛡</span>
-                </div>
-                <div class="bento-ring-meta">
-                  <span class="kpi-value mono num" id="kpi-quota">0 / 50</span>
-                  <span class="kpi-sub mono num" id="kpi-quota-sub">剩余 50 · 6条件就绪</span>
-                </div>
-              </div>
+            <div class="resource-body">
+              <svg viewBox="0 0 160 160" id="resource-rings" aria-hidden="true"></svg>
+              <div id="resource-values"></div>
             </div>
-
-            <!-- Tile 3: Skill Hot-Update Core -->
-            <div class="kpi-card bento-tile">
-              <div class="kpi-label">
-                <span>Skill 热更新核心</span>
-                <span class="dot dot-emerald" id="kpi-skill-dot" aria-hidden="true"></span>
-              </div>
-              <div class="bento-skill-row">
-                <div class="skill-prism-badge" aria-hidden="true">
-                  <span></span>
-                </div>
-                <div class="bento-ring-meta">
-                  <div class="kpi-value-row">
-                    <span class="kpi-value mono num" id="kpi-skill-ver">v0</span>
-                    <span class="badge badge-neutral" id="kpi-skill-status">未发布</span>
-                  </div>
-                  <span class="kpi-sub">Ed25519 已签名 · 主战包 v2.5.1</span>
-                </div>
-              </div>
+            <div class="work-row resource-foot">
+              <span>动态规则 <b id="kpi-skill-ver">--</b></span>
+              <span id="kpi-skill-status"></span>
             </div>
-
-            <!-- Tile 4: Apple Intelligence Commander Pulse -->
-            <div class="kpi-card bento-tile bento-ai-card">
-              <div class="kpi-label">
-                <span>AI 总指挥神经中枢</span>
-                <span class="ai-live-chip"><i class="ai-pulse-dot"></i>在线</span>
-              </div>
-              <div class="bento-ai-body">
-                <div class="ai-waveform" aria-hidden="true">
-                  <span></span><span></span><span></span><span></span><span></span><span></span><span></span>
-                </div>
-                <div class="bento-ring-meta">
-                  <span class="bento-ai-title">6.3Astra</span>
-                  <span class="kpi-sub">SSE 流式 · 240s · 审核门禁</span>
-                </div>
-              </div>
-            </div>
-          </div>
+          </section>
         </div>
 
         <!-- 2-Column Battle Board + SSE Feed -->
@@ -196,8 +111,8 @@
           <div class="panel-card">
             <div class="panel-header">
               <div class="panel-title-group">
-                <h2 class="panel-title">10 题战局矩阵</h2>
-                <span class="panel-subtitle">按题号 01–10 排列 · 点击题目查看分桶阶梯与相关性</span>
+                <h2 class="panel-title">算子战局</h2>
+                <span class="panel-subtitle">选择算子查看分桶与实验详情</span>
               </div>
               <div class="panel-actions">
                 <button class="btn btn-sm" id="btn-refresh-progress" type="button">刷新战局</button>
@@ -216,10 +131,10 @@
             </div>
           </div>
 
-          <aside class="panel-card feed-panel" aria-label="团队实时动态">
+          <aside class="panel-card feed-panel" aria-label="团队动态">
             <div class="panel-header">
               <div class="panel-title-group">
-                <h2 class="panel-title">团队实时动态</h2>
+                <h2 class="panel-title">团队动态</h2>
               </div>
               <span class="sse-status" id="sse-status">
                 <span class="dot dot-amber" id="sse-dot" aria-hidden="true"></span>
@@ -240,7 +155,7 @@
           <div class="compute-titanium-card">
             <div class="compute-tit-head">
               <div>
-                <div class="hero-tit-eyebrow">ASCEND 910B 算力拓扑 · EXCLUSIVE LOCK</div>
+                <div class="hero-tit-eyebrow">Ascend 910B · 算力节点</div>
                 <div class="compute-tit-metrics">
                   <span class="compute-tit-big mono num" id="compute-hero-online">0 / 0</span>
                   <span class="compute-tit-pill mono num" id="compute-hero-aicore">均载 --%</span>
@@ -471,7 +386,7 @@
                 <span class="kb-orb-core"></span>
               </div>
               <div class="kb-tit-info">
-                <div class="hero-tit-eyebrow">SKILL 进化飞轮 · ED25519 SIGNED</div>
+                <div class="hero-tit-eyebrow">战队知识库 · 主战技能包</div>
                 <div class="kb-tit-title-row">
                   <span class="kb-tit-ver mono num" id="kb-hero-kit-ver">v2.5.1</span>
                   <span class="compute-tit-pill mono num" id="kb-hero-dyn-ver">动态规则 v0</span>
@@ -805,7 +720,8 @@
             </div>
 
             <div class="harness-tabs harness-top-tabs" role="tablist" aria-label="总指挥视图">
-              <button class="harness-tab is-active" role="tab" aria-selected="true" data-stage-tab="stream" type="button">对话</button>
+              <button class="harness-tab is-active" role="tab" aria-selected="true" data-stage-tab="council" type="button">个人会话</button>
+              <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="stream" type="button">团队指令</button>
               <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="ops" type="button">任务与督战</button>
               <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="probes" type="button">探针</button>
               <button class="harness-tab" role="tab" aria-selected="false" data-stage-tab="dossier" type="button">档案</button>
@@ -821,8 +737,53 @@
 
           <div class="command-center-warn-row cc-top-warn" id="cc-context-warning" hidden></div>
 
+          <section id="council" aria-label="个人 AI 会话">
+            <div class="co-tools">
+              <select id="co-op" aria-label="讨论范围"></select>
+              <select id="co-bucket" aria-label="分桶" hidden></select>
+              <select id="co-thread" aria-label="历史会话"></select>
+              <button id="co-new" title="新会话">＋ 新会话</button>
+              <button id="co-delete">删除</button>
+              <button id="co-toggle" aria-expanded="true" aria-controls="co-info">上下文与记忆</button>
+            </div>
+            <div class="co-layout">
+              <div class="co-chat">
+                <div id="co-log" role="log" aria-label="对话记录" aria-live="polite"></div>
+                <div class="co-compose">
+                  <div id="co-people" aria-label="选择发言人"></div>
+                  <textarea id="co-input" rows="2" maxlength="4000" aria-label="发送消息" placeholder="输入 @ 选择一位或多位顾问，或用「记住：」保存约定"></textarea>
+                  <div class="co-bottom">
+                    <button id="co-mention" aria-label="点名" aria-haspopup="listbox">@</button>
+                    <small id="co-status" role="status"></small>
+                    <button id="co-send" class="co-primary">发送 ↑</button>
+                  </div>
+                  <div id="co-picker" role="listbox" aria-label="点名列表" hidden></div>
+                </div>
+              </div>
+              <aside id="co-info">
+                <h3>上下文与记忆</h3>
+                <div id="co-topic"></div>
+                <h4>个人约定</h4>
+                <div id="co-note"></div>
+                <button id="co-edit">添加约定</button>
+                <button id="co-forget">忘记</button>
+                <h4>本轮可用依据</h4>
+                <div id="co-facts"></div>
+                <p>仅本人可见。消息和有效约定将发给战队配置的模型。同一范围的新会话只沿用已确认的约定。</p>
+                <p>三位 AI 顾问可能共用模型。这里的答复不会执行指令或提测。</p>
+              </aside>
+            </div>
+            <dialog id="co-confirm">
+              <form method="dialog">
+                <h3 id="co-title"></h3>
+                <p id="co-explain"></p>
+                <textarea id="co-value" aria-label="个人约定" rows="4" maxlength="500"></textarea>
+                <div><button value="cancel" formnovalidate>取消</button> <button value="ok" class="co-primary">确认</button></div>
+              </form>
+            </dialog>
+          </section>
           <!-- 2-Pane Chat-First Grid (switches to full-width 1-pane on ops/probes/settings) -->
-          <div class="harness-grid cc-grid-v2" id="harness-main-grid">
+          <div class="harness-grid cc-grid-v2" id="harness-main-grid" hidden>
             <!-- Slim Left Operator Thread Rail -->
             <aside class="harness-rail cc-rail-v2" id="harness-rail" aria-label="算子线程导航">
               <div class="harness-rail-search-wrap">

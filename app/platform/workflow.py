@@ -707,6 +707,7 @@ def get_op_overview(
         env_team = (os.getenv("APEX_BOARD_TEAM_NAME") or "").strip()
         if env_team:
             board_team_name = env_team
+    estimated_rank = team_rank is None
     if team_rank is None:
         weighted_ranks = [
             (int(st.online_rank), max(1, int(c.difficulty_weight)))
@@ -848,8 +849,41 @@ def get_op_overview(
             )
     recent_events = [serialize_activity(row) for row in recent_event_rows]
 
+    # One actual observation per hour. Never chart the weighted rank estimate.
+    rank_history = []
+    if op_slug is None:
+        samples = (
+            select(
+                ActivityEvent.created_at.label("at"),
+                ActivityEvent.payload_json["team_rank"].label("rank"),
+                func.row_number()
+                .over(
+                    partition_by=func.date_trunc("hour", ActivityEvent.created_at),
+                    order_by=ActivityEvent.created_at.desc(),
+                )
+                .label("position"),
+            )
+            .where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.synced",
+                ActivityEvent.created_at >= now - timedelta(days=30),
+                ActivityEvent.payload_json["team_rank"].astext.is_not(None),
+            )
+            .subquery()
+        )
+        rank_history = [
+            {"at": at.isoformat(), "rank": rank}
+            for at, rank in session.execute(
+                select(samples.c.at, samples.c.rank)
+                .where(samples.c.position == 1)
+                .order_by(samples.c.at)
+            )
+            if type(rank) is int and rank > 0
+        ]
     kpi_payload = {
         "team_rank": team_rank,
+        "estimated_rank": estimated_rank and team_rank is not None,
+        "rank_history": rank_history,
         "board_team_name": board_team_name,
         "gap_to_top10": gap_to_top10,
         "online_agents": online_agents,

@@ -1,5 +1,6 @@
 /* Ascend Apex Platform — Zero-Build ESM Console */
-import { initCommanderModule } from './commander.js?v=34';
+import { initCommanderModule } from './commander.js?v=35';
+import { initWorkbench, renderOverview } from './workbench.js?v=1';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'apex-platform-theme-v3';
@@ -432,6 +433,8 @@ function resolveHashTab() {
 function activateTab(tabName, updateHash = true) {
   const tab = TABS.has(tabName) ? tabName : 'progress';
   state.activeTab = tab;
+  byId('work-title').textContent = byId('tab-btn-' + tab).textContent.trim();
+  byId('work-title').closest('main').scrollTop = 0;
 
   if (updateHash && window.location.hash !== `#${tab}`) {
     window.history.replaceState(null, '', `#${tab}`);
@@ -513,171 +516,9 @@ function renderKpiStrip(overview) {
     }
   }
 
-  // V2 Titanium Hero: Top-10 sprint arc + live 10-op score sparkline
-  const rankArc = byId('hero-rank-arc');
-  const rankPctEl = byId('hero-rank-pct');
-  const arcLen = 216;
-  if (rank !== null && rank !== undefined && Number.isFinite(Number(rank)) && Number(rank) > 0) {
-    const r = Number(rank);
-    const pct = r <= 10 ? 100 : Math.max(8, Math.min(96, Math.round(100 * (1 - (r - 10) / 50))));
-    if (rankArc) rankArc.setAttribute('stroke-dashoffset', (arcLen * (1 - pct / 100)).toFixed(1));
-    if (rankPctEl) rankPctEl.textContent = `${pct}%`;
-  } else {
-    if (rankArc) rankArc.setAttribute('stroke-dashoffset', String(arcLen));
-    if (rankPctEl) rankPctEl.textContent = '--';
-  }
+  renderOverview(kpi);
 
-  const sparkLine = byId('hero-spark-line');
-  const sparkArea = byId('hero-spark-area');
-  if (sparkLine && sparkArea) {
-    const scores = [...(state.ops || [])]
-      .sort((a, b) => String(a.op_slug || '').localeCompare(String(b.op_slug || '')))
-      .map((op) => Number(op.main_best_score))
-      .filter((v) => Number.isFinite(v) && v >= 0);
-    if (scores.length >= 2) {
-      const w = 420;
-      const h = 56;
-      const padY = 8;
-      const minV = Math.max(0, Math.min(...scores) - 8);
-      const maxV = Math.min(100, Math.max(...scores) + 8);
-      const span = Math.max(10, maxV - minV);
-      const pts = scores.map((val, i) => {
-        const x = (i / (scores.length - 1)) * w;
-        const y = h - padY - ((val - minV) / span) * (h - padY * 2);
-        return [Number(x.toFixed(1)), Number(y.toFixed(1))];
-      });
-      let lineD = `M${pts[0][0]},${pts[0][1]}`;
-      for (let i = 1; i < pts.length; i += 1) {
-        const [x0, y0] = pts[i - 1];
-        const [x1, y1] = pts[i];
-        const cx = ((x0 + x1) / 2).toFixed(1);
-        lineD += ` C${cx},${y0} ${cx},${y1} ${x1},${y1}`;
-      }
-      sparkLine.setAttribute('d', lineD);
-      sparkArea.setAttribute('d', `${lineD} L${w},${h} L0,${h} Z`);
-    } else {
-      sparkLine.setAttribute('d', 'M0,40 L420,40');
-      sparkArea.setAttribute('d', 'M0,56 L420,56 Z');
-    }
-  }
-
-  // 2. Online agents (MCP connected + active bucket leases + recent runners)
-  const leaseAgents = new Set();
-  for (const op of state.ops) {
-    for (const lease of op.active_leases || op.leases || []) {
-      if (lease.holder_agent_id || lease.holder_name) {
-        leaseAgents.add(lease.holder_agent_id || lease.holder_name);
-      }
-    }
-  }
-  const connectedList = Array.isArray(overview?.connected_agents)
-    ? overview.connected_agents
-    : state.connectedAgents || [];
-  const mcpCount = kpi.mcp_connected_agents ?? connectedList.length;
-  const leasedCount = kpi.leased_agents ?? leaseAgents.size;
-  const onlineAgents = kpi.online_agents ?? kpi.active_agents ?? Math.max(mcpCount, leasedCount);
-  if (byId('kpi-agents')) byId('kpi-agents').textContent = String(onlineAgents);
-  const agentsSub = byId('kpi-agents-sub');
-  if (agentsSub) {
-    if (mcpCount > 0) {
-      agentsSub.textContent = `MCP ${mcpCount} 在线 · ${leasedCount} 认领中`;
-    } else {
-      agentsSub.textContent = leasedCount > 0 ? `${leasedCount} 活跃认领中` : '等待 MCP 接入';
-    }
-    if (connectedList.length > 0) {
-      agentsSub.title = connectedList
-        .map((a) => `${a.owner_name || '队员'} (${a.user_agent || 'MCP'})`)
-        .join(' / ');
-    } else {
-      agentsSub.removeAttribute('title');
-    }
-  }
-
-  // 3. Active NPUs
-  const nodes = state.nodes || [];
-  const totalNpu = kpi.total_npus ?? kpi.npu_total ?? nodes.length;
-  const activeNpu =
-    kpi.active_npus ??
-    kpi.npu_active ??
-    nodes.filter((n) => n.status === 'online' || n.status === 'busy').length;
-  if (byId('kpi-npu')) byId('kpi-npu').textContent = `${activeNpu} / ${totalNpu}`;
-  const npuDot = byId('kpi-npu-dot');
-  if (npuDot) {
-    npuDot.className =
-      activeNpu > 0 ? 'dot dot-emerald' : totalNpu > 0 ? 'dot dot-amber' : 'dot dot-muted';
-  }
-  const dieStrip = byId('kpi-npu-die-strip');
-  if (dieStrip) {
-    clearChildren(dieStrip);
-    const list = nodes.length > 0 ? nodes.slice(0, 8) : Array.from({ length: 8 }, () => null);
-    list.forEach((nd, idx) => {
-      const tile = document.createElement('span');
-      let cls = 'npu-die-tile is-offline';
-      let title = '离线';
-      let dieLabel = `D${idx}`;
-      if (nd) {
-        const nameMatch = String(nd.name || '').match(/(\d+)\s*$/);
-        if (nameMatch) dieLabel = `D${nameMatch[1]}`;
-        const st = String(nd.status || 'offline').toLowerCase();
-        const pz = Boolean(nd.paused || nd.soc_info?.paused);
-        const eb = Boolean(nd.external_busy) && st === 'online';
-        if (pz) {
-          cls = 'npu-die-tile is-paused';
-          title = `${nd.name} · 暂停接单`;
-        } else if (st === 'busy') {
-          cls = 'npu-die-tile is-busy';
-          title = `${nd.name} · 独占运行中`;
-        } else if (eb) {
-          cls = 'npu-die-tile is-ext';
-          title = `${nd.name} · 外部占用 (${fmtNum(nd.health?.aicore_pct ?? 0, 0)}%)`;
-        } else if (st === 'online') {
-          cls = 'npu-die-tile is-idle';
-          title = `${nd.name} · 空闲`;
-        } else {
-          title = `${nd.name} · 离线`;
-        }
-      }
-      tile.className = cls;
-      tile.title = title;
-      tile.textContent = dieLabel;
-      dieStrip.appendChild(tile);
-    });
-  }
-
-  // 4. Main judge quota
-  const mainSub = state.judge?.main || state.judge?.main_submitter || null;
-  const used = kpi.main_daily_used ?? mainSub?.daily_used ?? 0;
-  const limit = kpi.main_daily_limit ?? mainSub?.daily_limit ?? 50;
-  const remain = Math.max(0, Number(limit) - Number(used));
-  const safeLimit = Math.max(1, Number(limit));
-  const remainRatio = Math.max(0, Math.min(1, remain / safeLimit));
-  if (byId('kpi-quota')) byId('kpi-quota').textContent = `${used} / ${limit}`;
-  if (byId('kpi-quota-sub')) {
-    byId('kpi-quota-sub').textContent = remain > 0 ? `剩余 ${remain} · 6条件就绪` : '今日配额已用尽';
-  }
-  const quotaDot = byId('kpi-quota-dot');
-  const quotaArc = byId('hero-quota-arc');
-  const quotaColor =
-    remain === 0
-      ? 'var(--crimson)'
-      : remain <= 5 || Number(used) / safeLimit >= 0.8
-        ? 'var(--amber)'
-        : 'var(--emerald)';
-  if (quotaArc) {
-    const qCirc = 138.2;
-    quotaArc.setAttribute('stroke-dashoffset', (qCirc * (1 - remainRatio)).toFixed(1));
-    quotaArc.style.stroke = quotaColor;
-  }
-  if (quotaDot) {
-    quotaDot.className =
-      remain === 0
-        ? 'dot dot-crimson'
-        : remain <= 5 || Number(used) / safeLimit >= 0.8
-          ? 'dot dot-amber'
-          : 'dot dot-emerald';
-  }
-
-  // 5. Skill version & status lamp
+  // Skill version & status
   const currentRel = state.skills?.current_release || state.skills?.latest_release || state.skills?.release || null;
   const ver = kpi.skill_release_seq ?? kpi.skill_version ?? currentRel?.release_seq ?? 0;
   const skStatus = kpi.skill_status ?? currentRel?.status ?? '';
@@ -3019,23 +2860,24 @@ function renderConnectedMcpAgentsTable() {
   tbody.replaceChildren();
 
   if (list.length === 0) {
-    const tr = el('tr');
-    const td = el('td', { class: 'empty-state', colspan: '5', text: '暂无在线 MCP Agent（配置 MCP JSON 后会自动出现在此处）' });
+    const tr = makeEl('tr');
+    const td = makeEl('td', 'empty-state', '暂无在线 MCP Agent（配置 MCP JSON 后会自动出现在此处）');
+    td.colSpan = 5;
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
   }
 
   for (const ag of list) {
-    const tr = el('tr');
-    const nameTd = el('td');
-    const titleWrap = el('div', { class: 'op-name', text: ag.owner_name || '队员' });
-    const labelSub = el('div', { class: 'rule-trigger mono', text: ag.label || String(ag.id || '').slice(0, 8) });
+    const tr = makeEl('tr');
+    const nameTd = makeEl('td');
+    const titleWrap = makeEl('div', 'op-name', ag.owner_name || '队员');
+    const labelSub = makeEl('div', 'rule-trigger mono', ag.label || String(ag.id || '').slice(0, 8));
     nameTd.append(titleWrap, labelSub);
 
-    const uaTd = el('td', { class: 'mono', text: ag.user_agent || 'MCP Client' });
+    const uaTd = makeEl('td', 'mono', ag.user_agent || 'MCP Client');
 
-    const statusTd = el('td');
+    const statusTd = makeEl('td');
     const leases = Array.isArray(ag.leases) ? ag.leases : [];
     const statusLabel = leases.length > 0
       ? `认领中 (${leases.map((l) => l.op_slug).join(', ')})`
@@ -3043,11 +2885,11 @@ function renderConnectedMcpAgentsTable() {
         ? 'MCP 长连在线'
         : 'MCP 在线';
     statusTd.appendChild(
-      el('span', { class: `badge ${leases.length > 0 ? 'badge-cobalt' : 'badge-emerald'}`, text: statusLabel })
+      makeEl('span', `badge ${leases.length > 0 ? 'badge-cobalt' : 'badge-emerald'}`, statusLabel)
     );
 
-    const seenTd = el('td', { class: 'mono num', text: ag.last_seen_at ? fmtRelativeAge(ag.last_seen_at) : '--' });
-    const reqTd = el('td', { class: 'mono num', text: String(ag.request_count ?? 0) });
+    const seenTd = makeEl('td', 'mono num', ag.last_seen_at ? fmtRelativeAge(ag.last_seen_at) : '--');
+    const reqTd = makeEl('td', 'mono num', String(ag.request_count ?? 0));
 
     tr.append(nameTd, uaTd, statusTd, seenTd, reqTd);
     tbody.appendChild(tr);
@@ -3812,6 +3654,7 @@ function bindEvents() {
 async function init() {
   applyTheme(loadSavedTheme(), false);
   bindEvents();
+  initWorkbench(activateTab);
   commanderApi = initCommanderModule({
     state,
     apiFetch,

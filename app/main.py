@@ -7,6 +7,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError
 from app.api.accounts import router as accounts_router
 from app.api.command_center_routes import router as command_center_router
 from app.api.commander_routes import router as commander_router
+from app.api.council_routes import router as council_router
 from app.api.flow import router as flow_router
 from app.api.health import router as health_router
 from app.api.intake import router as intake_router
@@ -49,6 +50,7 @@ app.include_router(invites_router)
 app.include_router(platform_router)
 app.include_router(commander_router)
 app.include_router(command_center_router)
+app.include_router(council_router)
 app.include_router(intake_router)
 app.include_router(flow_router)
 app.include_router(maintainer_router)

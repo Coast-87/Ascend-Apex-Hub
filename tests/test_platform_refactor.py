@@ -781,6 +781,8 @@ def test_phase2_concurrent_bucket_lease_no_collision_and_cas_needs_rebase(
         },
     )
     assert sync_resp.status_code == 200, sync_resp.text
+    overview = client.get("/api/v1/workflow/overview", headers=headers_a).json()
+    assert overview["summary"]["rank_history"][-1]["rank"] == 14
     synced = sync_resp.json()["synced_ops"][0]
     assert synced["leader_score"] == pytest.approx(99.5)
     assert synced["leader_score_clean"] == pytest.approx(63.0)
