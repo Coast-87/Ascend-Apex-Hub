@@ -2962,6 +2962,10 @@ function bindEvents() {
         const result = await apiFetch('/api/v1/auth/profile', { method: 'PATCH', body: JSON.stringify({ display_name: displayName }) });
         state.me.user.display_name = result?.user?.display_name || displayName;
         profileUpdated = true;
+        if (byId('user-name')) byId('user-name').textContent = state.me.user.display_name;
+        if (byId('user-avatar')) byId('user-avatar').textContent = state.me.user.display_name.slice(0, 1).toUpperCase();
+        if (byId('profile-display-preview')) byId('profile-display-preview').textContent = state.me.user.display_name;
+        if (byId('profile-avatar')) byId('profile-avatar').textContent = state.me.user.display_name.slice(0, 1).toUpperCase();
       }
       if (newPassword) {
         await apiFetch('/api/v1/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) });
