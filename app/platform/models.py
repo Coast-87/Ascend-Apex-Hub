@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -1127,3 +1128,76 @@ __all__ = [
     "TeamInvite",
     "User",
 ]
+
+
+class CouncilOwner:
+    """Explicit tenant key, repeated so every relation can enforce RLS locally."""
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID]
+    team_id: Mapped[UUID]
+    user_id: Mapped[UUID]
+
+
+def _council_parent(parent, key=None):
+    fields = ["user_id", "space_id", "team_id"]
+    return ForeignKeyConstraint(
+        fields + ([key] if key else []),
+        [f"{parent}.{k}" for k in fields + (["id"] if key else [])],
+        ondelete="CASCADE",
+    )
+
+
+class CouncilNotebook(CouncilOwner, Base):
+    __tablename__ = "council_notebooks"
+    __table_args__ = (
+        _council_parent("user_memberships"),
+        UniqueConstraint("user_id", "space_id", "team_id", "id"),
+        UniqueConstraint("user_id", "space_id", "team_id", "op_slug", "bucket_key"),
+    )
+    op_slug: Mapped[str] = mapped_column(String(80))
+    bucket_key: Mapped[str] = mapped_column(String(80))
+    note: Mapped[str] = mapped_column(String(500), default="")
+    revision: Mapped[int] = mapped_column(default=0)
+    evidence: Mapped[str] = mapped_column(String(64), default="")
+
+
+class CouncilThread(CouncilOwner, Base):
+    __tablename__ = "council_threads"
+    __table_args__ = (
+        _council_parent("council_notebooks", "notebook_id"),
+        UniqueConstraint("user_id", "space_id", "team_id", "id"),
+        Index("ix_council_notebook_time", "notebook_id", "created_at"),
+    )
+    notebook_id: Mapped[UUID]
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class CouncilRound(CouncilOwner, Base):
+    __tablename__ = "council_rounds"
+    __table_args__ = (
+        _council_parent("council_threads", "thread_id"),
+        UniqueConstraint("thread_id", "request_id"),
+        CheckConstraint(
+            "status IN ('queued','running','completed','partial','failed','cancelled','stale')",
+            name="ck_council_round_status",
+        ),
+        Index("ix_council_round_time", "thread_id", "created_at"),
+        Index("ix_council_queue", "status", "created_at"),
+        Index(
+            "uq_council_open",
+            "thread_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued','running')"),
+        ),
+    )
+    thread_id: Mapped[UUID]
+    request_id: Mapped[UUID]
+    question: Mapped[str] = mapped_column(Text)
+    participants: Mapped[list[str]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(String(16), default="queued")
+    revision: Mapped[int]
+    evidence: Mapped[str] = mapped_column(String(64))
+    result: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    created_at: Mapped[datetime] = created_timestamp()
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
