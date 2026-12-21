@@ -852,6 +852,18 @@ def get_op_overview(
     # One actual observation per hour. Never chart the weighted rank estimate.
     rank_history = []
     if op_slug is None:
+        # Pre-upgrade events have no binding id. Bound their history by the
+        # most recent team change, including explicit unbinds.
+        last_change = session.scalar(
+            select(func.max(ActivityEvent.created_at)).where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.team_bound",
+                ActivityEvent.payload_json["changed"].astext.is_distinct_from("false"),
+            )
+        )
+        start = now - timedelta(days=30)
+        if last_change is not None:
+            start = max(start, last_change)
         samples = (
             select(
                 ActivityEvent.created_at.label("at"),
@@ -866,7 +878,7 @@ def get_op_overview(
             .where(
                 ActivityEvent.space_id == space_id,
                 ActivityEvent.kind == "board.synced",
-                ActivityEvent.created_at >= now - timedelta(days=30),
+                ActivityEvent.created_at >= start,
                 ActivityEvent.payload_json["team_rank"].astext.is_not(None),
             )
             .subquery()
@@ -2953,7 +2965,7 @@ def update_board_config(
             if clean_name
             else "已清除线上榜单队名绑定"
         ),
-        payload={"board_team_name": clean_name or None},
+        payload={"board_team_name": clean_name or None, "changed": team_changed},
     )
 
     sync_result: dict[str, Any] | None = None

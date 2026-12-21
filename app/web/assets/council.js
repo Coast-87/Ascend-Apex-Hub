@@ -98,17 +98,20 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     b.onclick = action;
     return b;
   }
+  function chooseRecipients(ids) {
+    selected = ids;
+    input.value = parse(input.value, ids).question;
+    picker.hidden = true;
+    people();
+    input.focus();
+  }
   function people() {
     const ids = parse(input.value, selected).participants;
     $('people').replaceChildren(
       ...all.map((k) => {
         const b = button(roles[k][0], () => {
           const chosen = ids.includes(k) ? ids.filter((x) => x !== k) : [...ids, k];
-          selected = chosen.length ? chosen : [k];
-          input.value = parse(input.value, selected).question;
-          picker.hidden = true;
-          people();
-          input.focus();
+          chooseRecipients(chosen.length ? chosen : [k]);
         });
         b.title = roles[k][1];
         b.prepend(avatar(k));
@@ -118,10 +121,7 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     );
     $('people').append(
       button('全体', () => {
-        selected = all;
-        input.value = parse(input.value, all).question;
-        people();
-        input.focus();
+        chooseRecipients(all);
       }),
     );
   }
@@ -240,9 +240,7 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
       }
       body.append(
         button('回复 ' + name, () => {
-          selected = [k];
-          people();
-          input.focus();
+          chooseRecipients([k]);
         }),
       );
       box.append(line);
@@ -300,9 +298,7 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
           ['probe_analyst', '回声 · 核对探针结果'],
         ]) {
           const b = button(label, () => {
-            selected = [k];
-            people();
-            input.focus();
+            chooseRecipients([k]);
           });
           b.prepend(avatar(k));
           welcome.append(b);
@@ -321,6 +317,7 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     const next = await api('?' + params);
     if (token !== generation) return;
     data = next;
+    if (retry && data.rounds.some((r) => r.request_id === retry.id)) retry = null;
     remembered.set(scope(), data.thread_id);
     if (restore) {
       const last = data.rounds.at(-1);
@@ -488,6 +485,7 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
     if (ongoing(active()))
       return run(async () => {
         await api('/rounds/' + active().id + '/cancel', 'POST');
+        retry = null;
         await refresh();
       });
     const message = parse(input.value, selected);

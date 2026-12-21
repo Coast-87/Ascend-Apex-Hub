@@ -1,8 +1,12 @@
 """Consume one private turn. No transaction spans a network request."""
 
+import asyncio
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 
+import httpx
 from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
@@ -91,6 +95,66 @@ def reserve(s, r, role, facts):
     return p, provider
 
 
+async def _request(
+    *,
+    endpoints,
+    headers,
+    req_body,
+    timeout_s=60,
+    max_bytes=4 * 1024 * 1024,
+    transport=None,
+):
+    """Enforce a wall-clock limit across endpoints and slow JSON/SSE bodies."""
+    deadline = time.monotonic() + timeout_s
+    async with (
+        asyncio.timeout(timeout_s),
+        httpx.AsyncClient(
+            transport=transport,
+            trust_env=False,
+            follow_redirects=False,
+            timeout=timeout_s,
+        ) as client,
+    ):
+        for endpoint in endpoints:
+            if urlsplit(endpoint).scheme != "https":
+                raise ValueError("HTTPS required")
+            body = {**req_body, "stream": True}
+            for _ in range(5):
+                async with client.stream(
+                    "POST", endpoint, headers=headers, json=body
+                ) as resp:
+                    if resp.status_code == 404:
+                        break
+                    raw = bytearray()
+                    async for chunk in resp.aiter_bytes():
+                        if time.monotonic() > deadline:
+                            raise TimeoutError
+                        if len(raw) + len(chunk) > max_bytes:
+                            raise ValueError("response too large")
+                        raw.extend(chunk)
+                    if resp.status_code == 400 and commander._adjust_400_request_body(
+                        body, raw[:2000].decode(errors="replace").lower()
+                    ):
+                        continue
+                    resp.raise_for_status()
+                    if "application/json" in resp.headers.get(
+                        "content-type", ""
+                    ).lower() or raw.lstrip().startswith(b"{"):
+                        return commander._parse_json_completion(
+                            bytes(raw), max_bytes=max_bytes
+                        )
+                    return commander._consume_sse_completion(
+                        httpx.Response(200, content=bytes(raw)),
+                        deadline=deadline,
+                        max_bytes=max_bytes,
+                    )
+    raise ValueError("No compatible endpoint")
+
+
+def _complete(**kwargs):
+    return asyncio.run(_request(**kwargs))
+
+
 def consult(engine, rid, role, turns, reports):
     answer = {"role": role}
     try:
@@ -139,8 +203,10 @@ def consult(engine, rid, role, turns, reports):
                 used_note=bool(data["agreement"]),
             )
         base = commander.validate_provider_base_url(provider.base_url, resolve_dns=True)
+        if urlsplit(base).scheme != "https":
+            return answer | {"error": "个人咨询需要 HTTPS 模型服务"}
         key = commander.decrypt_api_key(provider.api_key_enc)
-        raw, _, _, err = commander._call_chat_completions(
+        raw, _, _, err = _complete(
             endpoints=commander._candidate_api_urls(base, "chat/completions"),
             headers={
                 "Authorization": f"Bearer {key}",
@@ -155,10 +221,11 @@ def consult(engine, rid, role, turns, reports):
                 max_tokens=1000,
             ),
             timeout_s=60,
-            max_retries=0,
         )
         if raw.strip() and not err:
             return answer | {"text": raw.strip()[:4000]}
+    except (TimeoutError, httpx.TimeoutException):
+        return answer | {"error": "模型响应超时"}
     except Exception:
         # Provider exceptions can contain secrets or private prompts.
         return answer | {"error": "模型连接或配置异常"}

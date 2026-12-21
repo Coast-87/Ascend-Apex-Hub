@@ -2455,3 +2455,45 @@ def test_candidate_merge_replay_and_eval_retry_generation(platform_hub) -> None:
     )
     assert mismatched.status_code == 409
     assert mismatched.json()["code"] == "IDEMPOTENCY_KEY_REUSED"
+
+
+def test_rank_binding_boundary(platform_hub):
+    client, _, identities = platform_hub
+    _, _, headers, _ = identities[0]
+
+    def bind(name):
+        assert client.put(
+            "/api/v1/workflow/board-config",
+            headers=headers,
+            json={"board_team_name": name, "sync_now": False},
+        ).is_success
+
+    def sample():
+        assert client.post(
+            "/api/v1/workflow/ops/01-concatd/sync-board",
+            headers=headers,
+            json={
+                "board_data": {
+                    "team_rank": 14,
+                    "ops": {"01-concatd": {"online_rank": 25}},
+                }
+            },
+        ).is_success
+
+    def ranks():
+        return [
+            x["rank"]
+            for x in client.get("/api/v1/workflow/overview", headers=headers).json()[
+                "summary"
+            ]["rank_history"]
+        ]
+
+    bind("alpha")
+    sample()
+    bind("alpha")
+    assert ranks() == [14]
+    bind("beta")
+    assert not ranks()
+    sample()
+    bind("")
+    assert not ranks()

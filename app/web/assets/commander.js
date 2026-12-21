@@ -1,4 +1,4 @@
-import { initCouncil } from './council.js?v=1';
+import { initCouncil } from './council.js?v=2';
 /* Ascend Apex Platform — Codex Harness Style 3-Pane Command Center & Unified Probe Ledger */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';

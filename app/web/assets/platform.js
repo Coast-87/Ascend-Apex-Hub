@@ -1,5 +1,5 @@
 /* Ascend Apex Platform — Zero-Build ESM Console */
-import { initCommanderModule } from './commander.js?v=35';
+import { initCommanderModule } from './commander.js?v=36';
 import { initWorkbench, renderOverview } from './workbench.js?v=1';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';

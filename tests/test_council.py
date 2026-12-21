@@ -1,7 +1,9 @@
+import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, text
@@ -13,6 +15,7 @@ from app.auth import Principal, get_principal
 from app.db import get_session
 from app.main import app
 from app.platform import commander
+from app.platform.command_center import council_worker
 from app.platform.command_center.council_worker import process_one_council
 from app.platform.models import CommanderProfile, LlmProvider, OpBucket, OpConfig
 
@@ -69,7 +72,7 @@ def room(council_db, monkeypatch):
         calls.append(json.loads(kw["req_body"]["messages"][1]["content"]))
         return "synthetic reply", "hidden", {}, ""
 
-    monkeypatch.setattr(commander, "_call_chat_completions", reply)
+    monkeypatch.setattr(council_worker, "_complete", reply)
     c = TestClient(
         app,
         base_url="http://testserver/api/v1/council/",
@@ -160,7 +163,7 @@ def test_council_late_and_partial(room, monkeypatch):
         assert c.post("rounds/" + rid + "/cancel").is_success
         return "late", "", {}, ""
 
-    monkeypatch.setattr(commander, "_call_chat_completions", cancel)
+    monkeypatch.setattr(council_worker, "_complete", cancel)
     assert process()
     r = c.get("").json()["rounds"][-1]
     assert r["status"] == "cancelled" and not r["result"]
@@ -170,7 +173,7 @@ def test_council_late_and_partial(room, monkeypatch):
             raise TimeoutError("private data")
         return "test", "", {}, ""
 
-    monkeypatch.setattr(commander, "_call_chat_completions", partial)
+    monkeypatch.setattr(council_worker, "_complete", partial)
     assert c.post(
         path + "/rounds", json=question(v, "commander", "probe_analyst")
     ).is_success
@@ -201,7 +204,7 @@ def test_facts_change_during_call(room, council_db, monkeypatch):
             b.fail_streak += 1
         return "stale reply", "", {}, ""
 
-    monkeypatch.setattr(commander, "_call_chat_completions", change)
+    monkeypatch.setattr(council_worker, "_complete", change)
     assert process()
     data = c.get("", params=topic).json()
     assert data["note"] and not data["note_current"]
@@ -238,3 +241,39 @@ def test_history_excerpts_and_new_thread(room):
     path, v = setup(c)
     assert c.post(path + "/rounds", json=question(v)).is_success
     assert process() and not calls[-1]["history"]
+
+
+def test_private_transport_bounds():
+    def request(response, url="https://example.org/v1/chat/completions", **opts):
+        return asyncio.run(
+            council_worker._request(
+                endpoints=[url],
+                headers={},
+                req_body={},
+                transport=httpx.MockTransport(lambda _: response),
+                **opts,
+            )
+        )
+
+    payload = {"choices": [{"message": {"content": "ok"}}]}
+    assert request(httpx.Response(200, json=payload))[0] == "ok"
+    sse = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'
+    assert request(httpx.Response(200, text=sse))[0] == "ok"
+    with pytest.raises(ValueError, match="HTTPS"):
+        request(None, url="http://example.org")
+    with pytest.raises(ValueError, match="too large"):
+        request(httpx.Response(200, json=payload), max_bytes=10)
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(20):
+                yield b" "
+                await asyncio.sleep(0.01)
+
+    with pytest.raises(TimeoutError):
+        request(
+            httpx.Response(
+                200, headers={"content-type": "application/json"}, stream=Slow()
+            ),
+            timeout_s=0.05,
+        )
