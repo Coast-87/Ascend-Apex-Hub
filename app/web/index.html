@@ -13,11 +13,11 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
-  <link rel="stylesheet" href="/manage/assets/platform.css?v=20">
+  <link rel="stylesheet" href="/manage/assets/platform.css?v=21">
   <link rel="stylesheet" href="/manage/assets/apple-pro.css?v=14">
   <link rel="stylesheet" href="/manage/assets/workbench.css?v=4">
   <link rel="stylesheet" href="/manage/assets/council.css?v=2">
-  <script type="module" src="/manage/assets/platform.js?v=43"></script>
+  <script type="module" src="/manage/assets/platform.js?v=44"></script>
 </head>
 <body>
   <div id="wall" aria-hidden="true"></div>
@@ -1449,6 +1449,48 @@
       <div class="modal-footer">
         <button class="btn" id="btn-confirm-cancel" type="button">取消</button>
         <button class="btn btn-danger" id="btn-confirm-ok" type="button">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Personal account profile -->
+  <div class="modal-backdrop" id="profile-modal" role="dialog" aria-modal="true" aria-labelledby="profile-title" hidden>
+    <div class="modal-dialog modal-dialog-sm profile-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="profile-title">个人账户</h2>
+          <div class="panel-subtitle">管理显示名称、登录安全和当前工作区信息</div>
+        </div>
+        <button class="icon-btn" id="btn-close-profile" type="button" aria-label="关闭个人账户">
+          <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div class="modal-body profile-body">
+        <div class="profile-hero">
+          <span class="avatar profile-avatar" id="profile-avatar"></span>
+          <div class="profile-hero-copy"><strong id="profile-display-preview">成员</strong><small id="profile-role-preview">队员</small></div>
+          <span class="profile-online"><i></i>已登录</span>
+        </div>
+        <form id="profile-form" class="profile-form">
+          <section class="profile-card">
+            <div class="profile-card-title">账户信息</div>
+            <label class="profile-row"><span>显示名称</span><input id="profile-display-name" type="text" maxlength="80" autocomplete="name" required></label>
+            <div class="profile-row"><span>登录账号</span><strong id="profile-username">—</strong></div>
+            <div class="profile-row"><span>当前战队</span><strong id="profile-team">—</strong></div>
+            <div class="profile-row"><span>当前角色</span><strong id="profile-role">—</strong></div>
+          </section>
+          <section class="profile-card profile-security">
+            <button class="profile-card-title profile-password-toggle" id="profile-change-password" type="button" aria-expanded="false"><span>登录安全</span><span>修改密码 <b>›</b></span></button>
+            <div class="profile-password-panel" id="profile-password-panel" hidden>
+              <label class="profile-row profile-password-row"><span>当前密码</span><input id="profile-current-password" type="password" autocomplete="current-password" minlength="1"></label>
+              <label class="profile-row profile-password-row"><span>新密码</span><input id="profile-new-password" type="password" autocomplete="new-password" minlength="8" placeholder="至少 8 位"></label>
+              <label class="profile-row profile-password-row"><span>确认新密码</span><input id="profile-confirm-password" type="password" autocomplete="new-password" minlength="8"></label>
+              <p class="profile-hint" id="profile-hint">建议使用至少 8 位的独立密码。</p>
+            </div>
+          </section>
+          <div class="profile-actions"><button class="btn" id="btn-profile-cancel" type="button">取消</button><button class="btn btn-primary" id="btn-profile-save" type="submit">保存设置</button></div>
+        </form>
+        <button class="profile-logout" id="btn-profile-logout" type="button">退出当前账号</button>
       </div>
     </div>
   </div>

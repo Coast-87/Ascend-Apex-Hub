@@ -77,6 +77,19 @@ button:not(.primary):not(.navitem):hover{background:var(--soft)}
 .red,.gain.down{color:#df5146}
 .gain.down svg{transform:rotate(180deg)}
 #account-menu img{border-radius:25%}
+#user-avatar{cursor:pointer;transition:transform .16s ease,filter .16s ease}
+#user-avatar:hover{transform:scale(1.05);filter:brightness(1.05)}
+#user-avatar:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.profile-dialog{max-width:440px}
+.profile-body{gap:16px}
+.profile-hero{display:flex;align-items:center;gap:12px;padding:14px 15px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--blue) 5%,var(--card))}
+.profile-avatar{display:grid;place-items:center;width:48px;height:48px;color:#fff;border-radius:50%;background:linear-gradient(135deg,#63abea,#5750ba);font-weight:650;font-size:20px;box-shadow:inset 0 1px 1px #fff4;flex:none}
+.profile-hero strong,.profile-hero small{display:block}.profile-hero strong{font-size:17px}.profile-hero small{margin-top:3px;color:var(--secondary)}
+.profile-form{display:grid;gap:12px}.profile-form .cmd-mini-field{display:grid;gap:6px}.profile-form .cmd-mini-field>span,.profile-context-grid span{font-size:12px;color:var(--secondary)}
+.profile-form .form-input{width:100%;border:1px solid var(--line);border-radius:11px;background:var(--base);color:var(--ink);padding:10px 12px;font:inherit}.profile-form .form-input[readonly]{opacity:.72}
+.profile-context-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}.profile-context-grid>div{display:grid;gap:4px;padding:10px 12px;border-radius:12px;background:var(--soft)}.profile-context-grid strong{font-size:13px}
+.profile-section-title{font-size:13px;font-weight:650;padding-top:5px;border-top:1px solid var(--line)}.profile-hint{margin:0;font-size:12px;color:var(--secondary);line-height:1.5}.profile-actions{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}.profile-logout{border-top:1px solid var(--line);padding-top:14px;color:#d24b4b;font-size:13px;text-align:left;justify-content:flex-start}
+@media(max-width:520px){.modal-backdrop{padding:12px}.profile-context-grid{grid-template-columns:1fr}.profile-dialog{max-height:92vh}}
 #expand{display:none}
 #btn-kpi-board-action,#more-events{font-size:13px}
 #btn-kpi-board-action{margin-left:auto}

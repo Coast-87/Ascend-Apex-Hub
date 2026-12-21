@@ -37,6 +37,7 @@ const state = {
   onboardNpuVis: 'team_shared',
   onboardSubKind: 'probe',
   confirmHandler: null,
+  profileBusy: false,
   tickTimer: null,
 };
 
@@ -2885,6 +2886,91 @@ function bindEvents() {
   byId('theme-toggle')?.addEventListener('click', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     applyTheme(next, true);
+  });
+
+  const closeProfile = () => {
+    const modal = byId('profile-modal');
+    if (modal) modal.hidden = true;
+  };
+  const openProfile = () => {
+    const me = state.me?.user || {};
+    const ws = state.activeWorkspace || {};
+    const displayName = me.display_name || me.username || '成员';
+    const role = fmtRole(ws.role);
+    const avatar = byId('profile-avatar');
+    if (avatar) avatar.textContent = displayName.slice(0, 1).toUpperCase();
+    if (byId('profile-display-preview')) byId('profile-display-preview').textContent = displayName;
+    if (byId('profile-role-preview')) byId('profile-role-preview').textContent = role;
+    if (byId('profile-display-name')) byId('profile-display-name').value = displayName;
+    if (byId('profile-username')) byId('profile-username').textContent = me.username || '—';
+    if (byId('profile-team')) byId('profile-team').textContent = ws.team_name || ws.team_slug || '—';
+    if (byId('profile-role')) byId('profile-role').textContent = role;
+    for (const id of ['profile-current-password', 'profile-new-password', 'profile-confirm-password']) {
+      const field = byId(id);
+      if (field) field.value = '';
+    }
+    const passwordPanel = byId('profile-password-panel');
+    if (passwordPanel) passwordPanel.hidden = true;
+    const passwordToggle = byId('profile-change-password');
+    if (passwordToggle) passwordToggle.setAttribute('aria-expanded', 'false');
+    if (byId('profile-hint')) byId('profile-hint').textContent = '修改密码时填写下方三项。只修改显示名称时可以留空。';
+    const modal = byId('profile-modal');
+    if (modal) modal.hidden = false;
+    byId('profile-display-name')?.focus();
+  };
+  byId('user-avatar')?.addEventListener('click', openProfile);
+  byId('user-avatar')?.setAttribute('role', 'button');
+  byId('user-avatar')?.setAttribute('tabindex', '0');
+  byId('user-avatar')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProfile(); }
+  });
+  byId('btn-close-profile')?.addEventListener('click', closeProfile);
+  byId('btn-profile-cancel')?.addEventListener('click', closeProfile);
+  byId('profile-modal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeProfile(); });
+  byId('profile-change-password')?.addEventListener('click', () => {
+    const panel = byId('profile-password-panel');
+    const toggle = byId('profile-change-password');
+    if (!panel || !toggle) return;
+    panel.hidden = !panel.hidden;
+    toggle.setAttribute('aria-expanded', String(!panel.hidden));
+  });
+  byId('btn-profile-logout')?.addEventListener('click', () => byId('btn-logout')?.click());
+  byId('profile-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.profileBusy) return;
+    const displayName = String(byId('profile-display-name')?.value || '').trim();
+    const currentPassword = String(byId('profile-current-password')?.value || '');
+    const newPassword = String(byId('profile-new-password')?.value || '');
+    const confirmPassword = String(byId('profile-confirm-password')?.value || '');
+    if (!displayName) return showToast('显示名称不能为空', 'warn');
+    if ((currentPassword || newPassword || confirmPassword) && (!currentPassword || !newPassword || !confirmPassword)) {
+      return showToast('修改密码需要填写完整三项', 'warn');
+    }
+    if (newPassword && newPassword !== confirmPassword) return showToast('两次新密码不一致', 'warn');
+    if (newPassword && newPassword.length < 8) return showToast('新密码至少需要 8 位', 'warn');
+    state.profileBusy = true;
+    const save = byId('btn-profile-save');
+    if (save) { save.disabled = true; save.textContent = '保存中…'; }
+    try {
+      const currentName = state.me?.user?.display_name || state.me?.user?.username || '';
+      if (displayName !== currentName) {
+        const result = await apiFetch('/api/v1/auth/profile', { method: 'PATCH', body: JSON.stringify({ display_name: displayName }) });
+        state.me.user.display_name = result?.user?.display_name || displayName;
+      }
+      if (newPassword) {
+        await apiFetch('/api/v1/auth/change-password', { method: 'POST', body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }) });
+      }
+      if (byId('user-name')) byId('user-name').textContent = state.me.user.display_name;
+      if (byId('user-avatar')) byId('user-avatar').textContent = state.me.user.display_name.slice(0, 1).toUpperCase();
+      showToast(newPassword ? '个人信息和密码已更新' : '个人信息已更新', 'success');
+      closeProfile();
+    } catch (err) {
+      if (byId('profile-hint')) byId('profile-hint').textContent = err.message || '保存失败，请稍后重试';
+      showToast(err.message || '保存失败', 'error');
+    } finally {
+      state.profileBusy = false;
+      if (save) { save.disabled = false; save.textContent = '保存设置'; }
+    }
   });
 
   // Topbar & mobile bottom tabs

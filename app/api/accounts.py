@@ -62,6 +62,20 @@ class ChangePasswordBody(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class ProfileUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(min_length=1, max_length=80)
+
+    @field_validator("display_name")
+    @classmethod
+    def validate_display_name(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("Display name cannot be empty")
+        return clean
+
+
 class AccountCreateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -285,6 +299,22 @@ def change_password(
     )
     session.commit()
     return {"updated": True}
+
+
+@router.patch("/auth/profile")
+def update_profile(
+    body: ProfileUpdateBody,
+    session: Database,
+    identity: Annotated[SessionIdentity, Depends(require_session_user)],
+):
+    updated = session.execute(
+        text("SELECT hub_auth_update_profile(:uid, :display_name)"),
+        {"uid": identity.user_id, "display_name": body.display_name},
+    ).scalar_one()
+    if not updated:
+        raise ApiError(404, "ACCOUNT_NOT_FOUND", "当前登录账号不存在或已停用")
+    session.commit()
+    return {"updated": True, "user": updated}
 
 
 @router.get("/accounts")
