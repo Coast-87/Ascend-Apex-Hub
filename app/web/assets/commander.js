@@ -1,3 +1,4 @@
+import { initCouncil } from './council.js?v=2';
 /* Ascend Apex Platform — Codex Harness Style 3-Pane Command Center & Unified Probe Ledger */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -194,7 +195,7 @@ export function initCommanderModule(ctx) {
   const hState = {
     selectedOp: '', // '' = all 10 ops
     railQuery: '',
-    stageTab: 'stream', // stream | probes | dossier | settings
+    stageTab: 'council',
     settingsTab: 'providers', // providers | profiles | templates
     tplFilter: 'all', // all | prompt | archetype | dossier
     composerMode: 'call', // call | directive | fact
@@ -1356,7 +1357,11 @@ export function initCommanderModule(ctx) {
     }
   }
 
+  const council = initCouncil(ctx);
   function setStageTab(tab) {
+    byId('council').hidden = tab !== 'council';
+    byId('harness-main-grid').hidden = tab === 'council';
+    if (tab === 'council') council.open();
     hState.stageTab = tab;
     document.querySelectorAll('[data-stage-tab]').forEach((btn) => {
       const active = btn.dataset.stageTab === tab;
@@ -1494,12 +1499,14 @@ export function initCommanderModule(ctx) {
         continue;
       }
 
-      const avatar = makeEl('div', 'cc-ai-avatar', '✦');
+      const avatar = makeEl('img', 'cc-ai-avatar');
+      const face = { running: 'focus', failed: 'paused', cancelled: 'paused', completed: 'smile' }[stateKey] || 'ling';
+      avatar.src = '/manage/assets/' + face + '.png?v=1';
       avatar.setAttribute('aria-hidden', 'true');
       const bodyWrap = makeEl('div', 'cc-ai-body');
       const head = makeEl('div', 'cc-ai-head');
       const left = makeEl('div', 'op-tags-row');
-      left.appendChild(makeEl('span', 'cc-ai-name', '总指挥'));
+      left.appendChild(makeEl('span', 'cc-ai-name', '凌峰 · 总指挥'));
       if (message.focus_op_slug) left.appendChild(makeBadge(message.focus_op_slug, 'cobalt', true));
       if (stateKey !== 'completed') {
         const stateMap = { queued: ['排队中', 'amber'], running: ['思考中…', 'cobalt'], failed: ['失败', 'crimson'], cancelled: ['已取消', 'neutral'] };
@@ -2797,6 +2804,12 @@ export function initCommanderModule(ctx) {
 
   async function loadCommanderTab({ refreshDossier = true } = {}) {
     applyRoleVisibility();
+    byId('council').hidden = hState.stageTab !== 'council';
+    if (hState.stageTab === 'council') {
+      if (isContributorOrAbove()) council.open();
+      else setStageTab('stream');
+    }
+    document.querySelector('[data-stage-tab="council"]').hidden = !isContributorOrAbove();
     // Reconnect after a previous SSE failure while the tab was hidden.
     startCommandCenterSse();
     populateOpSelect(byId('harness-composer-op'), hState.selectedOp, '03-ctclossv2', true);

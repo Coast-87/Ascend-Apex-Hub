@@ -142,21 +142,9 @@ code { font-family: var(--mono); font-size: 0.9em; }
   letter-spacing: -0.02em;
 }
 .apex-mark {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  background: linear-gradient(135deg, rgba(45, 212, 191, 0.24), rgba(56, 189, 248, 0.08));
-  border: 1px solid var(--teal-border);
-  box-shadow: 0 0 18px -4px var(--teal-glow);
-}
-.apex-mark::before {
-  content: "";
-  width: 15px;
-  height: 13px;
-  background: var(--teal);
-  clip-path: polygon(50% 0, 100% 100%, 74% 100%, 50% 42%, 26% 100%, 0 100%);
+  width: 30px;
+  height: 30px;
+  background: url('./apex-icon-64.png?v=3') center / contain no-repeat;
 }
 .brand-badge {
   font-size: 11px;
