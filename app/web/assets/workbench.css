@@ -357,3 +357,53 @@ header .tools{gap:4px}
   #panel-commander #harness-pane-dossier .harness-doc-form { display: flex; flex-direction: column; }
   #panel-commander #harness-pane-dossier .cmd-mini-field { width: 100%; }
 }
+
+/* Scroll contract: the workbench owns scroll, never a hidden fixed viewport. */
+html,body{height:auto!important;min-height:100%;overflow-y:auto!important;overflow-x:hidden!important;overscroll-behavior-y:auto!important}
+#desk{height:auto;min-height:100dvh;overflow:visible}
+#desk main{height:auto;min-height:100dvh;overflow:visible}
+#pages{height:auto;min-height:100dvh;max-height:none;overflow:visible!important}
+#panel-commander .cc-shell-v2,#panel-commander .harness-grid{height:auto;max-height:none;overflow:visible}
+#panel-commander .harness-stage-pane{max-height:none;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch}
+@media(min-width:1001px){
+  #desk{min-height:100dvh}
+  #desk main{height:min(936px,100dvh);min-height:0;overflow:hidden}
+  #pages{height:100%;min-height:0;overflow-y:auto!important;overflow-x:hidden!important}
+  #panel-commander .harness-grid.cc-grid-v2{min-height:0}
+}
+@media(max-width:1000px){
+  #desk,#desk main,#pages{height:auto;min-height:100dvh;overflow:visible!important}
+  #panel-commander .harness-grid.cc-grid-v2{min-height:0}
+  #panel-commander .harness-rail,#panel-commander .harness-stage{min-height:0}
+}
+
+/* Refactored secondary views: same density and surfaces as the primary workbench. */
+#panel-commander .harness-grid.cc-grid-v2{grid-template-columns:220px minmax(0,1fr);gap:20px;background:transparent}
+#panel-commander .harness-rail{border-radius:23px;background:var(--card);box-shadow:var(--shadow);border:0}
+#panel-commander .harness-stage{border-radius:23px;background:var(--card);box-shadow:var(--shadow);border:0}
+#panel-commander .harness-stage-head{padding:22px 24px;background:var(--card);border-bottom:1px solid var(--line)}
+#panel-commander .harness-stage-title{font-size:19px;font-weight:620;letter-spacing:-.45px}
+#panel-commander .harness-stage-sub{font-size:13px;color:var(--secondary)}
+#panel-commander .cc-ops-pane{padding:20px;background:var(--base);gap:20px}
+#panel-commander .cc-ops-top{gap:16px}
+#panel-commander .cc-ops-pane .command-center-status-card,#panel-commander .cc-ops-pane .command-center-mini-card,#panel-commander .cc-ops-matrix-card,#panel-commander .cc-ops-bottom-grid>*{border:0;border-radius:21px;box-shadow:var(--shadow);background:var(--card)}
+#panel-commander .cc-ops-pane .command-center-status-card{background:var(--card);padding:22px}
+#panel-commander .cc-ops-pane .command-center-stat{background:var(--soft);border:0;border-radius:14px}
+#panel-commander .cc-ops-pane .command-center-mini-card{padding:22px}
+#panel-commander .cc-ops-matrix-card{padding:22px}
+#panel-commander .cc-ops-bottom-grid{gap:20px}
+#panel-commander .cc-probes-pane{padding:20px;background:var(--base);gap:20px}
+#panel-commander .cc-probes-strip{border:0;border-radius:18px;background:var(--card);box-shadow:var(--shadow);padding:17px 20px}
+#panel-commander .cc-probe-strategy-card,#panel-commander .cc-probe-section-card,#panel-commander .cc-probe-record-fold{border:0;border-radius:21px;box-shadow:var(--shadow);background:var(--card)}
+#panel-commander .cc-probe-op-card{border:0;border-radius:17px;box-shadow:var(--shadow);background:var(--card)}
+#panel-commander .cc-probe-op-pill{border:0;background:var(--card);box-shadow:0 0 0 1px var(--line) inset;border-radius:18px;padding:7px 13px}
+#panel-commander .cc-probe-op-pill.is-active{background:var(--blue);box-shadow:none}
+#panel-commander #harness-pane-dossier{padding:20px;background:var(--base)}
+#panel-commander #harness-pane-dossier .harness-strip-bar{border:0;border-radius:18px;background:var(--card);box-shadow:var(--shadow);padding:17px 20px}
+#panel-commander #harness-pane-dossier .harness-doc-form{border:0;border-radius:21px;box-shadow:var(--shadow);background:var(--card);padding:24px}
+#panel-commander #harness-pane-settings{padding:20px;background:var(--base)}
+#panel-commander #harness-pane-settings .harness-quota-banner{border:0;border-radius:21px;box-shadow:var(--shadow);background:linear-gradient(135deg,color-mix(in srgb,var(--blue) 7%,var(--card)),var(--card));padding:21px 23px}
+#panel-commander #harness-pane-settings .harness-subtabs-bar{border-radius:18px;background:var(--card);box-shadow:var(--shadow);padding:4px}
+#panel-commander #harness-pane-settings .harness-doc-form{border:0;border-radius:21px;box-shadow:var(--shadow);background:var(--card);padding:22px}
+#panel-commander #harness-pane-settings .harness-stream-list>*{border:0;border-radius:18px;box-shadow:var(--shadow);background:var(--card)}
+@media(max-width:1000px){#panel-commander .harness-grid.cc-grid-v2{display:block}#panel-commander .harness-rail{margin-bottom:16px}#panel-commander .cc-ops-pane,#panel-commander .cc-probes-pane,#panel-commander #harness-pane-dossier,#panel-commander #harness-pane-settings{padding:16px}}
