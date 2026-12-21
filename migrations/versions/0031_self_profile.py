@@ -45,7 +45,9 @@ def upgrade() -> None:
         """
     )
     op.execute("REVOKE ALL ON FUNCTION hub_auth_update_profile(uuid, text) FROM PUBLIC")
-    op.execute(f"GRANT EXECUTE ON FUNCTION hub_auth_update_profile(uuid, text) TO {ROLE}")
+    op.execute(
+        f"GRANT EXECUTE ON FUNCTION hub_auth_update_profile(uuid, text) TO {ROLE}"
+    )
 
 
 def downgrade() -> None:
