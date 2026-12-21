@@ -1512,6 +1512,61 @@ a:hover {
   gap: 8px;
 }
 
+/* Personal account profile modal lives outside #desk so these rules stay unscoped. */
+.profile-dialog { max-width: 440px; }
+.profile-body { gap: 16px; }
+.profile-hero { display: flex; align-items: center; gap: 12px; padding: 14px 15px; border: 1px solid var(--border); border-radius: 16px; background: color-mix(in srgb, var(--cobalt) 5%, var(--bg-card)); }
+.profile-avatar { display: grid; place-items: center; width: 48px; height: 48px; color: #fff; border-radius: 50%; background: linear-gradient(135deg, #63abea, #5750ba); font-weight: 650; font-size: 20px; box-shadow: inset 0 1px 1px #fff4; flex: none; }
+.profile-hero strong, .profile-hero small { display: block; }
+.profile-hero strong { font-size: 17px; }
+.profile-hero small { margin-top: 3px; color: var(--text-secondary); }
+.profile-form { display: grid; gap: 12px; }
+.profile-form .cmd-mini-field { display: grid; gap: 6px; }
+.profile-form .cmd-mini-field > span, .profile-context-grid span { font-size: 12px; color: var(--text-secondary); }
+.profile-form .form-input { width: 100%; border: 1px solid var(--border); border-radius: 11px; background: var(--bg-subtle); color: var(--text-primary); padding: 10px 12px; font: inherit; }
+.profile-form .form-input[readonly] { opacity: .72; }
+.profile-context-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.profile-context-grid > div { display: grid; gap: 4px; padding: 10px 12px; border-radius: 12px; background: var(--bg-subtle); }
+.profile-context-grid strong { font-size: 13px; }
+.profile-section-title { font-size: 13px; font-weight: 650; padding-top: 5px; border-top: 1px solid var(--border); }
+.profile-hint { margin: 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5; }
+.profile-actions { display: flex; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.profile-logout { border-top: 1px solid var(--border); padding-top: 14px; color: #d24b4b; font-size: 13px; text-align: left; justify-content: flex-start; }
+.profile-dialog { width: min(100%, 472px); max-width: 472px; border-radius: 25px; background: color-mix(in srgb, var(--bg-card) 90%, transparent); border-color: color-mix(in srgb, var(--border) 72%, white); backdrop-filter: blur(28px) saturate(1.35); box-shadow: 0 28px 70px -30px rgba(15,23,42,.5), 0 1px 0 rgba(255,255,255,.5) inset; }
+.profile-dialog .modal-header { padding: 17px 19px 15px; }
+.profile-dialog .modal-title { font-size: 17px; letter-spacing: -.02em; }
+.profile-dialog .panel-subtitle { margin-top: 3px; font-size: 11px; color: var(--text-muted); }
+.profile-dialog .icon-btn { width: 30px; height: 30px; border-radius: 50%; background: var(--bg-subtle); }
+.profile-body { padding: 10px 14px 14px; gap: 10px; background: transparent; }
+.profile-hero { min-height: 76px; padding: 13px 12px; border: 0; border-radius: 16px; background: linear-gradient(135deg, color-mix(in srgb, var(--cobalt) 10%, var(--bg-card)), color-mix(in srgb, var(--bg-card) 88%, transparent)); box-shadow: 0 1px 0 var(--glass-edge) inset; }
+.profile-hero-copy { min-width: 0; }
+.profile-hero-copy strong { font-size: 18px; letter-spacing: -.02em; }
+.profile-hero-copy strong { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-hero-copy small { font-size: 12px; }
+.profile-online { margin-left: auto; align-self: center; display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.profile-online i { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 0 3px var(--emerald-soft); }
+.profile-card { margin: 0; padding: 3px 14px; border: 1px solid color-mix(in srgb, var(--border) 82%, transparent); border-radius: 16px; background: color-mix(in srgb, var(--bg-card) 94%, transparent); box-shadow: 0 5px 16px -18px rgba(15,23,42,.4); }
+.profile-card-title { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 37px; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 12px; font-weight: 650; letter-spacing: .01em; text-align: left; }
+.profile-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 44px; border-top: 1px solid color-mix(in srgb, var(--border) 76%, transparent); color: var(--text-secondary); font-size: 13px; }
+.profile-row strong { color: var(--text-primary); font-size: 13px; font-weight: 550; }
+.profile-row strong { min-width: 0; max-width: 58%; overflow-wrap: anywhere; text-align: right; }
+.profile-row input { min-width: 0; width: min(230px, 58%); border: 0; outline: 0; padding: 8px 0; background: transparent; color: var(--text-primary); font: inherit; text-align: right; }
+.profile-row input:focus { color: var(--cobalt); }
+.profile-password-toggle { cursor: pointer; }
+.profile-password-toggle span:last-child { color: var(--cobalt); font-weight: 550; }
+.profile-password-toggle b { display: inline-block; margin-left: 4px; font-size: 20px; font-weight: 400; line-height: 10px; transform: translateY(1px); transition: transform .16s ease; }
+.profile-password-toggle[aria-expanded="true"] b { transform: rotate(90deg) translateX(-1px); }
+.profile-password-panel { padding-bottom: 3px; }
+.profile-password-row input { width: min(210px, 58%); }
+.profile-hint { padding: 7px 0 9px; }
+.profile-actions { padding: 3px 2px 1px; }
+.profile-logout { width: 100%; min-height: 34px; margin: 1px 0 0; padding: 5px 12px 2px; border: 0; border-radius: 10px; background: transparent; color: var(--text-muted); text-align: center; justify-content: center; font-size: 12px; box-shadow: none; }
+.profile-logout::before { content: ''; width: 5px; height: 5px; margin-right: 7px; border-radius: 50%; background: var(--crimson); opacity: .8; }
+.profile-logout:hover { color: var(--crimson); background: transparent; filter: none; }
+.profile-logout:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
+@media (max-width: 520px) { .modal-backdrop { padding: 12px; } .profile-context-grid { grid-template-columns: 1fr; } .profile-dialog { max-height: 92vh; } .profile-row { gap: 8px; } .profile-row input { width: min(100%, 58%); } }
+@media (max-width: 520px) { .profile-hero-copy { min-width: 0; } .profile-hero-copy strong { max-width: 130px; } }
+
 /* Onboarding Modal Specifics */
 .token-strip {
   padding: 12px 14px;
