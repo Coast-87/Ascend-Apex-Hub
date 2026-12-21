@@ -1513,7 +1513,7 @@ export function initCommanderModule(ctx) {
         `harness-stream-row command-dialogue-row ${isUser ? 'is-user' : 'is-assistant'}${isPending ? ' is-thinking' : ''}`
       );
       if (isUser) {
-        row.appendChild(makeDialogueContent(message.content));
+        row.appendChild(makeEl('div', 'command-dialogue-content', String(message.content || '').slice(0, 8000)));
         const meta = makeEl('div', 'cc-msg-foot');
         if (message.focus_op_slug) meta.appendChild(makeBadge(message.focus_op_slug, 'cobalt', true));
         if (stateKey !== 'completed') {

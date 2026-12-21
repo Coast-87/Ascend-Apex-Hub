@@ -11,4 +11,10 @@ assert.deepEqual(parts, [
 ]);
 assert.equal(parseDialogueMarkdown('普通文本').every((part) => !part.strong), true);
 assert.equal(parseDialogueMarkdown('孤立 ** 标记').map((part) => part.text).join(''), '孤立 ** 标记');
+const unsafe = '<img src=x onerror=alert(1)> **安全**\n下一行';
+assert.deepEqual(parseDialogueMarkdown(unsafe), [
+  { text: '<img src=x onerror=alert(1)> ', strong: false },
+  { text: '安全', strong: true },
+  { text: '\n下一行', strong: false },
+]);
 console.log('commander markdown regression: ok');
