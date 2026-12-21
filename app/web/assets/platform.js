@@ -1,6 +1,6 @@
 /* Ascend Apex Platform — Zero-Build ESM Console */
-import { initCommanderModule } from './commander.js?v=36';
-import { initWorkbench, renderOverview } from './workbench.js?v=1';
+import { initCommanderModule } from './commander.js?v=37';
+import { initWorkbench, renderOverview, renderLibrary, renderCompute, icon, enterPage, teamView, computeView } from './workbench.js?v=2';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'apex-platform-theme-v3';
@@ -398,7 +398,7 @@ async function bootSession() {
   const roleBadge = byId('user-role-badge');
   if (roleBadge) {
     roleBadge.textContent = fmtRole(activeWs?.role);
-    roleBadge.className = state.isCaptain ? 'badge badge-amber' : 'badge badge-cobalt';
+    byId('drawer-ask').hidden = !state.isCaptain && activeWs?.role !== 'contributor';
   }
 
   // Captain-gated visibility
@@ -434,7 +434,7 @@ function activateTab(tabName, updateHash = true) {
   const tab = TABS.has(tabName) ? tabName : 'progress';
   state.activeTab = tab;
   byId('work-title').textContent = byId('tab-btn-' + tab).textContent.trim();
-  byId('work-title').closest('main').scrollTop = 0;
+  enterPage(tab, state);
 
   if (updateHash && window.location.hash !== `#${tab}`) {
     window.history.replaceState(null, '', `#${tab}`);
@@ -445,14 +445,14 @@ function activateTab(tabName, updateHash = true) {
     const panel = byId(`panel-${name}`);
     const active = name === tab;
     if (btn) {
-      btn.classList.toggle('is-active', active);
+      btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     }
     if (panel) panel.hidden = !active;
   }
-  document.querySelectorAll('.mobile-nav-item[data-tab]').forEach((btn) => {
+  document.querySelectorAll('.tabs .navitem[data-tab]').forEach((btn) => {
     const active = btn.dataset.tab === tab;
-    btn.classList.toggle('is-active', active);
+    btn.classList.toggle('active', active);
     btn.setAttribute('aria-current', active ? 'page' : 'false');
   });
 
@@ -516,132 +516,42 @@ function renderKpiStrip(overview) {
     }
   }
 
-  renderOverview(kpi);
+  renderOverview(kpi, state.skills);
 
   // Skill version & status
   const currentRel = state.skills?.current_release || state.skills?.latest_release || state.skills?.release || null;
   const ver = kpi.skill_release_seq ?? kpi.skill_version ?? currentRel?.release_seq ?? 0;
   const skStatus = kpi.skill_status ?? currentRel?.status ?? '';
   const meta = skillStatusMeta(skStatus);
-  if (byId('kpi-skill-ver')) byId('kpi-skill-ver').textContent = `v${ver}`;
+  if (byId('kpi-skill-ver')) byId('kpi-skill-ver').textContent = state.skills?.contest_kit?.version ? 'Skill v'+state.skills.contest_kit.version : '动态规则 v'+ver;
   const statusEl = byId('kpi-skill-status');
   if (statusEl) {
     statusEl.textContent = meta.label;
-    statusEl.className = `badge badge-${meta.variant}`;
+    statusEl.className = meta.variant === 'emerald' ? 'green' : 'muted';
   }
   const skDot = byId('kpi-skill-dot');
   if (skDot) skDot.className = `dot dot-${meta.dot}`;
 }
 
+function gapOf(op) {
+  if (op.score_gap != null) return op.score_gap;
+  if (op.leader_score_clean == null || op.main_best_score == null) return null;
+  return Math.max(0, op.leader_score_clean - op.main_best_score);
+}
+
 function buildOpCard(op) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  const locked = Boolean(op.rollback_locked ?? op.config?.rollback_locked);
-  const benchMode = String(op.bench_mode || 'NORMAL').toUpperCase();
-  const isCalibrate = benchMode !== 'NORMAL';
-  btn.className = `op-card${locked ? ' is-locked' : isCalibrate ? ' is-calibrate' : ''}`;
-  btn.addEventListener('click', () => openOpDrawer(op.op_slug));
-
-  // Top row: Name + Difficulty + rev
-  const top = makeEl('div', 'op-card-top');
-  const nameWrap = makeEl('div', 'op-name-wrap');
-  nameWrap.append(
-    makeEl('span', 'op-name', op.display_name || op.op_slug),
-    makeBadge(`×${op.difficulty_weight ?? 1}`, 'neutral', true)
-  );
-  const rightTop = makeEl('div', 'op-name-wrap');
-  if (locked) {
-    rightTop.appendChild(makeBadge('回滚保护锁', 'crimson'));
-  }
-  rightTop.appendChild(makeEl('span', 'op-rev mono num', `rev#${op.base_rev ?? 0}`));
-  top.append(nameWrap, rightTop);
-
-  // Metrics row: Rank / Score / Gap
-  const metrics = makeEl('div', 'op-metrics-row');
-  const mRank = makeEl('div', 'op-metric');
-  mRank.append(
-    makeEl('span', 'op-metric-label', '线上排名'),
-    makeEl('span', 'op-metric-val mono num', op.online_rank ? `#${op.online_rank}` : '--')
-  );
-
-  const mScore = makeEl('div', 'op-metric');
-  mScore.append(
-    makeEl('span', 'op-metric-label', '主号最高分'),
-    makeEl('span', 'op-metric-val mono num', fmtNum(op.main_best_score, 2))
-  );
-
-  const leaderRef = op.leader_score_clean ?? op.leader_score ?? op.target_cutoff;
-  const gapVal =
-    op.score_gap ??
-    (leaderRef !== null && leaderRef !== undefined && op.main_best_score !== null && op.main_best_score !== undefined
-      ? Number(leaderRef) - Number(op.main_best_score)
-      : null);
-  const mGap = makeEl('div', 'op-metric');
-  mGap.append(
-    makeEl('span', 'op-metric-label', '距榜首差'),
-    makeEl('span', 'op-metric-val mono num', gapVal !== null ? `${gapVal > 0 ? '+' : ''}${fmtNum(gapVal, 2)}` : '--')
-  );
-  metrics.append(mRank, mScore, mGap);
-
-  // Tags row: route track + correlation pill + ROI
-  const tags = makeEl('div', 'op-tags-row');
-  tags.appendChild(makeBadge(fmtTrack(op.route_track), 'cobalt'));
-
-  const rho = op.corr_rho;
-  const corrBadge = makeEl('span', 'badge mono num');
-  const corrDot = makeEl('span', 'dot');
-  const corrText = document.createElement('span');
-  if (isCalibrate || (rho !== null && rho !== undefined && Number(rho) < 0.3)) {
-    corrBadge.classList.add('badge-crimson');
-    corrDot.classList.add('dot-crimson');
-    corrText.textContent = rho !== null && rho !== undefined ? `需校准 ρ=${fmtNum(rho, 2)}` : '需校准';
-  } else if (rho !== null && rho !== undefined && Number(rho) >= 0.5) {
-    corrBadge.classList.add('badge-emerald');
-    corrDot.classList.add('dot-emerald');
-    corrText.textContent = `ρ=${fmtNum(rho, 2)}`;
-  } else if (rho !== null && rho !== undefined) {
-    corrBadge.classList.add('badge-amber');
-    corrDot.classList.add('dot-amber');
-    corrText.textContent = `ρ=${fmtNum(rho, 2)}`;
-  } else {
-    corrBadge.classList.add('badge-neutral');
-    corrDot.classList.add('dot-muted');
-    corrText.textContent = '未标定';
-  }
-  corrBadge.append(corrDot, corrText);
-  tags.appendChild(corrBadge);
-
-  if (op.estimated_roi !== null && op.estimated_roi !== undefined) {
-    tags.appendChild(makeBadge(`ROI ${fmtNum(op.estimated_roi, 1)}`, 'neutral', true));
-  }
-
-  btn.append(top, metrics, tags);
-
-  // Active bucket lease pills
-  const leases = op.active_leases || op.leases || [];
-  if (leases.length > 0) {
-    const leaseRow = makeEl('div', 'op-leases-row');
-    for (const lease of leases) {
-      const holder = lease.holder_name || lease.holder_agent_id || 'Agent';
-      const bucket = lease.bucket_key || lease.size_band || 'bucket';
-      const hasExpires = Boolean(lease.expires_at);
-      const expiring = hasExpires
-        ? isLeaseExpiring(lease.expires_at)
-        : lease.remaining_minutes != null && Number(lease.remaining_minutes) <= 5;
-      const countdown = hasExpires
-        ? fmtCountdown(lease.expires_at)
-        : lease.remaining_minutes != null
-          ? `${Math.round(Number(lease.remaining_minutes))}m`
-          : '--';
-      const pill = makeEl('span', `lease-pill mono num${expiring ? ' is-expiring' : ''}`);
-      pill.dataset.leaseExpires = lease.expires_at || '';
-      pill.dataset.leasePrefix = `${holder}: ${bucket}`;
-      pill.textContent = `${holder}: ${bucket} [${countdown}]`;
-      leaseRow.appendChild(pill);
-    }
-    btn.appendChild(leaseRow);
-  }
-
+  const btn = makeEl('button', 'line');
+  const locked = op.rollback_locked ?? op.config?.rollback_locked;
+  const track = op.bench_mode && op.bench_mode !== 'NORMAL' ? 'CALIBRATE' : op.route_track;
+  const color = { CALIBRATE: 'orange', SEALED: 'green', MICRO_OPT: 'purple', BLIND_SPOT: 'green',
+    FRAMEWORK_OPT: 'purple', ALGO_BREAKTHROUGH: 'orange' }[track] || 'blue';
+  const name = makeEl('span', 'opname flex');
+  name.append(makeEl('span', '', op.op_slug.match(/^\d+/)?.[0] || '–'), makeEl('b', '', op.display_name || op.op_slug));
+  btn.append(name, makeEl('span', 'num', op.online_rank ? '#'+op.online_rank : '—'),
+    makeEl('span', 'num', fmtNum(op.main_best_score)), makeEl('span', 'muted', fmtNum(gapOf(op))),
+    makeEl('span', 'tag '+(locked ? 'orange' : color), locked ? '回滚保护' : fmtTrack(track)), icon('chevron-right', 16));
+  btn.title = [op.op_slug, 'rev#'+(op.base_rev ?? 0), 'ρ '+fmtNum(op.corr_rho), fmtTrack(track)].join(' · ');
+  btn.onclick = () => openOpDrawer(op.op_slug);
   return btn;
 }
 
@@ -660,28 +570,18 @@ function sortOpsByNumber(ops) {
   });
 }
 
+let expandedOps = false;
 function renderOpsMatrix() {
-  const activeGrid = byId('ops-active-matrix');
-  const sealedWrap = byId('ops-sealed-wrap');
-  const sealedGrid = byId('ops-sealed-matrix');
-  const emptyEl = byId('ops-empty');
-
-  clearChildren(activeGrid);
-  clearChildren(sealedGrid);
-
-  const sorted = sortOpsByNumber(state.ops);
-
-  if (sorted.length === 0) {
-    if (emptyEl) emptyEl.hidden = false;
-    if (sealedWrap) sealedWrap.hidden = true;
-    return;
-  }
-  if (emptyEl) emptyEl.hidden = true;
-  if (sealedWrap) sealedWrap.hidden = true;
-
-  for (const op of sorted) {
-    activeGrid?.appendChild(buildOpCard(op));
-  }
+  const filter = byId('op-filter');
+  filter.options[0].textContent = '全部 '+state.ops.length+' 题';
+  const rows = sortOpsByNumber(state.ops).filter(op =>
+    filter.value === 'all' || (filter.value === 'sealed') === isSealedOp(op));
+  const limit = matchMedia('(max-width:1000px)').matches ? 4 : 6;
+  const more = byId('more-ops');
+  more.hidden = rows.length <= limit;
+  more.replaceChildren(expandedOps ? '收起' : '查看全部 '+rows.length+' 题', icon('chevron-right', 14));
+  byId('ops-empty').hidden = rows.length > 0;
+  byId('ops-active-matrix').replaceChildren(...(expandedOps ? rows : rows.slice(0, limit)).map(buildOpCard));
 }
 
 function syncOpDropdowns() {
@@ -757,6 +657,7 @@ async function loadProgressTab() {
     const evRes = await apiGetOptional('/api/v1/command-center/events?limit=40');
     const items = Array.isArray(evRes) ? evRes : evRes?.items || evRes?.events || [];
     if (items.length > 0) ingestEvents(items);
+    else renderActivityFeed();
   }
 }
 
@@ -769,7 +670,7 @@ function setSseIndicator(status) {
   if (!dot || !label) return;
   if (status === 'connected') {
     dot.className = 'dot dot-emerald';
-    label.textContent = '实时连接';
+    label.textContent = '实时同步';
   } else if (status === 'reconnecting') {
     dot.className = 'dot dot-amber';
     label.textContent = '重连中';
@@ -1187,43 +1088,30 @@ function localizeLegacySummary(ev) {
   return rawKind ? `${fmtEventKind(rawKind)}：${raw}` : raw;
 }
 
+let expandedFeed = false;
 function renderActivityFeed() {
   const list = byId('activity-feed');
-  if (!list) return;
-  clearChildren(list);
-
-  if (state.events.length === 0) {
-    list.appendChild(makeEl('div', 'empty-state', '暂无团队动态事件'));
-    return;
-  }
-
-  for (const ev of state.events) {
-    const row = makeEl('div', 'feed-item');
-    const sev = String(ev.severity || 'info').toLowerCase();
-    const dotClass =
-      sev === 'success' ? 'emerald' : sev === 'warn' ? 'amber' : sev === 'error' ? 'crimson' : 'cobalt';
-
-    const rail = makeEl('span', `dot dot-${dotClass} feed-rail`);
-    const content = makeEl('div', 'feed-content');
-
-    const meta = makeEl('div', 'feed-meta');
-    const leftMeta = makeEl('span', 'op-name-wrap');
-    leftMeta.appendChild(makeEl('span', 'feed-actor', fmtActorName(ev.actor_name)));
-    if (ev.kind) {
-      const kindVariant =
-        sev === 'success' ? 'emerald' : sev === 'warn' ? 'amber' : sev === 'error' ? 'crimson' : 'neutral';
-      leftMeta.appendChild(makeBadge(fmtEventKind(ev.kind), kindVariant));
-    }
-    if (ev.op_slug) {
-      leftMeta.appendChild(makeBadge(ev.op_slug, 'neutral', true));
-    }
-    const timeEl = makeEl('span', 'mono num', fmtTimeShort(ev.created_at));
-    meta.append(leftMeta, timeEl);
-
-    const summary = makeEl('div', 'feed-summary', localizeLegacySummary(ev));
-    content.append(meta, summary);
-    row.append(rail, content);
-    list.appendChild(row);
+  list.replaceChildren();
+  byId('more-events').hidden = state.events.length <= 5;
+  byId('more-events').textContent = expandedFeed ? '收起' : '查看全部';
+  if (!state.events.length) list.append(makeEl('div', 'empty-state', '暂无团队动态'));
+  for (const ev of expandedFeed ? state.events : state.events.slice(0,5)) {
+    const row = makeEl('div', 'event');
+    const [symbol, tone] = /probe/.test(ev.kind) ? ['radio','purple']
+      : /lease|node/.test(ev.kind) ? ['bot','blue']
+      : /skill/.test(ev.kind) ? ['file-text','purple']
+      : /board|best/.test(ev.kind) ? ['trophy','orange']
+      : ev.severity === 'success' ? ['circle-check','green']
+      : ['activity', ev.severity === 'error' ? 'red' : 'blue'];
+    const mark = makeEl('div', 'mini '+tone);
+    mark.append(icon(symbol));
+    const content = makeEl('div', 'grow');
+    const title = makeEl('div', 'spread');
+    const summary = localizeLegacySummary(ev);
+    title.append(makeEl('b', '', summary || fmtEventKind(ev.kind)), makeEl('small', '', fmtRelativeAge(ev.created_at)));
+    content.append(title, makeEl('p', '', [fmtActorName(ev.actor_name), ev.op_slug || fmtEventKind(ev.kind)].filter(Boolean).join(' · ')));
+    row.append(mark, content);
+    list.append(row);
   }
 }
 
@@ -1301,6 +1189,7 @@ async function openOpDrawer(opSlug) {
 
   try {
     const detail = await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}`);
+    if (state.drawerOpSlug !== opSlug) return;
     state.drawerDetail = detail;
     renderOpDrawer(detail);
   } catch (err) {
@@ -1324,6 +1213,7 @@ function renderDrawerHeader(op) {
   if (byId('drawer-op-rank')) byId('drawer-op-rank').textContent = st.online_rank ? `#${st.online_rank}` : '#--';
   if (byId('drawer-op-rev')) byId('drawer-op-rev').textContent = `rev#${st.base_rev ?? 0}`;
 
+  byId('drawer-gap').textContent = fmtNum(gapOf(st));
   if (byId('drawer-main-score')) byId('drawer-main-score').textContent = fmtNum(st.main_best_score, 2);
   if (byId('drawer-vis-hid')) {
     byId('drawer-vis-hid').textContent = `${fmtNum(st.vis_mean, 2)} / ${fmtNum(st.est_hid, 2)}`;
@@ -1679,63 +1569,6 @@ function renderNpuNodes() {
   const currentUid = String(state.me?.user?.user_id || '');
   if (countSub) {
     countSub.textContent = `${nodes.length} 台节点${queued.length > 0 ? ` · ${queued.length} 排队` : ''}`;
-  }
-
-  // V2 Compute Hero: Silicon Cluster Topology & Die-Rack
-  const onlineNodes = nodes.filter((n) => ['online', 'busy'].includes(String(n.status || '').toLowerCase()));
-  const loadSamples = onlineNodes
-    .map((n) => Number(n.health?.aicore_pct))
-    .filter((v) => Number.isFinite(v) && v >= 0);
-  const avgLoad = loadSamples.length > 0
-    ? `${Math.round(loadSamples.reduce((a, b) => a + b, 0) / loadSamples.length)}%`
-    : '--%';
-  if (byId('compute-hero-online')) byId('compute-hero-online').textContent = `${onlineNodes.length} / ${nodes.length}`;
-  if (byId('compute-hero-aicore')) byId('compute-hero-aicore').textContent = `均载 ${avgLoad}`;
-  if (byId('compute-hero-queue-stat')) byId('compute-hero-queue-stat').textContent = `队列 ${queued.length}`;
-  const dieRack = byId('compute-die-rack');
-  if (dieRack) {
-    clearChildren(dieRack);
-    const rackList = nodes.length > 0 ? nodes.slice(0, 8) : Array.from({ length: 4 }, () => null);
-    rackList.forEach((nd, idx) => {
-      const blade = makeEl('div', 'die-blade is-offline');
-      let label = `D${idx}`;
-      let stateCls = 'is-offline';
-      let pct = 0;
-      let stText = '离线';
-      if (nd) {
-        const m = String(nd.name || '').match(/(\d+)\s*$/);
-        if (m) label = `D${m[1]}`;
-        const st = String(nd.status || 'offline').toLowerCase();
-        const pz = Boolean(nd.paused || nd.soc_info?.paused);
-        const eb = Boolean(nd.external_busy) && st === 'online';
-        pct = Math.max(0, Math.min(100, Number(nd.health?.aicore_pct ?? 0)));
-        if (pz) {
-          stateCls = 'is-paused';
-          stText = '暂停';
-        } else if (st === 'busy') {
-          stateCls = 'is-busy';
-          stText = '独占';
-        } else if (eb) {
-          stateCls = 'is-ext';
-          stText = '外占';
-        } else if (st === 'online') {
-          stateCls = 'is-idle';
-          stText = '空闲';
-        }
-        blade.title = `${nd.name || label} · ${stText} (${Math.round(pct)}%)`;
-      } else {
-        blade.title = '待接入节点';
-      }
-      blade.className = `die-blade ${stateCls}`;
-      const top = makeEl('div', 'die-blade-top');
-      top.append(makeEl('span', 'die-blade-led'), makeEl('span', 'die-blade-name mono', label));
-      const bar = makeEl('div', 'die-blade-bar');
-      const fill = makeEl('span', 'die-blade-fill');
-      fill.style.width = `${Math.max(stateCls === 'is-offline' ? 0 : 8, Math.round(pct))}%`;
-      bar.appendChild(fill);
-      blade.append(top, bar, makeEl('span', 'die-blade-sub mono num', stateCls === 'is-offline' ? stText : `${stText} ${Math.round(pct)}%`));
-      dieRack.appendChild(blade);
-    });
   }
 
   if (nodes.length === 0) {
@@ -2138,15 +1971,6 @@ function renderJudgeStatus() {
           ? 'meter-progress is-amber'
           : 'meter-progress is-emerald';
   }
-  const vaultArc = byId('judge-main-ring-arc');
-  if (vaultArc) {
-    const qCirc = 138.2;
-    const ratio = Math.max(0, Math.min(1, remain / safeLimit));
-    vaultArc.setAttribute('stroke-dashoffset', (qCirc * (1 - ratio)).toFixed(1));
-    vaultArc.style.stroke =
-      remain === 0 ? '#ff453a' : remain <= 5 || used / safeLimit >= 0.8 ? '#ff9f0a' : '#30d158';
-  }
-
   const cookieInfo = fmtCookieDays(main?.cookie_expires_at);
   const cookieWarn = cookieInfo.warn || Boolean(main?.cookie_expiring_soon);
   const cookieEl = byId('judge-main-cookie');
@@ -2171,10 +1995,6 @@ function renderJudgeStatus() {
   if (byId('judge-probe-count')) {
     byId('judge-probe-count').textContent = `${onlineProbes} / ${probes.length} 在线探针`;
   }
-  if (byId('compute-gate-probes')) byId('compute-gate-probes').textContent = `${onlineProbes} 在线`;
-  if (byId('compute-gate-remain')) byId('compute-gate-remain').textContent = `剩 ${remain} 次`;
-  if (byId('compute-gate-cookie')) byId('compute-gate-cookie').textContent = `主号 Cookie ${cookieInfo.text}`;
-
   const tbody = byId('judge-queue-tbody');
   clearChildren(tbody);
   if (queue.length === 0) {
@@ -2401,6 +2221,7 @@ async function loadComputeTab() {
 
   renderNpuNodes();
   renderJudgeStatus();
+  renderCompute(state, decisionMeta, openDiffModal);
   renderRunsTable();
 }
 
@@ -2641,14 +2462,8 @@ function renderSkillsPanel() {
     data.demoted_rules ||
     allRules.filter((r) => ['DEMOTED', 'AUTO_REJECTED'].includes(String(r.state || '').toUpperCase()));
 
-  // V2 Knowledge Flywheel Hero counters
-  if (byId('kb-hero-kit-ver')) byId('kb-hero-kit-ver').textContent = `v${kitVer}`;
-  if (byId('kb-hero-dyn-ver')) byId('kb-hero-dyn-ver').textContent = `动态规则 v${ver}`;
-  if (byId('kb-stage-review')) byId('kb-stage-review').textContent = String(reviewRules.length);
-  if (byId('kb-stage-canary')) byId('kb-stage-canary').textContent = String(canaryRules.length);
-  if (byId('kb-stage-active')) byId('kb-stage-active').textContent = String(activeRules.length);
-  if (byId('kb-stage-audit')) byId('kb-stage-audit').textContent = String(conflicts.length + auditRules.length);
-  if (byId('kb-stat-active-cap')) byId('kb-stat-active-cap').textContent = `${activeRules.length}/25`;
+  byId('kb-hero-kit-ver').textContent = data.contest_kit?.version ? 'Skill v'+kitVer : '主战 Skill';
+  byId('kb-hero-dyn-ver').textContent = '动态规则 v'+ver;
 
   // Pending captain review queue for LLM-proposed / NEEDS_REVIEW Skill rules
   const reviewList = byId('skills-review-list');
@@ -2718,6 +2533,7 @@ function renderSkillsPanel() {
     }
   }
 
+  renderLibrary(reviewRules, canaryRules, activeRules, auditRules);
   if (byId('skills-active-quota')) {
     byId('skills-active-quota').textContent = `生效规则 ${activeRules.length} / 25`;
   }
@@ -2911,7 +2727,7 @@ function renderTeamConstellation() {
   const activeOwners = new Set(
     agents.map((a) => String(a.owner_name || a.username || '').trim().toLowerCase()).filter(Boolean)
   );
-  const shown = members.slice(0, 7);
+  const shown = members.slice(0, 4);
   shown.forEach((m, i) => {
     const raw = String(m.display_name || m.username || '?').trim();
     const initial = raw.slice(0, 1).toUpperCase();
@@ -2919,13 +2735,10 @@ function renderTeamConstellation() {
       Boolean(m.is_online || m.online) ||
       activeOwners.has(String(m.display_name || '').trim().toLowerCase()) ||
       activeOwners.has(String(m.username || '').trim().toLowerCase());
-    const pill = makeEl('span', `kb-avatar${isOnline ? ' is-online' : ''} tone-${i % 4}`, initial);
+    const pill = makeEl('span', `avatar${isOnline ? ' is-online' : ''} tone-${i % 4}`, initial);
     pill.title = `${raw} · ${fmtRole(m.role)}${isOnline ? ' · MCP 在线' : ''}`;
     stack.appendChild(pill);
   });
-  if (members.length > shown.length) {
-    stack.appendChild(makeEl('span', 'kb-avatar is-more mono num', `+${members.length - shown.length}`));
-  }
 }
 
 async function loadTeamTab() {
@@ -3075,7 +2888,7 @@ function bindEvents() {
   });
 
   // Topbar & mobile bottom tabs
-  document.querySelectorAll('.nav-tab[data-tab], .mobile-nav-item[data-tab]').forEach((btn) => {
+  document.querySelectorAll('.navitem[data-tab]').forEach((btn) => {
     btn.addEventListener('click', () => activateTab(btn.dataset.tab, true));
   });
   window.addEventListener('hashchange', () => activateTab(resolveHashTab(), false));
@@ -3106,7 +2919,33 @@ function bindEvents() {
   });
 
   // Refresh buttons
-  byId('btn-refresh-progress')?.addEventListener('click', () => loadProgressTab());
+  byId('btn-refresh-progress').onclick = () => {
+    if (state.activeTab === 'progress') loadProgressTab();
+    if (state.activeTab === 'compute') loadComputeTab();
+    if (state.activeTab === 'team') loadTeamTab();
+    if (state.activeTab === 'commander') commanderApi.loadCommanderTab();
+  };
+  byId('op-filter').onchange = () => { expandedOps = false; renderOpsMatrix(); };
+  byId('more-ops').onclick = () => { expandedOps = !expandedOps; renderOpsMatrix(); };
+  matchMedia('(max-width:1000px)').addEventListener('change', renderOpsMatrix);
+  byId('more-events').onclick = () => { expandedFeed = !expandedFeed; renderActivityFeed(); };
+  byId('jump-feed').onclick = () => {
+    expandedFeed = true;
+    renderActivityFeed();
+    requestAnimationFrame(() => byId('activity-feed').parentElement.scrollIntoView({block:'start'}));
+  };
+  byId('drawer-runs').onclick = () => {
+    byId('filter-run-op').value = state.drawerOpSlug;
+    byId('filter-run-decision').value = byId('filter-run-author').value = '';
+    closeOpDrawer();
+    activateTab('compute');
+    computeView('runs');
+  };
+  byId('drawer-ask').onclick = () => {
+    if (!commanderApi.askAbout(state.drawerOpSlug)) return;
+    closeOpDrawer();
+    activateTab('commander');
+  };
   byId('btn-refresh-compute')?.addEventListener('click', () => loadComputeTab());
   byId('btn-refresh-runs')?.addEventListener('click', () => loadComputeTab());
   byId('btn-refresh-team')?.addEventListener('click', () => loadTeamTab());
@@ -3431,6 +3270,7 @@ function bindEvents() {
   byId('btn-kpi-board-action')?.addEventListener('click', async () => {
     if (!state.boardTeamName) {
       activateTab('team');
+      teamView('policy');
       setTimeout(() => byId('board-team-name')?.focus(), 80);
       return;
     }
@@ -3654,7 +3494,7 @@ function bindEvents() {
 async function init() {
   applyTheme(loadSavedTheme(), false);
   bindEvents();
-  initWorkbench(activateTab);
+  initWorkbench(activateTab, state);
   commanderApi = initCommanderModule({
     state,
     apiFetch,

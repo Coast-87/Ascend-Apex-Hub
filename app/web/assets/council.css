@@ -397,3 +397,11 @@
     overflow: auto;
   }
 }
+#council .co-heading{display:flex;align-items:center;gap:9px;padding:11px 17px;border-bottom:1px solid var(--line,#e8ebf1);font-size:14px}
+#council .co-heading img{width:28px;height:28px;border-radius:50%;object-fit:cover}
+#council .co-heading small{color:var(--secondary,#676e7c)}
+#council .co-sheet{border-bottom:1px solid var(--line,#e8ebf1);padding-bottom:14px;margin-bottom:14px}
+#council .co-sheet h3{margin-top:0}
+#council .co-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:12px}
+#council .co-stats div{background:var(--soft,#f1f3f7);border-radius:10px;padding:8px}
+#council .co-stats b{display:block;font-size:16px;margin-top:2px}
