@@ -2892,11 +2892,15 @@ function bindEvents() {
   const closeProfile = () => {
     const modal = byId('profile-modal');
     if (modal) modal.hidden = true;
+    const desk = byId('desk');
+    if (desk) desk.inert = false;
     if (state.profileTrigger instanceof HTMLElement) state.profileTrigger.focus();
     state.profileTrigger = null;
   };
   const openProfile = () => {
     state.profileTrigger = document.activeElement;
+    const desk = byId('desk');
+    if (desk) desk.inert = true;
     const me = state.me?.user || {};
     const ws = state.activeWorkspace || {};
     const displayName = me.display_name || me.username || '成员';
@@ -2931,6 +2935,17 @@ function bindEvents() {
   byId('btn-close-profile')?.addEventListener('click', closeProfile);
   byId('btn-profile-cancel')?.addEventListener('click', closeProfile);
   byId('profile-modal')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) closeProfile(); });
+  byId('profile-modal')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Tab') return;
+    const modal = byId('profile-modal');
+    const focusable = [...modal.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => !el.closest('[hidden]'));
+    if (!focusable.length) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
   byId('profile-change-password')?.addEventListener('click', () => {
     const panel = byId('profile-password-panel');
     const toggle = byId('profile-change-password');

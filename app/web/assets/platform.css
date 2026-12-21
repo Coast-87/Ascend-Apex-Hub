@@ -1541,6 +1541,7 @@ a:hover {
 .profile-hero { min-height: 76px; padding: 13px 12px; border: 0; border-radius: 16px; background: linear-gradient(135deg, color-mix(in srgb, var(--cobalt) 10%, var(--bg-card)), color-mix(in srgb, var(--bg-card) 88%, transparent)); box-shadow: 0 1px 0 var(--glass-edge) inset; }
 .profile-hero-copy { min-width: 0; }
 .profile-hero-copy strong { font-size: 18px; letter-spacing: -.02em; }
+.profile-hero-copy strong { display: block; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .profile-hero-copy small { font-size: 12px; }
 .profile-online { margin-left: auto; align-self: center; display: inline-flex; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; white-space: nowrap; }
 .profile-online i { width: 6px; height: 6px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 0 3px var(--emerald-soft); }
@@ -1548,6 +1549,7 @@ a:hover {
 .profile-card-title { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 37px; padding: 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: 12px; font-weight: 650; letter-spacing: .01em; text-align: left; }
 .profile-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 44px; border-top: 1px solid color-mix(in srgb, var(--border) 76%, transparent); color: var(--text-secondary); font-size: 13px; }
 .profile-row strong { color: var(--text-primary); font-size: 13px; font-weight: 550; }
+.profile-row strong { min-width: 0; max-width: 58%; overflow-wrap: anywhere; text-align: right; }
 .profile-row input { min-width: 0; width: min(230px, 58%); border: 0; outline: 0; padding: 8px 0; background: transparent; color: var(--text-primary); font: inherit; text-align: right; }
 .profile-row input:focus { color: var(--cobalt); }
 .profile-password-toggle { cursor: pointer; }
@@ -1563,6 +1565,7 @@ a:hover {
 .profile-logout:hover { color: var(--crimson); background: transparent; filter: none; }
 .profile-logout:focus-visible { outline: 2px solid var(--cobalt); outline-offset: 2px; }
 @media (max-width: 520px) { .modal-backdrop { padding: 12px; } .profile-context-grid { grid-template-columns: 1fr; } .profile-dialog { max-height: 92vh; } .profile-row { gap: 8px; } .profile-row input { width: min(100%, 58%); } }
+@media (max-width: 520px) { .profile-hero-copy { min-width: 0; } .profile-hero-copy strong { max-width: 130px; } }
 
 /* Onboarding Modal Specifics */
 .token-strip {
