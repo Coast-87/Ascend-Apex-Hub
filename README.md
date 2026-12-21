@@ -265,3 +265,10 @@ apex-hub.example.com {
 bash scripts/backup.sh <backup_archive_path>
 bash scripts/restore.sh <backup_archive_path> <staging_db_name>
 ```
+
+## 协作与安全规范
+
+- 协作流程（GitHub Flow、分支/提交规范、机器人门禁、热修与回滚）：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 领域约定与架构边界：[AGENTS.md](AGENTS.md)、[docs/architecture.md](docs/architecture.md)
+- 关键路径审查归属：[.github/CODEOWNERS](.github/CODEOWNERS)
+- 安全漏洞私密上报：[SECURITY.md](SECURITY.md)
