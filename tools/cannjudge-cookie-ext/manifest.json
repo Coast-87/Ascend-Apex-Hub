@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "CANNJudge Cookie 同步助手",
-  "version": "1.0.0",
-  "description": "抓取本地登录的 cannjudge.cn Cookie，并安全推送至 127.0.0.1 本地接收器写入 main / probe 会话文件（零上云）。",
+  "version": "1.1.0",
+  "description": "抓取本地登录的 cannjudge.cn 登录态，一键唤醒并推送至 127.0.0.1 本地接收器写入 main / probe 会话文件（零上云）。",
   "permissions": [
     "cookies",
     "storage",
-    "scripting"
+    "scripting",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://cannjudge.cn/*",

@@ -2,6 +2,7 @@ const BASE_URL = 'https://cannjudge.cn';
 const LOGIN_URL = `${BASE_URL}/auth/login`;
 const DEFAULT_PORT = 18765;
 const STORAGE_KEY = 'cannjudge_ext_config_v1';
+const NATIVE_HOST_NAME = 'com.ascend_apex.cannjudge_receiver';
 
 const el = (id) => document.getElementById(id);
 
@@ -10,10 +11,15 @@ let hasAuthCookie = false;
 let currentAuthStorage = {};
 let lastDiagText = '';
 let receiverSlots = null;
+let receiverOnline = false;
 
 function selectedSlot() {
   const checked = document.querySelector('input[name="slot"]:checked');
   return checked ? checked.value : 'main';
+}
+
+function slotDisplayName(slot) {
+  return slot === 'probe' ? '探针号（probe）' : '主号（main）';
 }
 
 function normalizedPort() {
@@ -37,61 +43,75 @@ function formatBeijingTime(unixSec) {
     minute: '2-digit',
     hour12: false,
   });
+  return `${fmt.format(dt)} 北京时间`;
+}
+
+function formatRemaining(unixSec) {
+  if (!unixSec || !Number.isFinite(unixSec)) return '';
   const diffMin = Math.round((unixSec * 1000 - Date.now()) / 60000);
-  let tail = '';
-  if (diffMin <= 0) {
-    tail = '（已过期）';
-  } else if (diffMin < 60) {
-    tail = `（剩约 ${diffMin} 分钟）`;
-  } else {
+  if (diffMin <= 0) return '已过期';
+  if (diffMin < 60) return `剩约 ${diffMin} 分钟`;
+  if (diffMin < 48 * 60) {
     const h = Math.floor(diffMin / 60);
     const m = diffMin % 60;
-    tail = m === 0 ? `（剩约 ${h} 小时）` : `（剩约 ${h} 小时 ${m} 分钟）`;
+    return m === 0 ? `剩约 ${h} 小时` : `剩约 ${h} 小时 ${m} 分钟`;
   }
-  return `${fmt.format(dt)} 北京时间${tail}`;
+  const days = Math.floor(diffMin / (24 * 60));
+  const hrs = Math.floor((diffMin % (24 * 60)) / 60);
+  return hrs === 0 ? `剩约 ${days} 天` : `剩约 ${days} 天 ${hrs} 小时`;
 }
 
-function showMessage(text, kind) {
-  const box = el('message');
+function showToast(text, kind) {
+  const box = el('toast');
   box.textContent = text;
-  box.className = `message is-${kind}`;
+  box.className = `toast is-${kind}`;
 }
 
-function hideMessage() {
-  el('message').className = 'message hidden';
+function hideToast() {
+  el('toast').className = 'toast hidden';
 }
 
-function setStatusLine(text, kind) {
-  const box = el('cookie-status');
-  box.textContent = text;
-  box.className = kind ? `status-line is-${kind}` : 'status-line';
+function setHero(dotKind, title, subtitle) {
+  el('hero-dot').className = dotKind ? `status-dot is-${dotKind}` : 'status-dot';
+  el('hero-title').textContent = title;
+  el('hero-subtitle').textContent = subtitle;
 }
 
-function updateButtons() {
+function setReceiverPill(kind, text) {
+  el('receiver-pill').className = `pill pill-${kind}`;
+  el('receiver-pill-text').textContent = text;
+}
+
+function setSettingsOpen(open) {
+  el('settings-panel').classList.toggle('hidden', !open);
+  el('btn-toggle-settings').setAttribute('aria-expanded', String(open));
+}
+
+function updatePushLabelAndState() {
+  const slot = selectedSlot();
   const uid = el('input-uid').value.trim();
-  const hasAnyMaterial = currentCookies.length > 0 || Object.keys(currentAuthStorage).length > 0;
-  el('btn-export').disabled = !hasAnyMaterial;
-  el('btn-push').disabled = !(hasAnyMaterial && uid.length > 0);
+  const hasAny = currentCookies.length > 0 || Object.keys(currentAuthStorage).length > 0;
+  el('btn-export').disabled = !hasAny;
+  el('btn-push').textContent = `推送到${slotDisplayName(slot)}`;
+  el('btn-push').disabled = !(hasAny && uid.length > 0);
 }
 
 function renderSlotHint() {
   const hint = el('slot-hint');
   if (!receiverSlots) {
-    hint.textContent = '';
+    hint.textContent = receiverOnline
+      ? '填入配对口令后可查看本机槽位当前状态'
+      : '启动接收器后可自动同步到本地会话文件';
     return;
   }
   const info = receiverSlots[selectedSlot()];
-  if (!info) {
-    hint.textContent = '';
+  if (!info || !info.exists) {
+    hint.textContent = '当前槽位尚无会话文件，推送后自动创建';
     return;
   }
-  if (!info.exists) {
-    hint.textContent = '当前槽位尚无会话文件，推送后将自动创建。';
-    return;
-  }
-  const uid = info.user_id_masked || '未知';
-  const exp = info.expires_at ? formatBeijingTime(Date.parse(info.expires_at) / 1000) : '未知';
-  hint.textContent = `当前文件：账号 ${uid}，到期 ${exp}`;
+  const expSec = info.expires_at ? Date.parse(info.expires_at) / 1000 : null;
+  const rem = expSec ? formatRemaining(expSec) : '未知';
+  hint.textContent = `当前文件：${info.user_id_masked || '****'} · ${rem}`;
 }
 
 function cookieToRecord(c) {
@@ -181,7 +201,7 @@ async function readPageStateFromOpenTab() {
                   if (k) keys.push(k);
                 }
               } catch {
-                // Ignore storage access errors.
+                // Ignore storage errors.
               }
               return keys.sort();
             };
@@ -198,7 +218,7 @@ async function readPageStateFromOpenTab() {
                 userId = String(obj._id || obj.id || obj.userId || '').trim();
               }
             } catch {
-              // Ignore JSON parse errors.
+              // Ignore parse errors.
             }
             if (!userId) {
               for (const k of localKeys) {
@@ -230,7 +250,7 @@ async function readPageStateFromOpenTab() {
                     authStorage[`${scope}:${k}`] = val;
                   }
                 } catch {
-                  // Ignore storage access errors.
+                  // Ignore storage errors.
                 }
               }
             }
@@ -246,7 +266,7 @@ async function readPageStateFromOpenTab() {
         });
         if (res?.[0]?.result) return res[0].result;
       } catch {
-        // Ignore tabs where scripting is unavailable.
+        // Ignore restricted tabs.
       }
     }
   } catch {
@@ -278,13 +298,13 @@ async function fetchAllCannjudgeCookies() {
 }
 
 async function captureCookies() {
-  hideMessage();
-  setStatusLine('正在读取 cannjudge.cn 登录态…', '');
+  hideToast();
+  const refreshBtn = el('btn-refresh');
+  refreshBtn.classList.add('is-spinning');
   try {
     currentCookies = await fetchAllCannjudgeCookies();
     const auth = currentCookies.find((c) => c.name === 'cannjudge_auth' && c.value);
     hasAuthCookie = Boolean(auth);
-    el('meta-count').textContent = String(currentCookies.length);
 
     const pageState = await readPageStateFromOpenTab();
     currentAuthStorage = pageState.authStorage || {};
@@ -293,55 +313,55 @@ async function captureCookies() {
     const cookieNames = currentCookies.map(
       (c) => `${c.name}@${c.path || '/'}(${(c.value || '').length})`,
     );
-    const diagLines = [
+    lastDiagText = [
       `cookies(${cookieNames.length}): ${cookieNames.join(', ') || '(无)'}`,
       `localStorage(${pageState.localKeys.length}): ${pageState.localKeys.join(', ') || (pageState.tabFound ? '(无)' : '(未打开 cannjudge.cn 标签页)')}`,
       `sessionStorage(${pageState.sessionKeys.length}): ${pageState.sessionKeys.join(', ') || (pageState.tabFound ? '(无)' : '(未打开 cannjudge.cn 标签页)')}`,
       `captured_auth_storage: ${authStorageKeys.join(', ') || '(无)'}`,
-    ];
-    lastDiagText = diagLines.join('\n');
-    el('diag-summary').textContent =
-      `Cookie: ${currentCookies.map((c) => c.name).join(', ') || '无'} | ` +
-      `Token键: ${authStorageKeys.map((k) => k.split(':').slice(1).join(':')).join(', ') || '无'}`;
+    ].join('\n');
+    el('diag-pre').textContent = lastDiagText;
+    el('diag-summary').textContent = `明细：${currentCookies.length} 个 Cookie · ${authStorageKeys.length} 个 Token 键`;
 
     if (pageState.userId) {
       el('input-uid').value = pageState.userId;
     }
 
     if (auth) {
-      const expired = typeof auth.expirationDate === 'number' && auth.expirationDate * 1000 <= Date.now();
-      el('meta-expiry').textContent = formatBeijingTime(auth.expirationDate);
+      const expSec = auth.expirationDate;
+      const expired = typeof expSec === 'number' && expSec * 1000 <= Date.now();
+      const rem = formatRemaining(expSec);
+      const expLabel = formatBeijingTime(expSec);
       if (expired) {
-        setStatusLine('检测到 cannjudge_auth，但已过期，请重新登录。', 'err');
+        setHero('err', 'cannjudge_auth 已过期', `${expLabel} · 请重新登录`);
       } else if (!el('input-uid').value.trim()) {
-        setStatusLine('已抓到 cannjudge_auth，但未读到 User ID（请打开 cannjudge.cn 或手动填写）。', 'warn');
+        setHero('warn', '已捕获 Cookie，缺 User ID', `请打开 cannjudge.cn 页面或手动填写`);
       } else {
-        setStatusLine(`已抓到 cannjudge_auth（长度 ${auth.value.length}）`, 'ok');
+        setHero('ok', `已捕获 · ${rem || '有效'}`, `到期：${expLabel} · 长度 ${auth.value.length}`);
       }
     } else if (currentCookies.length > 0 || authStorageKeys.length > 0) {
-      el('meta-expiry').textContent = '-';
-      setStatusLine(
-        `未见 cannjudge_auth，但已抓到 ${currentCookies.length} 个 Cookie 和 ${authStorageKeys.length} 个疑似 Token 键（可推送或点「复制诊断」排查）。`,
+      setHero(
         'warn',
+        '未见 cannjudge_auth',
+        `已抓到 ${currentCookies.length} 个 Cookie / ${authStorageKeys.length} 个 Token 键，可推送或查看明细`,
       );
     } else {
-      el('meta-expiry').textContent = '-';
-      setStatusLine('未抓到 cannjudge.cn 登录态，请先打开登录页完成华为/GitCode/密码登录。', 'warn');
+      setHero('warn', '未抓到登录态', '请打开 cannjudge.cn 完成登录后点刷新');
     }
   } catch (err) {
     currentCookies = [];
     currentAuthStorage = {};
     hasAuthCookie = false;
-    setStatusLine(`读取登录态失败：${err?.message || err}`, 'err');
+    setHero('err', '读取登录态失败', String(err?.message || err));
+  } finally {
+    refreshBtn.classList.remove('is-spinning');
+    updatePushLabelAndState();
   }
-  updateButtons();
 }
 
 async function checkReceiver() {
-  const badge = el('receiver-badge');
-  badge.textContent = '检测中';
-  badge.className = 'badge badge-muted';
   receiverSlots = null;
+  receiverOnline = false;
+  setReceiverPill('muted', '检测中');
   const token = el('input-token').value.trim();
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   try {
@@ -352,45 +372,106 @@ async function checkReceiver() {
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    receiverOnline = true;
+    el('autostart-bar').classList.add('hidden');
     if (data.slots) {
       receiverSlots = data.slots;
-      badge.textContent = '接收器在线';
-      badge.className = 'badge badge-ok';
+      setReceiverPill('ok', '已连接');
     } else if (token) {
-      badge.textContent = '口令待确认';
-      badge.className = 'badge badge-err';
+      setReceiverPill('err', '口令无效');
+      setSettingsOpen(true);
     } else {
-      badge.textContent = '在线·缺口令';
-      badge.className = 'badge badge-muted';
+      setReceiverPill('muted', '待配口令');
+      el('autostart-label').textContent = '接收器在线，尚未填入配对口令';
+      el('btn-start-receiver').textContent = '自动获取口令';
+      el('autostart-bar').classList.remove('hidden');
     }
   } catch {
-    badge.textContent = '接收器未启动';
-    badge.className = 'badge badge-err';
+    setReceiverPill('err', '未启动');
+    el('autostart-label').textContent = '本地接收器未启动';
+    el('btn-start-receiver').textContent = '启动接收器';
+    el('autostart-bar').classList.remove('hidden');
   }
   renderSlotHint();
 }
 
+function sendNative(payload) {
+  return new Promise((resolve, reject) => {
+    if (!chrome.runtime?.sendNativeMessage) {
+      reject(new Error('当前扩展未启用 nativeMessaging 权限，请在 chrome://extensions 重载扩展'));
+      return;
+    }
+    chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, payload, (resp) => {
+      const err = chrome.runtime.lastError;
+      if (err) {
+        reject(new Error(err.message));
+        return;
+      }
+      resolve(resp || {});
+    });
+  });
+}
+
+async function startReceiverViaNativeHost() {
+  hideToast();
+  const btn = el('btn-start-receiver');
+  btn.disabled = true;
+  const oldLabel = btn.textContent;
+  btn.textContent = '正在启动…';
+  try {
+    const resp = await sendNative({ action: 'start', port: normalizedPort() });
+    if (!resp.ok) {
+      throw new Error(resp.error || '启动失败');
+    }
+    if (resp.token) {
+      el('input-token').value = resp.token;
+      await saveConfig();
+    }
+    await checkReceiver();
+    showToast(
+      resp.state === 'already_running'
+        ? '接收器已在运行，已自动同步配对口令。'
+        : '接收器已启动，并已自动填入配对口令。',
+      'ok',
+    );
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/not found|forbidden|native messaging host/i.test(msg)) {
+      setSettingsOpen(true);
+      showToast('尚未安装自动启动组件：请展开下方「连接设置」复制安装命令执行一次。', 'err');
+    } else {
+      showToast(`启动失败：${msg}`, 'err');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = oldLabel;
+  }
+}
+
 async function pushToReceiver() {
-  hideMessage();
+  hideToast();
   const token = el('input-token').value.trim();
   const uid = el('input-uid').value.trim();
   const slot = selectedSlot();
 
   if (currentCookies.length === 0 && Object.keys(currentAuthStorage).length === 0) {
-    showMessage('未检测到 cannjudge.cn Cookie 或疑似 Token 键，无法推送。', 'err');
+    showToast('没有可推送的 Cookie 或 Token 键，请先登录后刷新。', 'err');
     return;
   }
   if (!uid) {
-    showMessage('请先填写或打开 cannjudge.cn 页面自动读取 User ID。', 'err');
+    showToast('缺少 User ID，请打开 cannjudge.cn 标签页或手动填写。', 'err');
     return;
   }
   if (!token) {
-    showMessage('请填写本地接收器启动时打印的配对口令（Bearer Token）。', 'err');
+    setSettingsOpen(true);
+    showToast('缺少配对口令：可点「启动接收器」自动获取，或在设置中手动粘贴。', 'err');
     return;
   }
 
   await saveConfig();
-  el('btn-push').disabled = true;
+  const btn = el('btn-push');
+  btn.disabled = true;
+  btn.textContent = '正在推送…';
   try {
     const payload = {
       slot,
@@ -413,17 +494,15 @@ async function pushToReceiver() {
     if (!resp.ok) {
       throw new Error(body.error || `接收器返回 HTTP ${resp.status}`);
     }
-    const exp = body.expires_at ? formatBeijingTime(Date.parse(body.expires_at) / 1000) : '未知';
-    const warn = body.warning ? ` 注意：${body.warning}` : '';
-    showMessage(
-      `已写入槽位 ${body.slot}（账号 ${body.user_id_masked}，Cookie ${body.cookie_count} 个，到期 ${exp}）。${warn}`,
-      'ok',
-    );
+    const expSec = body.expires_at ? Date.parse(body.expires_at) / 1000 : null;
+    const tail = expSec ? ` · ${formatRemaining(expSec)}` : '';
+    const warn = body.warning ? `（注意：${body.warning}）` : '';
+    showToast(`已更新${slotDisplayName(body.slot)} · ${body.user_id_masked}${tail}${warn}`, 'ok');
     await checkReceiver();
   } catch (err) {
-    showMessage(`推送失败：${err?.message || err}`, 'err');
+    showToast(`推送失败：${err?.message || err}`, 'err');
   } finally {
-    updateButtons();
+    updatePushLabelAndState();
   }
 }
 
@@ -437,29 +516,58 @@ function exportJson() {
   a.download = slot === 'probe' ? 'probe_session.json' : 'session.json';
   a.click();
   URL.revokeObjectURL(url);
-  showMessage(`已导出 ${a.download}，请放入提测端配置路径并执行 chmod 600。`, 'ok');
+  showToast(`已导出 ${a.download}，请放入提测端配置路径并执行 chmod 600。`, 'ok');
+}
+
+function installCommand() {
+  const id = chrome.runtime?.id || '<扩展ID>';
+  return `python3 tools/cannjudge-cookie-ext/install_native_host.py --extension-id ${id}`;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
   await loadConfig();
+  el('ext-id-text').textContent = chrome.runtime?.id || '未知';
+  updatePushLabelAndState();
   await Promise.all([captureCookies(), checkReceiver()]);
 
   el('btn-refresh').addEventListener('click', captureCookies);
-  el('btn-copy-diag').addEventListener('click', async () => {
+  el('btn-start-receiver').addEventListener('click', startReceiverViaNativeHost);
+  el('btn-login').addEventListener('click', () => chrome.tabs.create({ url: LOGIN_URL }));
+  el('btn-push').addEventListener('click', pushToReceiver);
+  el('btn-export').addEventListener('click', exportJson);
+  el('input-uid').addEventListener('input', updatePushLabelAndState);
+
+  el('btn-toggle-settings').addEventListener('click', () => {
+    const isHidden = el('settings-panel').classList.contains('hidden');
+    setSettingsOpen(isHidden);
+  });
+
+  el('btn-eye').addEventListener('click', () => {
+    const inp = el('input-token');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
+
+  el('btn-copy-diag').addEventListener('click', async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
     if (!lastDiagText) return;
     try {
       await navigator.clipboard.writeText(lastDiagText);
-      showMessage('已复制诊断信息（仅含键名与长度，不含任何 Cookie / Token 明文）。', 'ok');
+      showToast('已复制无明文诊断（仅含键名与长度）。', 'ok');
     } catch {
-      showMessage('复制失败，请手动查看浏览器控制台权限。', 'err');
+      showToast('复制失败，请展开明细手动复制。', 'err');
     }
   });
-  el('btn-login').addEventListener('click', () => {
-    chrome.tabs.create({ url: LOGIN_URL });
+
+  el('btn-copy-install').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(installCommand());
+      showToast('已复制安装命令（如需指定 .secrets 路径，追加 --main-path / --probe-path）。', 'ok');
+    } catch {
+      showToast('复制失败，请参考 README.md 手动运行。', 'err');
+    }
   });
-  el('btn-push').addEventListener('click', pushToReceiver);
-  el('btn-export').addEventListener('click', exportJson);
-  el('input-uid').addEventListener('input', updateButtons);
+
   el('input-port').addEventListener('change', async () => {
     await saveConfig();
     await checkReceiver();
@@ -471,6 +579,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.querySelectorAll('input[name="slot"]').forEach((radio) => {
     radio.addEventListener('change', async () => {
       await saveConfig();
+      updatePushLabelAndState();
       renderSlotHint();
     });
   });
