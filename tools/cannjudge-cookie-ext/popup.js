@@ -7,6 +7,8 @@ const el = (id) => document.getElementById(id);
 
 let currentCookies = [];
 let hasAuthCookie = false;
+let currentAuthStorage = {};
+let lastDiagText = '';
 let receiverSlots = null;
 
 function selectedSlot() {
@@ -67,9 +69,9 @@ function setStatusLine(text, kind) {
 
 function updateButtons() {
   const uid = el('input-uid').value.trim();
-  const ready = hasAuthCookie && currentCookies.length > 0;
-  el('btn-export').disabled = !ready;
-  el('btn-push').disabled = !(ready && uid.length > 0);
+  const hasAnyMaterial = currentCookies.length > 0 || Object.keys(currentAuthStorage).length > 0;
+  el('btn-export').disabled = !hasAnyMaterial;
+  el('btn-push').disabled = !(hasAnyMaterial && uid.length > 0);
 }
 
 function renderSlotHint() {
@@ -119,13 +121,17 @@ function cookieToRecord(c) {
 }
 
 function buildSessionPayload() {
-  return {
+  const doc = {
     version: 1,
     base_url: BASE_URL,
     user_id: el('input-uid').value.trim(),
     logged_in_at: Date.now() / 1000,
     cookies: currentCookies.map(cookieToRecord),
   };
+  if (Object.keys(currentAuthStorage).length > 0) {
+    doc.auth_storage = currentAuthStorage;
+  }
+  return doc;
 }
 
 async function saveConfig() {
@@ -148,27 +154,97 @@ async function loadConfig() {
   if (radio) radio.checked = true;
 }
 
-async function readUserIdFromOpenTab() {
+async function readPageStateFromOpenTab() {
+  const empty = {
+    tabFound: false,
+    userId: '',
+    localKeys: [],
+    sessionKeys: [],
+    authStorage: {},
+  };
   try {
-    const tabs = await chrome.tabs.query({ url: `${BASE_URL}/*` });
+    const tabs = await chrome.tabs.query({
+      url: [`${BASE_URL}/*`, 'https://*.cannjudge.cn/*'],
+    });
     for (const tab of tabs) {
       if (!tab.id) continue;
       try {
         const res = await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: () => {
+            const tokenKeyRe = /(token|auth|jwt|session|credential|access)/i;
+            const collectKeys = (store) => {
+              const keys = [];
+              try {
+                for (let i = 0; i < store.length; i += 1) {
+                  const k = store.key(i);
+                  if (k) keys.push(k);
+                }
+              } catch {
+                // Ignore storage access errors.
+              }
+              return keys.sort();
+            };
+
+            let userId = '';
+            const authStorage = {};
+            const localKeys = collectKeys(localStorage);
+            const sessionKeys = collectKeys(sessionStorage);
+
             try {
-              const raw = localStorage.getItem('cannjudge_user');
-              if (!raw) return '';
-              const obj = JSON.parse(raw);
-              return String(obj._id || obj.id || obj.userId || '').trim();
+              const rawUser = localStorage.getItem('cannjudge_user');
+              if (rawUser) {
+                const obj = JSON.parse(rawUser);
+                userId = String(obj._id || obj.id || obj.userId || '').trim();
+              }
             } catch {
-              return '';
+              // Ignore JSON parse errors.
             }
+            if (!userId) {
+              for (const k of localKeys) {
+                if (!/user/i.test(k)) continue;
+                try {
+                  const obj = JSON.parse(localStorage.getItem(k) || 'null');
+                  if (obj && typeof obj === 'object') {
+                    const candidate = String(obj._id || obj.id || obj.userId || '').trim();
+                    if (candidate) {
+                      userId = candidate;
+                      break;
+                    }
+                  }
+                } catch {
+                  // Ignore non-JSON user keys.
+                }
+              }
+            }
+
+            for (const [scope, store, keys] of [
+              ['localStorage', localStorage, localKeys],
+              ['sessionStorage', sessionStorage, sessionKeys],
+            ]) {
+              for (const k of keys) {
+                if (!tokenKeyRe.test(k)) continue;
+                try {
+                  const val = store.getItem(k);
+                  if (val && val.length > 0 && val.length <= 16384) {
+                    authStorage[`${scope}:${k}`] = val;
+                  }
+                } catch {
+                  // Ignore storage access errors.
+                }
+              }
+            }
+
+            return {
+              tabFound: true,
+              userId,
+              localKeys: localKeys.map((k) => `${k}(${(localStorage.getItem(k) || '').length})`),
+              sessionKeys: sessionKeys.map((k) => `${k}(${(sessionStorage.getItem(k) || '').length})`),
+              authStorage,
+            };
           },
         });
-        const uid = res?.[0]?.result;
-        if (uid) return uid;
+        if (res?.[0]?.result) return res[0].result;
       } catch {
         // Ignore tabs where scripting is unavailable.
       }
@@ -176,53 +252,87 @@ async function readUserIdFromOpenTab() {
   } catch {
     // Ignore tab query errors.
   }
-  return '';
+  return empty;
+}
+
+async function fetchAllCannjudgeCookies() {
+  const queries = [
+    chrome.cookies.getAll({ domain: 'cannjudge.cn' }),
+    chrome.cookies.getAll({ url: `${BASE_URL}/` }),
+    chrome.cookies.getAll({ url: `${BASE_URL}/api` }),
+  ];
+  const results = await Promise.all(queries.map((p) => p.catch(() => [])));
+  const seen = new Set();
+  const merged = [];
+  for (const list of results) {
+    for (const c of list) {
+      if (!c || !c.domain) continue;
+      if (c.domain !== 'cannjudge.cn' && !c.domain.endsWith('.cannjudge.cn')) continue;
+      const key = `${c.domain}\t${c.path || '/'}\t${c.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(c);
+    }
+  }
+  return merged;
 }
 
 async function captureCookies() {
   hideMessage();
-  setStatusLine('正在读取 cannjudge.cn Cookie…', '');
+  setStatusLine('正在读取 cannjudge.cn 登录态…', '');
   try {
-    const all = await chrome.cookies.getAll({ domain: 'cannjudge.cn' });
-    currentCookies = all.filter(
-      (c) => c.domain === 'cannjudge.cn' || c.domain.endsWith('.cannjudge.cn'),
-    );
+    currentCookies = await fetchAllCannjudgeCookies();
     const auth = currentCookies.find((c) => c.name === 'cannjudge_auth' && c.value);
     hasAuthCookie = Boolean(auth);
     el('meta-count').textContent = String(currentCookies.length);
 
-    if (!auth) {
+    const pageState = await readPageStateFromOpenTab();
+    currentAuthStorage = pageState.authStorage || {};
+    const authStorageKeys = Object.keys(currentAuthStorage);
+
+    const cookieNames = currentCookies.map(
+      (c) => `${c.name}@${c.path || '/'}(${(c.value || '').length})`,
+    );
+    const diagLines = [
+      `cookies(${cookieNames.length}): ${cookieNames.join(', ') || '(无)'}`,
+      `localStorage(${pageState.localKeys.length}): ${pageState.localKeys.join(', ') || (pageState.tabFound ? '(无)' : '(未打开 cannjudge.cn 标签页)')}`,
+      `sessionStorage(${pageState.sessionKeys.length}): ${pageState.sessionKeys.join(', ') || (pageState.tabFound ? '(无)' : '(未打开 cannjudge.cn 标签页)')}`,
+      `captured_auth_storage: ${authStorageKeys.join(', ') || '(无)'}`,
+    ];
+    lastDiagText = diagLines.join('\n');
+    el('diag-summary').textContent =
+      `Cookie: ${currentCookies.map((c) => c.name).join(', ') || '无'} | ` +
+      `Token键: ${authStorageKeys.map((k) => k.split(':').slice(1).join(':')).join(', ') || '无'}`;
+
+    if (pageState.userId) {
+      el('input-uid').value = pageState.userId;
+    }
+
+    if (auth) {
+      const expired = typeof auth.expirationDate === 'number' && auth.expirationDate * 1000 <= Date.now();
+      el('meta-expiry').textContent = formatBeijingTime(auth.expirationDate);
+      if (expired) {
+        setStatusLine('检测到 cannjudge_auth，但已过期，请重新登录。', 'err');
+      } else if (!el('input-uid').value.trim()) {
+        setStatusLine('已抓到 cannjudge_auth，但未读到 User ID（请打开 cannjudge.cn 或手动填写）。', 'warn');
+      } else {
+        setStatusLine(`已抓到 cannjudge_auth（长度 ${auth.value.length}）`, 'ok');
+      }
+    } else if (currentCookies.length > 0 || authStorageKeys.length > 0) {
       el('meta-expiry').textContent = '-';
       setStatusLine(
-        '未检测到 cannjudge_auth Cookie。请打开登录页并用手机号+密码登录。',
+        `未见 cannjudge_auth，但已抓到 ${currentCookies.length} 个 Cookie 和 ${authStorageKeys.length} 个疑似 Token 键（可推送或点「复制诊断」排查）。`,
         'warn',
       );
     } else {
-      const expired = typeof auth.expirationDate === 'number' && auth.expirationDate * 1000 <= Date.now();
-      el('meta-expiry').textContent = formatBeijingTime(auth.expirationDate);
-      setStatusLine(
-        expired
-          ? '检测到 cannjudge_auth，但已过期，请重新登录。'
-          : `已抓到 cannjudge_auth（长度 ${auth.value.length}）`,
-        expired ? 'err' : 'ok',
-      );
-    }
-
-    const tabUid = await readUserIdFromOpenTab();
-    if (tabUid) {
-      el('input-uid').value = tabUid;
-    } else if (!el('input-uid').value.trim()) {
-      setStatusLine(
-        hasAuthCookie
-          ? '已抓到 cannjudge_auth，但未从打开的标签页读到 User ID（请打开 cannjudge.cn 或手动填写）。'
-          : '未检测到 cannjudge_auth Cookie。请打开登录页并用手机号+密码登录。',
-        'warn',
-      );
+      el('meta-expiry').textContent = '-';
+      setStatusLine('未抓到 cannjudge.cn 登录态，请先打开登录页完成华为/GitCode/密码登录。', 'warn');
     }
   } catch (err) {
     currentCookies = [];
+    currentAuthStorage = {};
     hasAuthCookie = false;
-    setStatusLine(`读取 Cookie 失败：${err?.message || err}`, 'err');
+    setStatusLine(`读取登录态失败：${err?.message || err}`, 'err');
   }
   updateButtons();
 }
@@ -266,8 +376,8 @@ async function pushToReceiver() {
   const uid = el('input-uid').value.trim();
   const slot = selectedSlot();
 
-  if (!hasAuthCookie) {
-    showMessage('未检测到 cannjudge_auth Cookie，无法推送。', 'err');
+  if (currentCookies.length === 0 && Object.keys(currentAuthStorage).length === 0) {
+    showMessage('未检测到 cannjudge.cn Cookie 或疑似 Token 键，无法推送。', 'err');
     return;
   }
   if (!uid) {
@@ -288,6 +398,9 @@ async function pushToReceiver() {
       user_id: uid,
       cookies: currentCookies.map(cookieToRecord),
     };
+    if (Object.keys(currentAuthStorage).length > 0) {
+      payload.auth_storage = currentAuthStorage;
+    }
     const resp = await fetch(`${receiverBaseUrl()}/v1/session`, {
       method: 'POST',
       headers: {
@@ -301,8 +414,9 @@ async function pushToReceiver() {
       throw new Error(body.error || `接收器返回 HTTP ${resp.status}`);
     }
     const exp = body.expires_at ? formatBeijingTime(Date.parse(body.expires_at) / 1000) : '未知';
+    const warn = body.warning ? ` 注意：${body.warning}` : '';
     showMessage(
-      `已写入槽位 ${body.slot}（账号 ${body.user_id_masked}，到期 ${exp}）。`,
+      `已写入槽位 ${body.slot}（账号 ${body.user_id_masked}，Cookie ${body.cookie_count} 个，到期 ${exp}）。${warn}`,
       'ok',
     );
     await checkReceiver();
@@ -331,6 +445,15 @@ document.addEventListener('DOMContentLoaded', async () => {
   await Promise.all([captureCookies(), checkReceiver()]);
 
   el('btn-refresh').addEventListener('click', captureCookies);
+  el('btn-copy-diag').addEventListener('click', async () => {
+    if (!lastDiagText) return;
+    try {
+      await navigator.clipboard.writeText(lastDiagText);
+      showMessage('已复制诊断信息（仅含键名与长度，不含任何 Cookie / Token 明文）。', 'ok');
+    } catch {
+      showMessage('复制失败，请手动查看浏览器控制台权限。', 'err');
+    }
+  });
   el('btn-login').addEventListener('click', () => {
     chrome.tabs.create({ url: LOGIN_URL });
   });

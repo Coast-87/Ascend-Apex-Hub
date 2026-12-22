@@ -178,10 +178,12 @@ class ReceiverState:
         token: str,
         slots: dict[str, Path],
         allow_same_account: bool = False,
+        require_auth_cookie: bool = False,
     ) -> None:
         self.token = token
         self.slots = slots
         self.allow_same_account = allow_same_account
+        self.require_auth_cookie = require_auth_cookie
 
 
 def make_handler(state: ReceiverState):
@@ -287,9 +289,23 @@ def make_handler(state: ReceiverState):
             cookies = [
                 item for item in (normalize_cookie(c) for c in raw_cookies) if item
             ]
-            if not any(c["name"] == "cannjudge_auth" for c in cookies):
+            auth_storage: dict[str, str] = {}
+            raw_storage = payload.get("auth_storage")
+            if isinstance(raw_storage, dict):
+                for k, v in list(raw_storage.items())[:32]:
+                    key = str(k or "").strip()
+                    if key and isinstance(v, str) and 0 < len(v) <= 16384:
+                        auth_storage[key] = v
+
+            has_auth_cookie = any(c["name"] == "cannjudge_auth" for c in cookies)
+            if state.require_auth_cookie and not has_auth_cookie:
                 self._send_json(
                     400, {"error": "缺少 cannjudge.cn 的 cannjudge_auth Cookie"}
+                )
+                return
+            if not cookies and not auth_storage:
+                self._send_json(
+                    400, {"error": "未收到有效的 cannjudge.cn Cookie 或认证 Token"}
                 )
                 return
 
@@ -308,32 +324,42 @@ def make_handler(state: ReceiverState):
                     )
                     return
 
-            session_doc = {
+            session_doc: dict[str, Any] = {
                 "version": 1,
                 "base_url": BASE_URL,
                 "user_id": user_id,
                 "logged_in_at": time.time(),
                 "cookies": cookies,
             }
+            if auth_storage:
+                session_doc["auth_storage"] = auth_storage
             target_path = state.slots[slot]
             atomic_write_json(target_path, session_doc)
             expires_at = format_expiry_iso(cookies)
             masked = mask_user_id(user_id)
+            warning = (
+                None
+                if has_auth_cookie
+                else "未包含 cannjudge_auth Cookie，当前 apex_edge.py 仅使用 Cookie 头请求，请确认是否能正常提测"
+            )
+            warn_suffix = f" [WARN: {warning}]" if warning else ""
             print(
                 f"[OK] 已更新槽位 {slot} -> {target_path} "
-                f"(user_id={masked}, cookies={len(cookies)}, 到期={format_bjt(expires_at)})",
+                f"(user_id={masked}, cookies={len(cookies)}, storage_keys={len(auth_storage)}, "
+                f"到期={format_bjt(expires_at)}){warn_suffix}",
                 flush=True,
             )
-            self._send_json(
-                200,
-                {
-                    "ok": True,
-                    "slot": slot,
-                    "user_id_masked": masked,
-                    "cookie_count": len(cookies),
-                    "expires_at": expires_at,
-                },
-            )
+            resp_body: dict[str, Any] = {
+                "ok": True,
+                "slot": slot,
+                "user_id_masked": masked,
+                "cookie_count": len(cookies),
+                "storage_key_count": len(auth_storage),
+                "expires_at": expires_at,
+            }
+            if warning:
+                resp_body["warning"] = warning
+            self._send_json(200, resp_body)
 
     return Handler
 
@@ -351,6 +377,11 @@ def main() -> int:
         action="store_true",
         help="Allow writing the same CANNJudge account into both main and probe.",
     )
+    ap.add_argument(
+        "--require-auth-cookie",
+        action="store_true",
+        help="Reject payloads that do not include the cannjudge_auth cookie.",
+    )
     args = ap.parse_args()
 
     if not (1 <= args.port <= 65535):
@@ -365,6 +396,7 @@ def main() -> int:
         token=token,
         slots=slots,
         allow_same_account=bool(args.allow_same_account),
+        require_auth_cookie=bool(args.require_auth_cookie),
     )
 
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(state))

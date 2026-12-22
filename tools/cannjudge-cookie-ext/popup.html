@@ -21,7 +21,7 @@
         <span>当前浏览器会话</span>
         <button id="btn-refresh" type="button" class="link-btn">刷新抓取</button>
       </div>
-      <div id="cookie-status" class="status-line">正在读取 cannjudge.cn Cookie…</div>
+      <div id="cookie-status" class="status-line">正在读取 cannjudge.cn 登录态…</div>
       <dl class="meta-grid">
         <div>
           <dt>到期时间</dt>
@@ -32,6 +32,10 @@
           <dd id="meta-count">0</dd>
         </div>
       </dl>
+      <div class="diag-row">
+        <div id="diag-summary" class="diag-summary"></div>
+        <button id="btn-copy-diag" type="button" class="link-btn">复制诊断</button>
+      </div>
       <label class="field">
         <span>User ID（自动读取，也可手动填写）</span>
         <input id="input-uid" type="text" placeholder="24 位用户 ID（例如登录后的 _id）" spellcheck="false" autocomplete="off">
@@ -74,7 +78,7 @@
     <div id="message" class="message hidden" role="status" aria-live="polite"></div>
 
     <footer class="tip">
-      提示：请用<strong>手机号 + 密码</strong>登录 cannjudge.cn；华为 / GitCode OAuth 不下发 <code>cannjudge_auth</code> Cookie。
+      用法：在浏览器完成 <code>cannjudge.cn</code> 登录（支持华为账号 / GitCode / 手机号密码）后点「刷新抓取」。若未看到 <code>cannjudge_auth</code>，点「复制诊断」查看实际下发的 Cookie / Storage 键名（不含明文）。
     </footer>
   </main>
   <script src="popup.js"></script>

@@ -215,6 +215,21 @@ h1 {
   min-height: 15px;
 }
 
+.diag-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.diag-summary {
+  flex: 1;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .row {
   display: flex;
   gap: 8px;
