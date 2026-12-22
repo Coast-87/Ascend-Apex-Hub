@@ -1,4 +1,6 @@
-import { initCouncil } from './council.js?v=3';
+import { initCouncil } from './council.js?v=4';
+import { parseDialogueMarkdown, renderMarkdown } from './markdown.js?v=1';
+export { parseDialogueMarkdown };
 /* Ascend Apex Platform — Codex Harness Style 3-Pane Command Center & Unified Probe Ledger */
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -154,23 +156,6 @@ const REASONING_ZH = {
 
 const DEFAULT_OP_SLUGS = Object.keys(DEFAULT_OP_ARCH);
 
-export function parseDialogueMarkdown(value) {
-  const text = String(value ?? '');
-  const parts = [];
-  const bold = /\*\*([^*\n]+)\*\*/g;
-  let cursor = 0;
-  let match;
-  while ((match = bold.exec(text))) {
-    if (match.index > cursor) parts.push({ text: text.slice(cursor, match.index), strong: false });
-    parts.push({ text: match[1], strong: true });
-    cursor = bold.lastIndex;
-  }
-  if (cursor < text.length || parts.length === 0) {
-    parts.push({ text: text.slice(cursor), strong: false });
-  }
-  return parts;
-}
-
 function makeSvgIcon(pathD, cls = 'harness-svg') {
   const svg = document.createElementNS(SVG_NS, 'svg');
   svg.setAttribute('viewBox', '0 0 24 24');
@@ -209,19 +194,10 @@ export function initCommanderModule(ctx) {
     fmtNum,
   } = ctx;
 
-  const makeDialogueContent = (value) => {
-    const content = makeEl('div', 'command-dialogue-content');
-    for (const part of parseDialogueMarkdown(String(value || '').slice(0, 8000))) {
-      if (part.strong) {
-        const strong = document.createElement('strong');
-        strong.textContent = part.text;
-        content.appendChild(strong);
-      } else {
-        content.appendChild(document.createTextNode(part.text));
-      }
-    }
-    return content;
-  };
+  const makeDialogueContent = (value) =>
+    renderMarkdown(String(value || '').slice(0, 8000), {
+      className: 'command-dialogue-content md-rich',
+    });
 
   const hState = {
     selectedOp: '', // '' = all 10 ops
@@ -1555,7 +1531,13 @@ export function initCommanderModule(ctx) {
       if (response.decision) {
         const decBox = makeEl('div', 'command-dialogue-decision');
         decBox.appendChild(makeEl('span', 'cc-decision-kicker', '✦ 核心判断'));
-        decBox.appendChild(makeEl('span', 'cc-decision-text', String(response.decision).slice(0, 1200)));
+        decBox.appendChild(
+          renderMarkdown(String(response.decision).slice(0, 1200), {
+            className: 'cc-decision-text md-rich',
+            inlineOnly: true,
+            tag: 'span',
+          })
+        );
         bodyWrap.appendChild(decBox);
       }
       const previews = Array.isArray(response.task_previews) ? response.task_previews : [];

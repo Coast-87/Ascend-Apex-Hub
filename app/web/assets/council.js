@@ -1,3 +1,5 @@
+import { renderMarkdown } from './markdown.js?v=1';
+
 const roles = {
   commander: ['凌峰', '总指挥', 'ling', '阿峰', '总指挥'],
   supervisor: ['知衡', '单题监督', 'heng', '监督'],
@@ -198,12 +200,19 @@ export function initCouncil({ apiFetch, byId, makeEl: el, showToast, state }) {
       const k = a.role,
         [name, title] = roles[k];
       const line = el('div', 'co-answer'),
-        body = el('div');
+        body = el('div', 'co-answer-body');
+      const head = el('div', 'co-answer-head');
+      head.append(
+        el('b', 'co-answer-name', name),
+        el('small', 'co-answer-meta', title + ' · ' + time(r.result.finished_at)),
+      );
       line.append(avatar(k, k === 'commander' ? (a.error ? 'paused' : 'smile') : null), body);
+      const answerText = String(a.text || '');
       body.append(
-        el('b', '', name),
-        el('small', '', '  ' + title + ' · ' + time(r.result.finished_at)),
-        el('p', a.error ? 'co-hint' : '', a.text || a.error),
+        head,
+        answerText.trim()
+          ? renderMarkdown(answerText.slice(0, 16000), { className: 'md-rich co-answer-md' })
+          : el('p', 'co-hint', a.error || ''),
       );
       if (a.text) {
         const detail = el('details');
