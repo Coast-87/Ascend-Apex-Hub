@@ -105,8 +105,15 @@ add_alert() {
 }
 
 # 1. Public health endpoint
-if ! curl -sf --max-time 8 "$HEALTH_URL" | grep -q '"ok"'; then
-    add_alert "health_url_failed:${HEALTH_URL}" "公网健康检查失败，请确认 Hub 是否可访问（${HEALTH_URL}）"
+health_rc=0
+health_body=$(curl -sf --max-time 8 "$HEALTH_URL" 2>&1) || health_rc=$?
+if [[ "$health_rc" -ne 0 ]] || ! grep -q '"ok"' <<< "$health_body"; then
+    health_raw="health_url_failed: ${HEALTH_URL}"
+    if [[ "$health_rc" -ne 0 ]]; then
+        health_err=$(printf '%s\n' "$health_body" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-120)
+        health_raw="${health_raw} (curl rc=${health_rc}${health_err:+, ${health_err}})"
+    fi
+    add_alert "health_url_failed:${HEALTH_URL}" "公网健康检查失败，请确认 Hub 是否可访问（原始：${health_raw}）"
 fi
 
 # 2. Docker compose services
@@ -115,29 +122,29 @@ for svc in api postgres; do
     svc_cn=$(service_label "$svc")
     cid=$(docker compose ps -q "$svc" 2>/dev/null || true)
     if [[ -z "$cid" ]]; then
-        add_alert "container_missing:${svc}" "核心容器「${svc_cn}」不存在或未启动"
+        add_alert "container_missing:${svc}" "核心容器「${svc_cn}」不存在或未启动（原始：container_missing: ${svc}）"
         continue
     fi
     state=$(docker inspect --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid" 2>/dev/null || echo "unknown")
     if [[ "$state" != "running/healthy" ]]; then
-        add_alert "container_unhealthy:${svc}" "核心容器「${svc_cn}」状态异常（${state}）"
+        add_alert "container_unhealthy:${svc}" "核心容器「${svc_cn}」状态异常，请检查容器日志（原始：container_unhealthy: ${svc} (${state})）"
     fi
 done
 
 gov_cid=$(docker compose ps -q governor 2>/dev/null || true)
 if [[ -z "$gov_cid" ]]; then
-    add_alert "container_missing:governor" "核心容器「$(service_label governor)」不存在或未启动"
+    add_alert "container_missing:governor" "核心容器「$(service_label governor)」不存在或未启动（原始：container_missing: governor）"
 else
     gov_state=$(docker inspect --format '{{.State.Status}}' "$gov_cid" 2>/dev/null || echo "unknown")
     if [[ "$gov_state" != "running" ]]; then
-        add_alert "container_unhealthy:governor" "核心容器「$(service_label governor)」状态异常（${gov_state}）"
+        add_alert "container_unhealthy:governor" "核心容器「$(service_label governor)」状态异常，请检查容器日志（原始：container_unhealthy: governor (${gov_state})）"
     fi
 fi
 
 # 3. Root disk usage
 disk_pct=$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
 if [[ "$disk_pct" =~ ^[0-9]+$ && "$disk_pct" -ge "$DISK_WARN_PCT" ]]; then
-    add_alert "disk_high:/" "服务器根分区空间不足：已用 ${disk_pct}%（告警阈值 ${DISK_WARN_PCT}%）"
+    add_alert "disk_high:/" "服务器根分区空间不足，请清理旧日志或备份（原始：disk_high: / at ${disk_pct}% (threshold ${DISK_WARN_PCT}%)）"
 fi
 
 # 4. JudgeSubmitter heartbeats, cookie expiry, and NPU node heartbeats (read-only via governor container)
@@ -203,23 +210,28 @@ with Session(eng) as db:
         role = role_map.get(kind, kind)
         hb = s.last_heartbeat.replace(tzinfo=UTC) if s.last_heartbeat and s.last_heartbeat.tzinfo is None else s.last_heartbeat
         if hb is None or hb < hb_cutoff:
+            raw = f"submitter_stale: {kind}/{label}"
             issues.append((
                 f"submitter_stale:{kind}:{label}",
-                f"提测端{role}（{label}）离线，超过 {hb_max_min} 分钟未上报心跳",
+                f"提测端{role}（{label}）离线，超过 {hb_max_min} 分钟未上报心跳（原始：{raw}）",
             ))
         if s.cookie_expires_at is not None:
             exp = s.cookie_expires_at.replace(tzinfo=UTC) if s.cookie_expires_at.tzinfo is None else s.cookie_expires_at
             exp_text = fmt_time(exp)
             if exp < now:
+                raw = f"cookie_expired: {kind}/{label}"
                 issues.append((
                     f"cookie_expired:{kind}:{label}",
-                    f"提测端{role}（{label}）Cookie 已于 {exp_text}过期，请重新登录更新",
+                    f"提测端{role}（{label}）Cookie 已于 {exp_text}过期，请重新登录更新（原始：{raw}）",
                 ))
             elif exp < cookie_cutoff:
-                rem_text = fmt_remaining((exp - now).total_seconds())
+                rem_secs = (exp - now).total_seconds()
+                hrs = round(rem_secs / 3600, 1)
+                rem_text = fmt_remaining(rem_secs)
+                raw = f"cookie_expiring_soon: {kind}/{label} ({hrs}h left)"
                 issues.append((
                     f"cookie_expiring_soon:{kind}:{label}",
-                    f"提测端{role}（{label}）Cookie 将于 {exp_text}过期（剩{rem_text}），请提前续期",
+                    f"提测端{role}（{label}）Cookie 将于 {exp_text}过期（剩{rem_text}），请提前续期（原始：{raw}）",
                 ))
     nodes = list(db.scalars(select(NpuNode).order_by(NpuNode.name)).all())
     if nodes:
@@ -231,14 +243,16 @@ with Session(eng) as db:
         if stale_nodes:
             stale_nodes.sort()
             if len(stale_nodes) == len(nodes):
+                raw = f"npu_all_stale: {len(stale_nodes)}/{len(nodes)} nodes"
                 issues.append((
                     "npu_all_stale",
-                    f"全部 NPU 节点离线（{len(stale_nodes)}/{len(nodes)} 台超过 {hb_max_min} 分钟无心跳）",
+                    f"全部 NPU 节点离线（{len(stale_nodes)}/{len(nodes)} 台超过 {hb_max_min} 分钟无心跳）（原始：{raw}）",
                 ))
             else:
+                raw = f"npu_partial_stale: {','.join(stale_nodes)}"
                 issues.append((
                     f"npu_partial_stale:{','.join(stale_nodes)}",
-                    f"部分 NPU 节点离线（{len(stale_nodes)}/{len(nodes)} 台）：{'、'.join(stale_nodes)}",
+                    f"部分 NPU 节点离线（{len(stale_nodes)}/{len(nodes)} 台）：{'、'.join(stale_nodes)}（原始：{raw}）",
                 ))
 for key, msg in issues:
     print(f"{key}\t{msg}")
@@ -246,7 +260,7 @@ PY
     ) || db_rc=$?
     if [[ "$db_rc" -ne 0 ]]; then
         short_err=$(printf '%s\n' "$db_issues" | grep -v '^[[:space:]]*$' | tail -n 1 | cut -c1-120)
-        add_alert "db_check_error" "巡检查询数据库失败，无法检查提测端和 NPU 状态（${short_err:-exit ${db_rc}}）"
+        add_alert "db_check_error" "巡检查询数据库失败，无法检查提测端和 NPU 状态（原始：db_check_error: ${short_err:-exit ${db_rc}}）"
     elif [[ -n "$db_issues" ]]; then
         while IFS= read -r line; do
             [[ -z "$line" ]] && continue
