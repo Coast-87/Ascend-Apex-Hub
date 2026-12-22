@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CANNJudge Cookie 同步助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <div>
+        <h1>CANNJudge Cookie</h1>
+        <p class="subtitle">仅推送至本机 127.0.0.1，绝不上云</p>
+      </div>
+      <span id="receiver-badge" class="badge badge-muted">检测中</span>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <span>当前浏览器会话</span>
+        <button id="btn-refresh" type="button" class="link-btn">刷新抓取</button>
+      </div>
+      <div id="cookie-status" class="status-line">正在读取 cannjudge.cn Cookie…</div>
+      <dl class="meta-grid">
+        <div>
+          <dt>到期时间</dt>
+          <dd id="meta-expiry">-</dd>
+        </div>
+        <div>
+          <dt>Cookie 数量</dt>
+          <dd id="meta-count">0</dd>
+        </div>
+      </dl>
+      <label class="field">
+        <span>User ID（自动读取，也可手动填写）</span>
+        <input id="input-uid" type="text" placeholder="24 位用户 ID（例如登录后的 _id）" spellcheck="false" autocomplete="off">
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span>推送目标（本机接收器）</span>
+        <button id="btn-login" type="button" class="link-btn">打开登录页</button>
+      </div>
+      <div class="slot-group" role="radiogroup" aria-label="账号槽位">
+        <label class="slot-option">
+          <input type="radio" name="slot" value="main" checked>
+          <span>main（主号）</span>
+        </label>
+        <label class="slot-option">
+          <input type="radio" name="slot" value="probe">
+          <span>probe（探针号）</span>
+        </label>
+      </div>
+      <div id="slot-hint" class="slot-hint"></div>
+      <div class="row">
+        <label class="field field-port">
+          <span>端口</span>
+          <input id="input-port" type="number" min="1" max="65535" value="18765">
+        </label>
+        <label class="field field-token">
+          <span>配对口令（Bearer Token）</span>
+          <input id="input-token" type="password" placeholder="粘贴接收器启动时打印的口令" spellcheck="false" autocomplete="off">
+        </label>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button id="btn-push" type="button" class="btn btn-primary" disabled>推送到本地接收器</button>
+      <button id="btn-export" type="button" class="btn btn-secondary" disabled>下载 JSON</button>
+    </div>
+
+    <div id="message" class="message hidden" role="status" aria-live="polite"></div>
+
+    <footer class="tip">
+      提示：请用<strong>手机号 + 密码</strong>登录 cannjudge.cn；华为 / GitCode OAuth 不下发 <code>cannjudge_auth</code> Cookie。
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
