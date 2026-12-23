@@ -38,12 +38,6 @@ from app.publisher.service import get_head, load_snapshot
 from app.schemas import CandidateInput, EvidenceInput
 
 MAX_REGEX_LEN = 200
-_NESTED_QUANTIFIER_RE = re.compile(
-    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,?\d*\})(?:[^()\\]|\\.)*\)\s*(?:[+*?]|\{\d+,?\d*\})"
-)
-_ALT_QUANTIFIER_RE = re.compile(
-    r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,?\d*\})"
-)
 _CANDIDATE_ADAPTER: TypeAdapter[CandidateInput] = TypeAdapter(CandidateInput)
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]{2,}")
 
@@ -141,11 +135,7 @@ def validate_code_fingerprint(fp: Any) -> dict[str, str] | None:
                 f"code_fingerprint.{key} 超过最大长度 {MAX_REGEX_LEN}",
             )
         if key != "file_glob":
-            if (
-                _NESTED_QUANTIFIER_RE.search(pat)
-                or _ALT_QUANTIFIER_RE.search(pat)
-                or _has_redos_risk(pat)
-            ):
+            if _has_redos_risk(pat):
                 raise ApiError(
                     422,
                     "INVALID_CODE_FINGERPRINT",

@@ -124,16 +124,22 @@ class SnapshotStore:
         raw = str(relative_path)
         if not raw or "\x00" in raw:
             raise ValueError("Invalid snapshot relative path")
-        rel = Path(raw)
-        if rel.is_absolute() or "\\" in raw:
+        if raw.startswith("/") or "\\" in raw:
             raise ValueError(f"Snapshot path must be relative POSIX path: {raw!r}")
-        if ".." in rel.parts:
+        rel = Path(raw)
+        if rel.is_absolute() or ".." in rel.parts:
             raise ValueError(f"Path traversal detected in snapshot path: {raw!r}")
 
-        candidate = (self.root / rel).resolve()
-        if candidate == self.root or not candidate.is_relative_to(self.root):
+        root_str = os.path.normpath(str(self.root))
+        root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+        normalized = os.path.normpath(os.path.join(root_str, raw))
+        if not normalized.startswith(root_prefix):
             raise ValueError(f"Snapshot path escapes root directory: {raw!r}")
-        return candidate
+
+        resolved = os.path.realpath(normalized)
+        if not resolved.startswith(root_prefix):
+            raise ValueError(f"Snapshot path escapes root directory: {raw!r}")
+        return Path(resolved)
 
     def save_snapshot(
         self,
@@ -182,7 +188,9 @@ class SnapshotStore:
             )
 
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.parent / f".tmp_{filename}_{uuid.uuid4().hex}"
+        tmp_path = self._resolve_within_root(
+            f"{safe_space}/{safe_op}/.tmp_{uuid.uuid4().hex}"
+        )
         try:
             with open(tmp_path, "wb") as handle:
                 handle.write(payload)
