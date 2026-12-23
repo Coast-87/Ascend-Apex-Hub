@@ -1046,12 +1046,33 @@ def poll_judge_submission(
 
     submitter.status = "online"
 
-    # C2 SQL-level 3-tier priority (avoids LIMIT 32 starvation & N+1 run lookups):
-    # 0=rollback_main, 1=promote_main, 2=grey-zone/multi-attempt retest, 3=candidate probe, 4=probe_only/X-Ray
+    # C2 SQL-level 3-tier priority (avoids LIMIT starvation & N+1 run lookups):
+    # 0=rollback_main, 1=promote_main, 2=base_reanchor or grey-zone retest (no queued attempt_no=1 left),
+    # 3=candidate probe, 4=probe_only/X-Ray
+    from sqlalchemy.orm import aliased
+
+    sibling_attempt1 = aliased(JudgeSubmission)
+    has_queued_attempt1 = (
+        select(sibling_attempt1.id)
+        .where(
+            sibling_attempt1.space_id == JudgeSubmission.space_id,
+            sibling_attempt1.run_id == JudgeSubmission.run_id,
+            sibling_attempt1.action == "probe",
+            sibling_attempt1.queue_status == "queued",
+            sibling_attempt1.attempt_no == 1,
+        )
+        .exists()
+    )
     tier_expr = case(
         (JudgeSubmission.action == "rollback_main", 0),
         (JudgeSubmission.action == "promote_main", 1),
-        (JudgeSubmission.attempt_no >= 2, 2),
+        (ExperimentRun.strategy_tag == "probe_only:base_reanchor", 2),
+        (
+            (JudgeSubmission.attempt_no >= 2)
+            & JudgeSubmission.run_id.is_not(None)
+            & ~has_queued_attempt1,
+            2,
+        ),
         (ExperimentRun.strategy_tag.like("probe_only%"), 4),
         else_=3,
     )
@@ -1066,7 +1087,11 @@ def poll_judge_submission(
                     JudgeSubmission.target_kind == submitter.kind,
                     JudgeSubmission.queue_status == "queued",
                 )
-                .order_by(tier_expr.asc(), JudgeSubmission.created_at.asc())
+                .order_by(
+                    tier_expr.asc(),
+                    JudgeSubmission.created_at.asc(),
+                    JudgeSubmission.attempt_no.asc(),
+                )
                 .limit(64)
             ).all()
         )
