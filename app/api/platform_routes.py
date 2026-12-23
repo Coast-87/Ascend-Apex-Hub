@@ -1834,6 +1834,68 @@ def propose_kb_curation_item(
     )
 
 
+_KB_ENFORCEMENT_ORDER = {
+    "hard_ban": 0,
+    "protected_rule": 1,
+    "conditional_warn": 2,
+    "advice": 3,
+}
+
+
+@router.get("/kb/entries")
+def list_published_kb_entries(
+    session: Database,
+    principal: Reader,
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    from app.publisher.service import get_head, load_snapshot
+
+    def _load() -> dict[str, Any]:
+        head = get_head(session, principal.space_id)
+        if head.head_seq <= 0:
+            return {
+                "release_seq": 0,
+                "invalidation_epoch": head.invalidation_epoch,
+                "total": 0,
+                "items": [],
+            }
+        entries = load_snapshot(session, principal.space_id, release_seq=head.head_seq)
+        serialized = [
+            {
+                "entry_id": str(entry.entry_id),
+                "revision": int(entry.revision),
+                "grade": entry.grade,
+                "enforcement": entry.enforcement,
+                "evidence_count": len(entry.evidence_ids),
+                "payload": entry.payload,
+            }
+            for entry in entries
+        ]
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, str]:
+            payload = item["payload"] if isinstance(item["payload"], dict) else {}
+            claim = (
+                payload.get("claim") if isinstance(payload.get("claim"), dict) else {}
+            )
+            anchor = (
+                payload.get("legacy_id") or claim.get("subject") or item["entry_id"]
+            )
+            return (
+                _KB_ENFORCEMENT_ORDER.get(str(item["enforcement"]), 9),
+                str(anchor).lower(),
+            )
+
+        serialized.sort(key=_sort_key)
+        return {
+            "release_seq": int(head.head_seq),
+            "invalidation_epoch": int(head.invalidation_epoch),
+            "total": len(serialized),
+            "items": serialized[:limit],
+        }
+
+    return _call_service(session, _load)
+
+
 @router.get("/kb/curation-queue")
 def list_kb_curation_queue(
     session: Database,

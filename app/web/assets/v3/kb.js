@@ -12,6 +12,9 @@ import {
   state,
   tagEl,
 } from './api.js';
+import { renderMarkdown } from '../markdown.js';
+
+let stageUserPicked = false;
 
 const PENDING_CURATION_STATUSES = new Set([
   'pending_curate',
@@ -58,6 +61,58 @@ function actionText(action) {
   return action || '通用策略';
 }
 
+function enforcementMeta(enforcement) {
+  const key = String(enforcement || '').toLowerCase();
+  const map = {
+    hard_ban: { label: '铁律硬禁', cls: 'c-red' },
+    protected_rule: { label: '核心铁律', cls: 'c-orange' },
+    conditional_warn: { label: '负样本警示', cls: 'c-purple' },
+    advice: { label: '正式知识', cls: 'c-green' },
+  };
+  return map[key] || { label: enforcement || '正式知识', cls: 'c-green' };
+}
+
+function categoryLabel(category) {
+  const raw = String(category || '').trim();
+  if (!raw) return '通用经验';
+  const map = {
+    hardware_laws: '硬件铁律',
+    negative_blacklist: '负样本黑名单',
+    iron_laws: '竞赛铁律',
+    toolchain_rules: '工具链约束',
+    profiling_rules: '性能分析规范',
+    optimization_patterns: '优化模式',
+  };
+  if (map[raw]) return map[raw];
+  if (raw.startsWith('family:')) return `算子族 · ${raw.slice(7)}`;
+  return raw;
+}
+
+function formatKbScope(scope) {
+  if (!scope || typeof scope !== 'object') return '910B / CANN 9.1.0';
+  const parts = [];
+  if (scope.op_slug) parts.push(scope.op_slug);
+  if (scope.family) parts.push(scope.family);
+  const hw = [scope.soc, scope.arch, scope.cann ? `CANN ${scope.cann}` : ''].filter(Boolean);
+  if (hw.length) parts.push(hw.join(' / '));
+  return parts.join(' · ') || '全空间通用';
+}
+
+function extractEntryTitle(entry) {
+  const p = entry?.payload || {};
+  const legacyId = String(p.legacy_id || '').trim();
+  const aliases = Array.isArray(p.aliases) ? p.aliases.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  const descriptiveAlias = aliases.find((a) => a.toLowerCase() !== legacyId.toLowerCase());
+  if (descriptiveAlias) return descriptiveAlias;
+  if (p.title && String(p.title).trim()) return String(p.title).trim();
+  const stmt = String(p.claim?.statement || '').trim();
+  if (stmt) {
+    const first = stmt.split(/\s+—\s+|\n/)[0].trim();
+    if (first) return first;
+  }
+  return legacyId || String(p.claim?.subject || entry?.entry_id || '已发布知识');
+}
+
 function formatRuleScope(scope) {
   const ops = Array.isArray(scope?.op_slugs) ? scope.op_slugs.filter(Boolean) : [];
   return ops.length ? ops.join('、') : '全空间通用';
@@ -67,6 +122,7 @@ function collectStageRows(stage) {
   const skills = state.kbCache.skills || {};
   const rules = Array.isArray(skills.rules) ? skills.rules : [];
   const curation = Array.isArray(state.kbCache.curation) ? state.kbCache.curation : [];
+  const entries = Array.isArray(state.kbCache.entries) ? state.kbCache.entries : [];
   const rows = [];
 
   if (stage === 'pending') {
@@ -123,12 +179,29 @@ function collectStageRows(stage) {
         key: `act:${r.rule_id}`,
         source: 'rule',
         id: r.rule_id,
-        kind: String(r.action || '').toUpperCase() === 'AVOID' ? '规避规则' : '生效规则',
+        kind: String(r.action || '').toUpperCase() === 'AVOID' ? '动态规避' : '动态规则',
         tagCls: 'c-green',
         title: r.trigger_text || r.rule_text || r.rule_id || '生效规则',
         op: total > 0 ? `胜率 ${wr}%` : formatRuleScope(r.scope),
         status: 'active',
         raw: r,
+      });
+    }
+    for (const e of entries) {
+      const em = enforcementMeta(e.enforcement);
+      const p = e.payload || {};
+      const code = p.legacy_id || p.claim?.subject || '';
+      const meta = [code, e.grade].filter(Boolean).join(' · ');
+      rows.push({
+        key: `kb:${e.entry_id}`,
+        source: 'kb_entry',
+        id: e.entry_id,
+        kind: em.label,
+        tagCls: em.cls,
+        title: extractEntryTitle(e),
+        op: meta || categoryLabel(p.category),
+        status: 'active',
+        raw: e,
       });
     }
   } else {
@@ -186,10 +259,26 @@ function collectItems() {
   return rows;
 }
 
-function buildSection(label, content, isCode = false) {
+function textOrJson(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string') return val.trim();
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch {
+    return String(val);
+  }
+}
+
+function buildSection(label, content, mode = 'text') {
   const sec = el('div', 'kb-section');
   sec.appendChild(el('div', 'kb-section-lbl', label));
-  sec.appendChild(el(isCode ? 'pre' : 'div', isCode ? 'code-snippet' : 'kb-prose', content));
+  if (mode === 'code') {
+    sec.appendChild(el('pre', 'code-snippet', content));
+  } else if (mode === 'markdown') {
+    sec.appendChild(renderMarkdown(content, { className: 'kb-prose md-rich' }));
+  } else {
+    sec.appendChild(el('div', 'kb-prose', content));
+  }
   return sec;
 }
 
@@ -303,6 +392,63 @@ function renderDetail(item) {
     return;
   }
 
+  if (item.source === 'kb_entry') {
+    const p = raw.payload || {};
+    const em = enforcementMeta(raw.enforcement);
+    const grid = el('div', 'two-col');
+    const m1 = el('div', 'soft-box');
+    m1.appendChild(el('span', 'lbl', '分级与约束'));
+    m1.appendChild(el('b', '', `${raw.grade || 'L1'} · ${em.label}`));
+    const m2 = el('div', 'soft-box');
+    m2.appendChild(el('span', 'lbl', '知识分类'));
+    m2.appendChild(el('b', '', categoryLabel(p.category || p.claim?.predicate)));
+    grid.appendChild(m1);
+    grid.appendChild(m2);
+    body.appendChild(grid);
+
+    const stats = el('div', 'kb-stat-row');
+    const s1 = el('div', 'soft-box');
+    s1.appendChild(el('span', 'lbl', '知识编号'));
+    s1.appendChild(el('b', 'mono', p.legacy_id || p.claim?.subject || '—'));
+    const s2 = el('div', 'soft-box');
+    s2.appendChild(el('span', 'lbl', '发布版本'));
+    const relSeq = state.kbCache.releaseSeq || 0;
+    s2.appendChild(el('b', 'mono', relSeq ? `v${relSeq} · rev ${raw.revision || 1}` : `rev ${raw.revision || 1}`));
+    const s3 = el('div', 'soft-box');
+    s3.appendChild(el('span', 'lbl', '关联证据'));
+    s3.appendChild(el('b', 'mono', `${raw.evidence_count || 0} 条`));
+    stats.appendChild(s1);
+    stats.appendChild(s2);
+    stats.appendChild(s3);
+    body.appendChild(stats);
+
+    const statement = textOrJson(p.claim?.statement);
+    if (statement) {
+      body.appendChild(buildSection('核心结论与实践', statement, 'markdown'));
+    }
+    const boundary = textOrJson(p.boundary);
+    if (boundary) {
+      body.appendChild(buildSection('适用与失效边界', boundary, typeof p.boundary === 'string' ? 'markdown' : 'code'));
+    }
+    const whenApply = textOrJson(p.when_to_apply);
+    if (whenApply) {
+      body.appendChild(buildSection('适用条件', whenApply, typeof p.when_to_apply === 'string' ? 'markdown' : 'code'));
+    }
+    const whenNot = textOrJson(p.when_not_to_apply);
+    if (whenNot) {
+      body.appendChild(buildSection('禁止边界', whenNot, typeof p.when_not_to_apply === 'string' ? 'markdown' : 'code'));
+    }
+    if (p.code_fingerprint) {
+      body.appendChild(
+        buildSection('代码指纹', JSON.stringify(p.code_fingerprint, null, 2), 'code'),
+      );
+    }
+    body.appendChild(
+      el('div', 'kb-id-line mono', `条目 ID：${raw.entry_id || '—'} · 适用域：${formatKbScope(p.scope)}`),
+    );
+    return;
+  }
+
   if (item.source === 'ab_job') {
     const grid = el('div', 'two-col');
     const m1 = el('div', 'soft-box');
@@ -314,7 +460,7 @@ function renderDetail(item) {
     grid.appendChild(m1);
     grid.appendChild(m2);
     body.appendChild(grid);
-    body.appendChild(buildSection('仲裁任务负载', JSON.stringify(raw.payload || raw, null, 2), true));
+    body.appendChild(buildSection('仲裁任务负载', JSON.stringify(raw.payload || raw, null, 2), 'code'));
     body.appendChild(el('div', 'kb-id-line mono', `任务 ID：${raw.id || '—'}`));
     return;
   }
@@ -395,12 +541,15 @@ export async function loadKbView() {
   byId('btn-kb-evolve').hidden = !state.isCaptain;
   byId('btn-kb-rollback').hidden = !state.isCaptain;
 
-  const [cur, skills] = await Promise.all([
+  const [cur, skills, kbRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
+    apiGetOptional('/api/v1/kb/entries?limit=500'),
   ]);
   state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
   state.kbCache.skills = skills || {};
+  state.kbCache.entries = Array.isArray(kbRes?.items) ? kbRes.items : [];
+  state.kbCache.releaseSeq = Number(kbRes?.release_seq || 0);
 
   const pendingCur = state.kbCache.curation.filter((c) => PENDING_CURATION_STATUSES.has(c.status)).length;
   const pendingSkill = (Array.isArray(skills?.rules) ? skills.rules : []).filter((r) =>
@@ -411,12 +560,20 @@ export async function loadKbView() {
   badge.textContent = String(pendingTotal);
   badge.hidden = pendingTotal <= 0;
 
+  if (!stageUserPicked && state.kbStage === 'pending' && pendingTotal === 0 && collectStageRows('active').length > 0) {
+    state.kbStage = 'active';
+    document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+      x.classList.toggle('active', x.dataset.stage === 'active');
+    });
+  }
+
   renderKbList();
 }
 
 export function initKb() {
   document.querySelectorAll('#kb-stage-seg button').forEach((b) => {
     b.addEventListener('click', () => {
+      stageUserPicked = true;
       state.kbStage = b.dataset.stage;
       state.kbSelectedKey = null;
       document.querySelectorAll('#kb-stage-seg button').forEach((x) => x.classList.toggle('active', x === b));

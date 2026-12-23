@@ -1497,6 +1497,10 @@ html[data-theme="dark"] aside.sidebar {
   overflow-wrap: anywhere;
 }
 
+.kb-prose.md-rich {
+  white-space: normal;
+}
+
 .kb-stat-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

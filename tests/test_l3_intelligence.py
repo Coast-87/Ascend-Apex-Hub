@@ -152,6 +152,86 @@ def test_council_worker_default_complete_identity() -> None:
     assert council_worker._complete is council_worker._default_complete
 
 
+def test_list_published_kb_entries_ordering_and_empty(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from app.api import platform_routes
+    from app.publisher import service as pub_service
+
+    principal = SimpleNamespace(
+        space_id=uuid4(), team_id=uuid4(), scopes={"knowledge:read"}
+    )
+    fake_session = SimpleNamespace(rollback=lambda: None)
+
+    monkeypatch.setattr(
+        pub_service,
+        "get_head",
+        lambda _s, _sid: SimpleNamespace(head_seq=0, invalidation_epoch=2),
+    )
+    empty = platform_routes.list_published_kb_entries(
+        session=fake_session, principal=principal, limit=50
+    )
+    assert empty == {
+        "release_seq": 0,
+        "invalidation_epoch": 2,
+        "total": 0,
+        "items": [],
+    }
+
+    e_adv = SimpleNamespace(
+        entry_id=uuid4(),
+        revision=1,
+        grade="L1",
+        enforcement="advice",
+        evidence_ids=[uuid4()],
+        payload={"legacy_id": "HW-013", "claim": {"statement": "adv"}},
+    )
+    e_ban = SimpleNamespace(
+        entry_id=uuid4(),
+        revision=2,
+        grade="L2",
+        enforcement="hard_ban",
+        evidence_ids=[uuid4(), uuid4()],
+        payload={"legacy_id": "LAW-01", "claim": {"statement": "ban"}},
+    )
+    e_non_dict_claim = SimpleNamespace(
+        entry_id=uuid4(),
+        revision=1,
+        grade="L1",
+        enforcement="conditional_warn",
+        evidence_ids=[],
+        payload={"claim": "plain string claim"},
+    )
+    monkeypatch.setattr(
+        pub_service,
+        "get_head",
+        lambda _s, _sid: SimpleNamespace(head_seq=6, invalidation_epoch=0),
+    )
+    monkeypatch.setattr(
+        pub_service,
+        "load_snapshot",
+        lambda _s, _sid, *, release_seq: [e_adv, e_non_dict_claim, e_ban],
+    )
+    res = platform_routes.list_published_kb_entries(
+        session=fake_session, principal=principal, limit=50
+    )
+    assert res["release_seq"] == 6
+    assert res["total"] == 3
+    assert [x["enforcement"] for x in res["items"]] == [
+        "hard_ban",
+        "conditional_warn",
+        "advice",
+    ]
+    assert res["items"][0]["evidence_count"] == 2
+    capped = platform_routes.list_published_kb_entries(
+        session=fake_session, principal=principal, limit=1
+    )
+    assert capped["total"] == 3
+    assert len(capped["items"]) == 1
+    assert capped["items"][0]["enforcement"] == "hard_ban"
+
+
 def test_brain_tools_role_subsets_and_new_specs() -> None:
     all_names = {s["function"]["name"] for s in brain_tools.BRAIN_TOOL_SPECS}
     assert {"query_kb", "inspect_run_telemetry"}.issubset(all_names)
