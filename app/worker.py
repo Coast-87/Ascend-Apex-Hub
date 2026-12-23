@@ -382,7 +382,7 @@ def run_platform_maintenance(
                 if sync_board:
                     sync_fn = getattr(workflow, "sync_board_for_space", None)
                     if callable(sync_fn):
-                        sync_fn(session, space_id)
+                        sync_fn(session, space_id, overwrite_scores=True)
                         summary["boards_synced"] += 1
         except Exception:
             logger.exception("Platform maintenance failed for space %s", space_id)

@@ -117,6 +117,7 @@ class OpConfigPatchBody(BaseModel):
     min_gain: float | None = Field(default=None, ge=0.0, le=100.0)
     large_shape_threshold_ratio: float | None = Field(default=None, gt=0.0, le=2.0)
     daily_reserve_count: int | None = Field(default=None, ge=0, le=100)
+    bench_profile_patch: dict[str, Any] | None = None
 
 
 class UnlockRollbackBody(BaseModel):
@@ -263,6 +264,7 @@ class ReportJudgeSubmissionBody(BaseModel):
     best_times: dict[str, Any] | None = None
     est_hid: float | None = None
     hv: float | None = None
+    vis_score: float | None = None
     daily_used: int | None = Field(default=None, ge=0, le=1000)
     cookie_expires_at: datetime | None = None
     error_message: str = Field(default="", max_length=500)
@@ -282,6 +284,7 @@ class ReportLocalJudgeBody(BaseModel):
     best_times: dict[str, Any] | None = None
     est_hid: float | None = None
     hv: float | None = None
+    vis_score: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1315,7 @@ def judge_report_submission(
         best_times=body.best_times,
         est_hid=body.est_hid,
         hv=body.hv,
+        vis_score=body.vis_score,
         daily_used=body.daily_used,
         cookie_expires_at=body.cookie_expires_at,
         error_message=body.error_message,
@@ -1352,6 +1356,7 @@ def judge_report_local(
         best_times=body.best_times,
         est_hid=body.est_hid,
         hv=body.hv,
+        vis_score=body.vis_score,
         run_id=body.run_id,
         commit=True,
     )

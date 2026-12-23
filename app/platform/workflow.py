@@ -63,6 +63,9 @@ _VALID_NEXT_ACTIONS = frozenset(
         "needs_rebase",
         "calibrate_bench",
         "switch_bucket",
+        "retry_measurement",
+        "retry_infra",
+        "manual_review",
         "halt",
     }
 )
@@ -242,6 +245,14 @@ def _serialize_config(cfg: OpConfig) -> dict[str, Any]:
 
 
 def _serialize_state(state: OpState) -> dict[str, Any]:
+    dossier = state.dossier_json if isinstance(state.dossier_json, dict) else {}
+    tracking = (
+        dossier.get("score_tracking")
+        if isinstance(dossier.get("score_tracking"), dict)
+        else {}
+    )
+    live_score = tracking.get("live_main_score", state.main_best_score)
+    peak_score = tracking.get("peak_recorded_score", state.main_best_score)
     return {
         "id": str(state.id),
         "op_slug": state.op_slug,
@@ -250,6 +261,8 @@ def _serialize_state(state: OpState) -> dict[str, Any]:
         if state.best_snapshot_id
         else None,
         "main_best_score": state.main_best_score,
+        "live_main_score": live_score,
+        "peak_recorded_score": peak_score,
         "main_best_hv": state.main_best_hv,
         "vis_mean": state.vis_mean,
         "est_hid": state.est_hid,
@@ -774,17 +787,54 @@ def get_op_overview(
             "leased": len(op_leases),
         }
 
+        from app.platform.ranking import (
+            compute_weighted_score_gap,
+            default_soft_probe_cap,
+        )
+
+        st_dos = st.dossier_json if isinstance(st.dossier_json, dict) else {}
+        st_tracking = (
+            st_dos.get("score_tracking")
+            if isinstance(st_dos.get("score_tracking"), dict)
+            else {}
+        )
+        live_score = float(
+            st_tracking.get("live_main_score", st.main_best_score) or 0.0
+        )
+        peak_score = float(
+            st_tracking.get("peak_recorded_score", max(st.main_best_score, live_score))
+            or 0.0
+        )
+        cfg_prof = (
+            cfg.bench_profile_json if isinstance(cfg.bench_profile_json, dict) else {}
+        )
+        soft_cap = cfg_prof.get("soft_probe_cap")
+        if not isinstance(soft_cap, int):
+            soft_cap = default_soft_probe_cap(cfg.difficulty_weight)
+        weighted_gap = compute_weighted_score_gap(
+            live_main_score=live_score,
+            target_score=st.target_cutoff,
+            leader_score_clean=st.leader_score_clean,
+            difficulty_weight=cfg.difficulty_weight,
+        )
+
         ops_out.append(
             {
                 "op_slug": cfg.op_slug,
                 "display_name": cfg.display_name,
                 "problem_id": cfg.problem_id,
+                "problem_object_id": cfg_prof.get("problem_object_id"),
                 "difficulty_weight": cfg.difficulty_weight,
                 "base_rev": st.base_rev,
                 "best_snapshot_id": str(st.best_snapshot_id)
                 if st.best_snapshot_id
                 else None,
                 "main_best_score": st.main_best_score,
+                "live_main_score": live_score,
+                "peak_recorded_score": peak_score,
+                "weighted_score_gap": weighted_gap,
+                "soft_probe_cap": soft_cap,
+                "profile_version": int(cfg_prof.get("profile_version") or 1),
                 "main_best_hv": st.main_best_hv,
                 "vis_mean": st.vis_mean,
                 "est_hid": st.est_hid,
@@ -1331,6 +1381,38 @@ def sync_board_for_space(
         elif not cutoff_res.ok and cutoff_res.error:
             errors.append(f"ict_analyze_cutoff: {cutoff_res.error}")
 
+        # P0-2: Direct CANNJudge /api/problems/{objectId}/ranking fallback for missing live scores
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            from app.platform.ranking import fetch_cannjudge_problem_ranking
+
+            for cfg in configs:
+                prof = (
+                    cfg.bench_profile_json
+                    if isinstance(cfg.bench_profile_json, dict)
+                    else {}
+                )
+                if prof.get("enable_direct_ranking_sync") is False:
+                    continue
+                oid = str(prof.get("problem_object_id") or "").strip()
+                cur_item = ops_payload.get(cfg.op_slug) or {}
+                if not oid or (
+                    cur_item.get("main_best_score") is not None
+                    and cur_item.get("leader_score") is not None
+                ):
+                    continue
+                rk_res = fetch_cannjudge_problem_ranking(
+                    oid,
+                    team_name=configured_team,
+                    user_id=str(prof.get("cannjudge_user_id") or "").strip() or None,
+                )
+                if rk_res.ok and isinstance(rk_res.data, dict):
+                    merged = ops_payload.setdefault(cfg.op_slug, {})
+                    for k, v in rk_res.data.items():
+                        if v is not None and merged.get(k) is None:
+                            merged[k] = v
+                elif not rk_res.ok and rk_res.error:
+                    errors.append(f"cannjudge_ranking({cfg.op_slug}): {rk_res.error}")
+
     synced_ops: list[dict[str, Any]] = []
     any_signal_changed = False
     for cfg in configs:
@@ -1364,6 +1446,7 @@ def sync_board_for_space(
             or incoming.get("top_scores")
             or incoming.get("leaderboard")
         )
+        prev_leader_score = st.leader_score
         outliers: list[float] = []
         if scores_list:
             raw_leader, clean_leader, outliers = trim_outlier_tbest(scores_list)
@@ -1386,6 +1469,96 @@ def sync_board_for_space(
                 if val != st.leader_score_clean:
                     st.leader_score_clean = val
                     signal_changed = True
+
+        # C3: Detect sudden leader score jump > 3.0 and auto-enqueue base_rev re-anchor probe
+        if (
+            prev_leader_score is not None
+            and st.leader_score is not None
+            and (float(st.leader_score) - float(prev_leader_score)) > 3.0
+        ):
+            jump_delta = round(float(st.leader_score) - float(prev_leader_score), 4)
+            dos = dict(st.dossier_json or {})
+            tr = dict(dos.get("score_tracking") or {})
+            tr["needs_base_reanchor"] = True
+            tr["leader_jump_delta"] = jump_delta
+            tr["leader_jump_at"] = now.isoformat()
+            dos["score_tracking"] = tr
+            st.dossier_json = dos
+            reanchor_queued = False
+            if st.best_snapshot_id is not None:
+                from app.platform.models import JudgeSubmission
+
+                existing_reanchor = session.scalar(
+                    select(JudgeSubmission.id)
+                    .join(ExperimentRun, JudgeSubmission.run_id == ExperimentRun.id)
+                    .where(
+                        JudgeSubmission.space_id == space_id,
+                        JudgeSubmission.op_slug == cfg.op_slug,
+                        JudgeSubmission.queue_status.in_(("queued", "dispatched")),
+                        ExperimentRun.strategy_tag == "probe_only:base_reanchor",
+                    )
+                    .limit(1)
+                )
+                if existing_reanchor is None:
+                    re_run = ExperimentRun(
+                        space_id=space_id,
+                        op_slug=cfg.op_slug,
+                        bucket_id=None,
+                        level="L1",
+                        base_rev=st.base_rev,
+                        snapshot_id=st.best_snapshot_id,
+                        author_name="榜首突变重锚定",
+                        agent_id="system:reanchor",
+                        hypothesis=f"leader_score jumped +{jump_delta:.2f}; re-anchor base_hv on rev {st.base_rev}",
+                        strategy_tag="probe_only:base_reanchor",
+                        diff_patch="",
+                        pmu_summary_json={
+                            "_probe_only": True,
+                            "_probe_kind": "hidden_score",
+                            "_probe_priority": 0,
+                        },
+                        decision="queued_probe",
+                        next_action="continue",
+                    )
+                    session.add(re_run)
+                    session.flush()
+                    session.add(
+                        JudgeSubmission(
+                            space_id=space_id,
+                            op_slug=cfg.op_slug,
+                            run_id=re_run.id,
+                            action="probe",
+                            target_kind="probe",
+                            snapshot_id=st.best_snapshot_id,
+                            queue_status="queued",
+                            attempt_no=2,
+                            total_attempts=1,
+                        )
+                    )
+                    reanchor_queued = True
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=cfg.op_slug,
+                actor_name=actor_name or "榜单同步",
+                kind="op.leader_jumped_reanchor",
+                severity="warn",
+                summary=(
+                    f"{cfg.op_slug} 榜首突变 +{jump_delta:.2f}"
+                    f"（{float(prev_leader_score):.2f} → {float(st.leader_score):.2f}），"
+                    + (
+                        "已自动入队 P0 base_rev 重锚定探针"
+                        if reanchor_queued
+                        else "已标记需重锚定 base_rev 的 base_hv"
+                    )
+                ),
+                payload={
+                    "prev_leader_score": float(prev_leader_score),
+                    "new_leader_score": float(st.leader_score),
+                    "jump_delta": jump_delta,
+                    "reanchor_queued": reanchor_queued,
+                },
+            )
 
         if incoming.get("target_cutoff") is not None:
             val = float(incoming["target_cutoff"])
@@ -1410,6 +1583,20 @@ def sync_board_for_space(
             st.est_hid = float(incoming["est_hid"])
         if incoming.get("main_best_score") is not None:
             new_score = float(incoming["main_best_score"])
+            dos = dict(st.dossier_json or {})
+            tr = dict(dos.get("score_tracking") or {})
+            prev_peak = float(
+                tr.get("peak_recorded_score")
+                if isinstance(tr.get("peak_recorded_score"), (int, float))
+                else st.main_best_score
+            )
+            tr["live_main_score"] = round(new_score, 4)
+            tr["peak_recorded_score"] = round(
+                max(prev_peak, float(st.main_best_score or 0.0), new_score), 4
+            )
+            tr["synced_at"] = now.isoformat()
+            dos["score_tracking"] = tr
+            st.dossier_json = dos
             if overwrite_scores or new_score > st.main_best_score:
                 if new_score != st.main_best_score:
                     signal_changed = True
@@ -1438,8 +1625,17 @@ def sync_board_for_space(
             vis_mean=st.vis_mean,
             est_hid=st.est_hid,
         )
+        st_dos_roi = st.dossier_json if isinstance(st.dossier_json, dict) else {}
+        st_tr_roi = (
+            st_dos_roi.get("score_tracking")
+            if isinstance(st_dos_roi.get("score_tracking"), dict)
+            else {}
+        )
+        eff_live_roi = float(
+            st_tr_roi.get("live_main_score", st.main_best_score) or 0.0
+        )
         st.estimated_roi = compute_op_roi(
-            main_best_score=st.main_best_score,
+            main_best_score=eff_live_roi,
             leader_score_clean=st.leader_score_clean,
             target_cutoff=st.target_cutoff,
             difficulty_weight=cfg.difficulty_weight,
@@ -2041,6 +2237,30 @@ def claim_task(
         display_name=cfg.display_name,
         op_slug=target_op_slug,
     )
+    try:
+        from app.platform.kb_audit import build_kb_audit_queue
+
+        dos_raw = (
+            op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+        )
+        tried_tags = {
+            str(e.get("strategy_tag") or "").strip()
+            for e in (chosen_bucket.tried_strategies_json or [])
+            if isinstance(e, dict)
+        }
+        # Round-2 fix MEDIUM #5: golden_snap.patch_text is an incremental diff, not full source;
+        # avoid false-positive neg-002 (InitSocState missing) by passing empty source_text.
+        kb_audit = build_kb_audit_queue(
+            source_text="",
+            archetype=str(op_state.archetype or ""),
+            headroom_map=dos_raw.get("headroom_map")
+            if isinstance(dos_raw.get("headroom_map"), list)
+            else [],
+            kb_hits=kb_hits,
+            tried_strategy_tags=tried_tags,
+        )
+    except Exception:
+        kb_audit = None
 
     emit_activity(
         session,
@@ -2113,6 +2333,7 @@ def claim_task(
         "pmu_summary": dict(chosen_bucket.pmu_summary_json or {}),
         "tried_strategies": list(chosen_bucket.tried_strategies_json or []),
         "kb_hits": kb_hits,
+        **({"kb_audit": kb_audit} if kb_audit is not None else {}),
         "skill_overlay": skill_overlay,
         "applied_rule_ids": applied_rule_ids,
         "revoked_rule_ids": revoked_rule_ids,
@@ -2589,7 +2810,14 @@ def submit_candidate(
         )
         if probe is None:
             raise ApiError(404, "PROBE_NOT_FOUND", "该算子下找不到指定的探针预约")
-        if probe.status not in {"reserved", "running"}:
+        reusable_verified_probe = (
+            probe.status == "completed"
+            and not probe.is_noise_only
+            and bool(
+                str((probe.raw_metrics_json or {}).get("snapshot_sha256") or "").strip()
+            )
+        )
+        if probe.status not in {"reserved", "running"} and not reusable_verified_probe:
             raise ApiError(409, "PROBE_ALREADY_FINALIZED", "探针预约已终结")
         if (
             target_signature.strip()
@@ -2600,11 +2828,25 @@ def submit_candidate(
         probe_link = {
             "probe_id": str(probe.id),
             "target_signature": probe.target_signature,
+            **(
+                {
+                    "reused_completed_sha256": str(
+                        (probe.raw_metrics_json or {}).get("snapshot_sha256") or ""
+                    ).strip()
+                }
+                if reusable_verified_probe
+                else {}
+            ),
         }
     elif target_signature.strip():
         probe_link = {"target_signature": target_signature.strip()[:160]}
 
     next_rev = _next_snapshot_rev(session, space_id, bucket.op_slug)
+    # P2-2: Auto-renew active lease on candidate submission to avoid mid-eval expiry
+    if lease is not None and _caller_holds_lease(
+        lease, agent_id=agent_id, user_id=user_id, actor_name=actor_name
+    ):
+        lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
     store = SnapshotStore()
     archive_path, archive_sha256 = store.save_snapshot(
         str(space_id),
@@ -2613,6 +2855,13 @@ def submit_candidate(
         tarball_bytes=tarball_bytes,
         patch_text=diff_patch,
     )
+    expected_reused_sha = str(probe_link.get("reused_completed_sha256") or "").strip()
+    if expected_reused_sha and expected_reused_sha != archive_sha256:
+        raise ApiError(
+            409,
+            "PROBE_SNAPSHOT_MISMATCH",
+            "已完成的探针快照 SHA256 与当前候选快照不一致，禁止复用快车道",
+        )
     snap = OpSnapshot(
         space_id=space_id,
         op_slug=bucket.op_slug,
@@ -2702,6 +2951,269 @@ def submit_candidate(
         "decision": run.decision,
         "next_action": run.next_action,
         "base_rev": base_rev,
+    }
+
+
+def _build_shape_bisect_xray_patch(
+    op_slug: str,
+    base_rev: int,
+    target_signature: str,
+    xray_spec: dict[str, Any] | None = None,
+) -> str:
+    """Inject a deterministic, auditable X-Ray shape_bisect template diff (P1-1)."""
+    import json as _json
+
+    spec = dict(xray_spec or {})
+    payload = {
+        "op_slug": op_slug,
+        "base_rev": int(base_rev),
+        "target_signature": target_signature,
+        "probe_kind": "shape_bisect",
+        "bucket_key": str(spec.get("bucket_key") or "auto"),
+        "predicate": str(spec.get("predicate") or "totalBytes <= 16384"),
+        "delay_ms": int(spec.get("delay_ms") or 100),
+    }
+    body_lines = _json.dumps(payload, indent=2, ensure_ascii=False).splitlines()
+    added = "\n".join(f"+{ln}" for ln in body_lines)
+    return (
+        "--- /dev/null\n"
+        "+++ b/xray_probe.json\n"
+        f"@@ -0,0 +1,{len(body_lines)} @@\n"
+        f"{added}\n"
+    )
+
+
+def submit_probe_only(
+    session: Session,
+    space_id: UUID,
+    *,
+    user_id: UUID | None,
+    actor_name: str,
+    agent_id: str,
+    op_slug: str,
+    base_rev: int,
+    diff_patch: str = "",
+    probe_kind: str = "shape_bisect",
+    target_signature: str = "",
+    hypothesis: str = "",
+    directive_id: UUID | None = None,
+    force: bool = False,
+    xray_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Lightweight probe/X-Ray direct lane skipping NPU rmit_bench (P1-1 + C2)."""
+    from app.platform import probes as probes_svc
+    from app.platform.models import JudgeSubmission
+
+    clean_op = (op_slug or "").strip()
+    if not clean_op:
+        raise ApiError(422, "INVALID_OP_SLUG", "op_slug 不能为空")
+
+    kind = (probe_kind or "shape_bisect").strip()
+    if kind not in {
+        "shape_bisect",
+        "cold_scalar",
+        "hidden_score",
+        "node_noise",
+        "ab_verify",
+        "custom",
+    }:
+        kind = "custom"
+
+    sig = (target_signature or "").strip() or f"{kind}:rev{int(base_rev)}"
+    effective_patch = diff_patch or ""
+    xray_injected = False
+    if effective_patch.strip():
+        ok, reason = validate_unified_diff(effective_patch)
+        if not ok:
+            raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
+    elif kind == "shape_bisect":
+        effective_patch = _build_shape_bisect_xray_patch(
+            clean_op, int(base_rev), sig, xray_spec=xray_spec
+        )
+        xray_injected = True
+    else:
+        raise ApiError(
+            422,
+            "EMPTY_DIFF_PATCH",
+            "非 shape_bisect 类型的轻量探针必须提供有效 diff_patch",
+        )
+
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == clean_op)
+    )
+    if op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{clean_op}' was not found")
+    if op_state.bench_mode == "HALT_FOR_HUMAN":
+        raise ApiError(
+            409,
+            "OP_HALTED",
+            f"Operator '{clean_op}' is halted for human intervention",
+        )
+
+    reserve_res = probes_svc.reserve_probe(
+        session,
+        space_id,
+        op_slug=clean_op,
+        probe_kind=kind,
+        target_signature=sig,
+        hypothesis=hypothesis or f"probe_only {kind} on rev {base_rev}",
+        author_name=actor_name,
+        force=force,
+        directive_id=directive_id,
+    )
+    if reserve_res.get("action") == "SOFT_PROBE_CAP_REACHED":
+        return {
+            **reserve_res,
+            "ok": False,
+            "probe_id": None,
+            "run_id": None,
+            "error_code": "SOFT_PROBE_CAP_REACHED",
+        }
+    if reserve_res.get("action") in {"DUPLICATE_REUSED", "IN_FLIGHT_WAIT"}:
+        reused_rec = (
+            reserve_res.get("existing_record")
+            or reserve_res.get("in_flight_record")
+            or {}
+        )
+        return {
+            "ok": True,
+            "probe_id": reused_rec.get("id") if isinstance(reused_rec, dict) else None,
+            "run_id": reused_rec.get("run_id")
+            if isinstance(reused_rec, dict)
+            else None,
+            "error_code": None,
+            **reserve_res,
+        }
+
+    probe_dict = reserve_res.get("probe") or {}
+    probe_id_str = str(probe_dict.get("id") or "")
+    now = _utcnow()
+
+    # P2-2: Auto-renew any active leases held by this agent on this op
+    for active_lease in session.scalars(
+        select(BucketLease).where(
+            BucketLease.space_id == space_id,
+            BucketLease.op_slug == clean_op,
+            BucketLease.holder_agent_id == agent_id,
+        )
+    ).all():
+        active_lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+
+    next_rev = _next_snapshot_rev(session, space_id, clean_op)
+    store = SnapshotStore()
+    archive_path, archive_sha256 = store.save_snapshot(
+        str(space_id),
+        clean_op,
+        next_rev,
+        patch_text=effective_patch,
+    )
+    snap = OpSnapshot(
+        space_id=space_id,
+        op_slug=clean_op,
+        rev=next_rev,
+        parent_rev=int(base_rev),
+        patch_text=effective_patch,
+        archive_path=archive_path,
+        archive_sha256=archive_sha256,
+        author_user_id=user_id,
+        is_golden=False,
+        summary=f"[probe_only:{kind}] {(hypothesis or sig)[:420]}",
+    )
+    session.add(snap)
+    session.flush()
+
+    priority_tier = 1 if kind == "ab_verify" else 2
+    run = ExperimentRun(
+        space_id=space_id,
+        op_slug=clean_op,
+        bucket_id=None,
+        level="L1",
+        base_rev=int(base_rev),
+        snapshot_id=snap.id,
+        author_user_id=user_id,
+        author_name=actor_name[:80],
+        agent_id=agent_id[:120],
+        hypothesis=(hypothesis or f"probe_only {kind}")[:500],
+        strategy_tag=f"probe_only:{kind}"[:80],
+        diff_patch=effective_patch,
+        pmu_summary_json={
+            "_probe_only": True,
+            "_probe_kind": kind,
+            "_probe_priority": priority_tier,
+            "_xray_template_injected": xray_injected,
+            "_probe_link": {
+                "probe_id": probe_id_str,
+                "target_signature": probe_dict.get("target_signature") or sig,
+                "snapshot_sha256": archive_sha256,
+            },
+        },
+        decision="queued_probe",
+        next_action="continue",
+    )
+    session.add(run)
+    session.flush()
+
+    sub = JudgeSubmission(
+        space_id=space_id,
+        op_slug=clean_op,
+        run_id=run.id,
+        action="probe",
+        target_kind="probe",
+        snapshot_id=snap.id,
+        queue_status="queued",
+        attempt_no=1,
+        total_attempts=1,
+    )
+    session.add(sub)
+    session.flush()
+
+    # Record snapshot_sha256 back onto ProbeRecord for C1 fast-lane binding
+    if probe_id_str:
+        try:
+            p_row = session.get(ProbeRecord, UUID(probe_id_str))
+            if p_row is not None:
+                p_row.run_id = run.id
+                p_row.judge_submission_id = sub.id
+                p_row.raw_metrics_json = {
+                    **dict(p_row.raw_metrics_json or {}),
+                    "snapshot_sha256": archive_sha256,
+                }
+        except ValueError:
+            pass
+
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=clean_op,
+        actor_name=actor_name,
+        kind="probe.direct_queued",
+        severity="info",
+        summary=(
+            f"已入队轻量探针直通任务 {clean_op} · [{kind}] {sig}"
+            f"（P{priority_tier}，跳过 NPU rmit_bench）"
+        ),
+        payload={
+            "probe_id": probe_id_str,
+            "run_id": str(run.id),
+            "submission_row_id": str(sub.id),
+            "probe_kind": kind,
+            "priority_tier": priority_tier,
+        },
+    )
+    session.flush()
+    return {
+        "ok": True,
+        "action": "QUEUED_PROBE_ONLY",
+        "probe_id": probe_id_str or None,
+        "run_id": str(run.id),
+        "submission_row_id": str(sub.id),
+        "snapshot_id": str(snap.id),
+        "snapshot_rev": snap.rev,
+        "snapshot_sha256": archive_sha256,
+        "probe_kind": kind,
+        "xray_template_injected": xray_injected,
+        "priority": f"P{priority_tier}",
+        "error_code": None,
     }
 
 
@@ -2991,6 +3503,7 @@ def update_op_config(
     large_shape_threshold_ratio: float | None = None,
     daily_reserve_count: int | None = None,
     bench_profile_json: dict[str, Any] | None = None,
+    bench_profile_patch: dict[str, Any] | None = None,
     difficulty_weight: int | None = None,
     problem_id: str | None = None,
 ) -> dict[str, Any]:
@@ -3028,8 +3541,94 @@ def update_op_config(
         cfg.daily_reserve_count = int(daily_reserve_count)
         changed["daily_reserve_count"] = cfg.daily_reserve_count
     if bench_profile_json is not None:
-        cfg.bench_profile_json = dict(bench_profile_json)
+        prev_prof = (
+            cfg.bench_profile_json if isinstance(cfg.bench_profile_json, dict) else {}
+        )
+        next_prof = dict(bench_profile_json)
+        if next_prof.get("bucket_weights") != prev_prof.get(
+            "bucket_weights"
+        ) or next_prof.get("headroom_map") != prev_prof.get("headroom_map"):
+            next_prof["profile_version"] = (
+                int(prev_prof.get("profile_version") or 1) + 1
+            )
+        cfg.bench_profile_json = next_prof
         changed["bench_profile_json"] = True
+    if bench_profile_patch is not None:
+        import re as _re
+
+        allowed_patch_keys = {
+            "bucket_weights",
+            "min_hv_gain",
+            "headroom_map",
+            "soft_probe_cap",
+            "board_team_name",
+            "problem_object_id",
+        }
+        profile = dict(cfg.bench_profile_json or {})
+        bump_version = False
+        patched_keys: list[str] = []
+        for k, v in bench_profile_patch.items():
+            if k not in allowed_patch_keys:
+                raise ApiError(
+                    422,
+                    "INVALID_CONFIG",
+                    f"bench_profile_patch key '{k}' is not in whitelist {sorted(allowed_patch_keys)}",
+                )
+            if k == "bucket_weights":
+                if not isinstance(v, dict) or not all(
+                    isinstance(wv, (int, float))
+                    and not isinstance(wv, bool)
+                    and math.isfinite(float(wv))
+                    and float(wv) >= 0.0
+                    for wv in v.values()
+                ):
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        "bucket_weights must be a dict of finite non-negative numbers",
+                    )
+            elif k == "min_hv_gain":
+                if (
+                    not isinstance(v, (int, float))
+                    or isinstance(v, bool)
+                    or not math.isfinite(float(v))
+                    or float(v) < 0.0
+                ):
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        "min_hv_gain must be a finite number >= 0",
+                    )
+            elif k == "soft_probe_cap":
+                if v is not None and (
+                    not isinstance(v, int) or isinstance(v, bool) or v < 1
+                ):
+                    raise ApiError(
+                        422, "INVALID_CONFIG", "soft_probe_cap must be an integer >= 1"
+                    )
+            elif k == "headroom_map":
+                if not isinstance(v, list):
+                    raise ApiError(422, "INVALID_CONFIG", "headroom_map must be a list")
+            elif k == "problem_object_id":
+                if not isinstance(v, str) or not _re.fullmatch(
+                    r"[0-9a-fA-F]{24}", v.strip()
+                ):
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        "problem_object_id must be a 24-hex string",
+                    )
+                v = v.strip()
+            profile[k] = v
+            patched_keys.append(k)
+            if k in {"bucket_weights", "headroom_map"}:
+                bump_version = True
+        if bump_version:
+            profile["profile_version"] = int(profile.get("profile_version") or 1) + 1
+        cfg.bench_profile_json = profile
+        changed["bench_profile_patch"] = patched_keys
+        if bump_version:
+            changed["profile_version"] = profile["profile_version"]
     if difficulty_weight is not None:
         if difficulty_weight < 1:
             raise ApiError(422, "INVALID_CONFIG", "difficulty_weight must be >= 1")

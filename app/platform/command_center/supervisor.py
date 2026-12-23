@@ -173,12 +173,28 @@ def build_supervisor_report(snapshot: dict[str, Any]) -> dict[str, Any]:
     bench_mode = _clean(state.get("bench_mode") or "NORMAL", 32).upper()
     reports = snapshot.get("reports") or []
     last_report = reports[0] if reports and isinstance(reports[0], dict) else {}
+    raw_dos = (
+        state.get("dossier_json") if isinstance(state.get("dossier_json"), dict) else {}
+    )
+    raw_alerts = (
+        raw_dos.get("infra_alerts")
+        if isinstance(raw_dos.get("infra_alerts"), list)
+        else []
+    )
+    active_infra_alerts = [
+        a
+        for a in raw_alerts
+        if isinstance(a, dict)
+        and not a.get("resolved_at")
+        and a.get("status") != "resolved"
+    ]
 
     facts = [
         {"name": "active_task_count", "value": len(tasks)},
         {"name": "no_gain_streak", "value": no_gain},
         {"name": "counterexample_streak", "value": counterexamples},
         {"name": "bench_mode", "value": bench_mode},
+        {"name": "active_infra_alert_count", "value": len(active_infra_alerts)},
     ]
     priority = 50
     report_kind = "heartbeat"

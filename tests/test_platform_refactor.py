@@ -1778,7 +1778,7 @@ def test_remote_streamable_http_mcp_tools_and_resources(platform_hub) -> None:
     assert "result" in init_rpc
     assert init_rpc["result"]["serverInfo"]["name"] == "Ascend Apex Platform"
 
-    # 3. tools/list -> exact 11 wf_* tools, including probe reservation and recording
+    # 3. tools/list -> exact 12 wf_* tools, including probe reservation, recording, and probe-only lane
     tools_resp = client.post(
         "/api/mcp",
         headers=mcp_headers,
@@ -1795,6 +1795,7 @@ def test_remote_streamable_http_mcp_tools_and_resources(platform_hub) -> None:
         "wf_reserve_probe",
         "wf_record_probe_result",
         "wf_submit_candidate",
+        "wf_submit_probe_only",
         "wf_poll_run",
         "wf_report_calibration",
         "wf_release_task",

@@ -49,6 +49,18 @@ DEFAULT_SKILL_SYNC_INTERVAL_SEC = 300.0
 DEFAULT_STATE_DIR = "~/.apex-edge"
 EDGE_TMP_PREFIX = "apex_edge_"
 CANNJUDGE_BASE_URL = "https://cannjudge.cn"
+CANNJUDGE_PROBLEM_OBJECT_IDS: dict[str, str] = {
+    "2322": "6ad9857c3ff2fef7e8fd34ab",
+    "2323": "6ad9878b3ff2fef7e8fe31c1",
+    "2325": "6ad9a6b63ff2fef7e80bf2ab",
+    "2326": "6ad9a82a3ff2fef7e80ca549",
+    "2327": "6ad9a9933ff2fef7e80d562e",
+    "2328": "6ad9ab403ff2fef7e80e2a1d",
+    "2329": "6ad9acd63ff2fef7e80ed46e",
+    "2330": "6ad9af1f3ff2fef7e80fec69",
+    "2331": "6ad9b1783ff2fef7e81136f2",
+    "2332": "6ad9b33d3ff2fef7e8129852",
+}
 CANNJUDGE_TERMINAL_STATUSES = frozenset(
     {
         "Pass",
@@ -1366,10 +1378,53 @@ def _run_cmd_with_capture(
         return 127, "", str(exc), elapsed_ms
 
 
+def _parse_bench_output(text: str) -> dict[str, Any]:
+    """Parse rmit_bench output supporting standard JSON last-line protocol and geomean_us=/geomean= (P2-2)."""
+    parsed: dict[str, Any] = {
+        "latency_us": None,
+        "weighted_latency_us": None,
+        "bucket_latencies": None,
+        "large_shape_tbe_ratio": None,
+        "profile_version": None,
+    }
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    for line in reversed(lines[-5:]):
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                for key in ("geomean_us", "median_us", "latency_us", "geomean"):
+                    val = obj.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool):
+                        parsed["latency_us"] = _positive_latency(float(val))
+                        if parsed["latency_us"] is not None:
+                            break
+                wval = obj.get("weighted_geomean_us", obj.get("weighted_latency_us"))
+                if isinstance(wval, (int, float)) and not isinstance(wval, bool):
+                    parsed["weighted_latency_us"] = _positive_latency(float(wval))
+                bl = obj.get("bucket_latencies")
+                if isinstance(bl, dict):
+                    parsed["bucket_latencies"] = bl
+                lr = obj.get("large_shape_tbe_ratio")
+                if isinstance(lr, (int, float)) and not isinstance(lr, bool):
+                    parsed["large_shape_tbe_ratio"] = float(lr)
+                pv = obj.get("profile_version")
+                if isinstance(pv, int) and not isinstance(pv, bool):
+                    parsed["profile_version"] = pv
+                if parsed["latency_us"] is not None:
+                    return parsed
+    parsed["latency_us"] = _positive_latency(_parse_latency_us(text))
+    return parsed
+
+
 def _parse_latency_us(text: str) -> float | None:
     patterns = [
+        r"(?:weighted_geomean_us|geomean_us|median_us|latency_us)\s*=\s*([0-9]+(?:\.[0-9]+)?)",
+        r"(?:geomean|median|avg|latency|time)\s*=\s*([0-9]+(?:\.[0-9]+)?)(?:\s*(?:us|µs))?\b",
         r"(?:geomean|median|avg|latency|time)[_\s:=]+([0-9]+(?:\.[0-9]+)?)\s*(?:us|µs)",
-        r'"(?:geomean_us|median_us|latency_us)"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
+        r'"(?:weighted_geomean_us|geomean_us|median_us|latency_us|geomean)"\s*:\s*([0-9]+(?:\.[0-9]+)?)',
     ]
     for pat in patterns:
         match = re.search(pat, text, flags=re.IGNORECASE)
@@ -1611,6 +1666,10 @@ def _builtin_cannjudge_submit(
             ) from exc
 
     pid = str(problem_id or "").strip()
+    if pid and not re.fullmatch(r"[0-9a-fA-F]{24}", pid):
+        mapped = CANNJUDGE_PROBLEM_OBJECT_IDS.get(pid)
+        if mapped:
+            pid = mapped
     if not pid:
         for cand_mf in (
             code_dir / ".cannjudge-project.json",
@@ -1619,8 +1678,11 @@ def _builtin_cannjudge_submit(
             if cand_mf.is_file():
                 try:
                     mf = json.loads(cand_mf.read_text(encoding="utf-8-sig"))
-                    if mf.get("problem_id"):
-                        pid = str(mf["problem_id"]).strip()
+                    raw_pid = str(
+                        mf.get("problem_object_id") or mf.get("problem_id") or ""
+                    ).strip()
+                    if raw_pid:
+                        pid = CANNJUDGE_PROBLEM_OBJECT_IDS.get(raw_pid, raw_pid)
                         break
                 except (OSError, ValueError):
                     pass
@@ -1721,14 +1783,81 @@ def _builtin_cannjudge_submit(
         if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
         else None
     )
+    st_final = str(result_obj.get("status") or "Error")
+    if score_val is None and st_final in {"Pass", "Accepted"}:
+        # CANNJudge /api/submissions/{id} omits total score; fetch from /api/problems/{pid}/ranking
+        for _attempt in range(3):
+            found_score = None
+            for page in range(1, 15):
+                try:
+                    rk = _cj_json(
+                        "GET",
+                        f"/api/problems/{quote(pid, safe='')}/ranking?page={page}&size=100",
+                    )
+                except EdgeError:
+                    break
+                rows = rk.get("rows") if isinstance(rk, dict) else None
+                if not isinstance(rows, list) or not rows:
+                    break
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    r_sub = str(
+                        row.get("submission_id")
+                        or (row.get("submission") or {}).get("_id")
+                        or ""
+                    )
+                    if r_sub == sub_id:
+                        rs = row.get("score")
+                        if isinstance(rs, (int, float)) and not isinstance(rs, bool):
+                            found_score = float(rs)
+                            break
+                if found_score is not None:
+                    break
+                try:
+                    pages_total = int(rk.get("pages") or 1)
+                except (TypeError, ValueError):
+                    pages_total = 1
+                if page >= pages_total:
+                    break
+            if found_score is not None:
+                score_val = found_score
+                break
+            time.sleep(2.0)
+
+    est_hid_val: float | None = None
+    hv_val: float | None = None
+    vis_score_val: float | None = None
+    if vis_times and best_times:
+        vis_ratios = [
+            best_times[k] / vis_times[k]
+            for k in vis_times
+            if k in best_times and vis_times[k] > 0 and best_times[k] > 0
+        ]
+        if vis_ratios:
+            vis_mean = sum(vis_ratios) / len(vis_ratios)
+            vis_score_val = round(vis_mean * 100.0, 4)
+            total_tc = int(result_obj.get("total_testcase_count") or 50)
+            if score_val is not None and total_tc > len(vis_ratios):
+                hid_tc = total_tc - len(vis_ratios)
+                est_hid_val = round(
+                    (score_val * total_tc - vis_score_val * len(vis_ratios)) / hid_tc, 4
+                )
+                hv_val = (
+                    round(est_hid_val / vis_score_val, 4) if vis_score_val > 0 else None
+                )
+
     return {
         "submission_id": sub_id,
-        "status": str(result_obj.get("status") or "Error"),
+        "status": st_final,
         "score": score_val,
+        "vis_score": vis_score_val,
+        "est_hid": est_hid_val,
+        "hv": hv_val,
         "vis_times": vis_times or None,
         "best_times": best_times or None,
         "error": str(result_obj.get("msg") or "")[:500]
-        if str(result_obj.get("status") or "") not in {"Pass", "Accepted"}
+        if st_final not in {"Pass", "Accepted"}
         else "",
     }
 
@@ -1854,42 +1983,7 @@ def run_npu_pipeline(
             "stages": stages,
         }
 
-    # Stage 4: rmit_bench
-    bench_script = None
-    for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
-        if (code_dir / candidate).is_file():
-            bench_script = code_dir / candidate
-            break
-    latency_us: float | None = None
-    if bench_script is not None:
-        runner = "python3" if bench_script.suffix == ".py" else "bash"
-        rc, out, err, dur = _run_cmd_with_capture(
-            [
-                "bash",
-                "-lc",
-                f"{prefix_shell}DEVICE_ID={int(device_id)} {runner} {shlex.quote(str(bench_script))}",
-            ],
-            cwd=code_dir,
-            env=run_env,
-            timeout=600.0,
-        )
-        latency_us = _positive_latency(_parse_latency_us(out))
-        stages["rmit_bench"] = {
-            "passed": rc == 0,
-            "exit_code": rc,
-            "duration_ms": round(dur, 2),
-            "latency_us": latency_us,
-            "stderr_tail": err[-1024:],
-        }
-        if rc != 0:
-            return {"status": "failed", "failed_stage": "rmit_bench", "stages": stages}
-    else:
-        stages["rmit_bench"] = {
-            "skipped": True,
-            "reason": "bench_harness_unavailable",
-            "latency_us": None,
-        }
-
+    # Stage 4: rmit_bench (P0-1: same-card ABBA anti-thermal-drift when base_dir has bench harness)
     payload = job.get("payload") or job.get("payload_json") or {}
     if not isinstance(payload, dict):
         payload = {}
@@ -1897,6 +1991,28 @@ def run_npu_pipeline(
     bench_profile = (
         job.get("bench_profile") if isinstance(job.get("bench_profile"), dict) else {}
     )
+    bucket_weights = (
+        bench_profile.get("bucket_weights")
+        if isinstance(bench_profile.get("bucket_weights"), dict)
+        else None
+    )
+    if bucket_weights:
+        run_env["APEX_BUCKET_WEIGHTS_JSON"] = json.dumps(bucket_weights)
+
+    bench_script = None
+    for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
+        if (code_dir / candidate).is_file():
+            bench_script = code_dir / candidate
+            break
+
+    base_code = _locate_code_root(base_dir) if base_dir is not None else None
+    base_bench = None
+    if base_code is not None:
+        for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
+            if (base_code / candidate).is_file():
+                base_bench = base_code / candidate
+                break
+
     raw_baseline = (
         job.get("baseline_latency_us")
         if job.get("baseline_latency_us") is not None
@@ -1911,34 +2027,195 @@ def run_npu_pipeline(
         )
     )
     baseline_latency_us = _positive_latency(raw_baseline) if require_baseline else None
+    latency_us: float | None = None
+    weighted_proxy: float | None = None
+    bucket_deltas: dict[str, Any] | None = None
+    large_shape_tbe_ratio: float | None = None
+    profile_version: int | None = (
+        int(bench_profile["profile_version"])
+        if isinstance(bench_profile.get("profile_version"), int)
+        else None
+    )
+    measurement_protocol = "single"
+    abba_samples: dict[str, list[float]] | None = None
 
-    # If no explicit baseline_latency_us is set but base_dir has a bench harness on NPU, measure baseline live
-    if (
-        require_baseline
-        and baseline_latency_us is None
-        and latency_us is not None
-        and base_dir is not None
-    ):
-        base_code = _locate_code_root(base_dir)
-        base_bench = None
-        for candidate in ("rmit_bench.sh", "bench.sh", "scripts/rmit_bench.py"):
-            if (base_code / candidate).is_file():
-                base_bench = base_code / candidate
-                break
-        if base_bench is not None:
-            b_runner = "python3" if base_bench.suffix == ".py" else "bash"
-            b_rc, b_out, _b_err, _b_dur = _run_cmd_with_capture(
-                [
-                    "bash",
-                    "-lc",
-                    f"{prefix_shell}DEVICE_ID={int(device_id)} {b_runner} {shlex.quote(str(base_bench))}",
-                ],
-                cwd=base_code,
-                env=run_env,
-                timeout=600.0,
+    def _run_bench_once(
+        script_path: Path, cwd_path: Path
+    ) -> tuple[int, dict[str, Any], str, float]:
+        runner = "python3" if script_path.suffix == ".py" else "bash"
+        rc_b, out_b, err_b, dur_b = _run_cmd_with_capture(
+            [
+                "bash",
+                "-lc",
+                f"{prefix_shell}DEVICE_ID={int(device_id)} {runner} {shlex.quote(str(script_path))}",
+            ],
+            cwd=cwd_path,
+            env=run_env,
+            timeout=600.0,
+        )
+        return rc_b, _parse_bench_output(out_b), err_b, dur_b
+
+    if bench_script is not None:
+        use_abba = bool(
+            require_baseline
+            and baseline_latency_us is None
+            and base_bench is not None
+            and base_code is not None
+        )
+        if use_abba and base_bench is not None and base_code is not None:
+            # base(warmup) -> base_1 -> cand_1 -> cand_2 -> base_2
+            measurement_protocol = "ABBA"
+            _w_rc, _w_parsed, _w_err, _w_dur = _run_bench_once(base_bench, base_code)
+            b1_rc, b1_parsed, b1_err, b1_dur = _run_bench_once(base_bench, base_code)
+            c1_rc, c1_parsed, c1_err, c1_dur = _run_bench_once(bench_script, code_dir)
+            c2_rc, c2_parsed, c2_err, c2_dur = _run_bench_once(bench_script, code_dir)
+            b2_rc, b2_parsed, b2_err, b2_dur = _run_bench_once(base_bench, base_code)
+            total_dur = b1_dur + c1_dur + c2_dur + b2_dur
+            any_failed_rc = next(
+                (rc_x for rc_x in (c1_rc, c2_rc, b1_rc, b2_rc) if rc_x != 0), 0
             )
-            if b_rc == 0:
-                baseline_latency_us = _positive_latency(_parse_latency_us(b_out))
+            if any_failed_rc != 0:
+                stages["rmit_bench"] = {
+                    "passed": False,
+                    "exit_code": any_failed_rc,
+                    "duration_ms": round(total_dur, 2),
+                    "latency_us": None,
+                    "baseline_latency_us": None,
+                    "protocol": "ABBA",
+                    "stderr_tail": (c1_err or c2_err or b1_err or b2_err)[-1024:],
+                }
+                return {
+                    "status": "failed",
+                    "failed_stage": "rmit_bench",
+                    "stages": stages,
+                }
+            b_vals = [
+                v
+                for v in (b1_parsed["latency_us"], b2_parsed["latency_us"])
+                if v is not None
+            ]
+            c_vals = [
+                v
+                for v in (c1_parsed["latency_us"], c2_parsed["latency_us"])
+                if v is not None
+            ]
+            if len(b_vals) == 2:
+                baseline_latency_us = round(math.sqrt(b_vals[0] * b_vals[1]), 4)
+            if len(c_vals) == 2:
+                latency_us = round(math.sqrt(c_vals[0] * c_vals[1]), 4)
+            abba_samples = {"base": b_vals, "cand": c_vals}
+            large_shape_tbe_ratio = c2_parsed.get(
+                "large_shape_tbe_ratio"
+            ) or c1_parsed.get("large_shape_tbe_ratio")
+            profile_version = profile_version or c1_parsed.get("profile_version")
+            bw_base = [
+                v
+                for v in (
+                    b1_parsed["weighted_latency_us"],
+                    b2_parsed["weighted_latency_us"],
+                )
+                if v is not None
+            ]
+            bw_cand = [
+                v
+                for v in (
+                    c1_parsed["weighted_latency_us"],
+                    c2_parsed["weighted_latency_us"],
+                )
+                if v is not None
+            ]
+            if len(bw_base) == 2 and len(bw_cand) == 2:
+                w_base = math.sqrt(bw_base[0] * bw_base[1])
+                w_cand = math.sqrt(bw_cand[0] * bw_cand[1])
+                if w_cand > 0 and math.isfinite(w_base / w_cand):
+                    weighted_proxy = round(w_base / w_cand, 4)
+            b1_bl = b1_parsed.get("bucket_latencies")
+            b2_bl = b2_parsed.get("bucket_latencies")
+            c1_bl = c1_parsed.get("bucket_latencies")
+            c2_bl = c2_parsed.get("bucket_latencies")
+            if isinstance(b1_bl, dict) and isinstance(c1_bl, dict):
+                bucket_deltas = {}
+                weighted_log_sum = 0.0
+                weight_total = 0.0
+                for bkey, bval1 in b1_bl.items():
+                    bp1 = _positive_latency(bval1)
+                    bp2 = (
+                        _positive_latency(b2_bl.get(bkey))
+                        if isinstance(b2_bl, dict)
+                        else None
+                    )
+                    cp1 = _positive_latency(c1_bl.get(bkey))
+                    cp2 = (
+                        _positive_latency(c2_bl.get(bkey))
+                        if isinstance(c2_bl, dict)
+                        else None
+                    )
+                    bp = (
+                        math.sqrt(bp1 * bp2)
+                        if (bp1 is not None and bp2 is not None)
+                        else bp1
+                    )
+                    cp = (
+                        math.sqrt(cp1 * cp2)
+                        if (cp1 is not None and cp2 is not None)
+                        else cp1
+                    )
+                    if bp is not None and cp is not None:
+                        reg_pct = round(((cp - bp) / bp) * 100.0, 2)
+                        w = (
+                            float(bucket_weights.get(bkey, 0.0))
+                            if isinstance(bucket_weights, dict)
+                            and isinstance(bucket_weights.get(bkey), (int, float))
+                            and not isinstance(bucket_weights.get(bkey), bool)
+                            and float(bucket_weights.get(bkey)) > 0.0
+                            else 0.0
+                        )
+                        bucket_deltas[bkey] = {
+                            "base_us": round(bp, 4),
+                            "cand_us": round(cp, 4),
+                            "regression_pct": reg_pct,
+                            "weight": w,
+                        }
+                        if w > 0.0:
+                            weighted_log_sum += w * (math.log(bp) - math.log(cp))
+                            weight_total += w
+                if weighted_proxy is None and weight_total > 0.0:
+                    w_sp = math.exp(weighted_log_sum / weight_total)
+                    if math.isfinite(w_sp) and w_sp > 0.0:
+                        weighted_proxy = round(w_sp, 4)
+            stages["rmit_bench"] = {
+                "passed": True,
+                "exit_code": 0,
+                "duration_ms": round(total_dur, 2),
+                "latency_us": latency_us,
+                "baseline_latency_us": baseline_latency_us,
+                "protocol": "ABBA",
+                "stderr_tail": (c1_err or c2_err or b1_err or b2_err)[-1024:],
+            }
+        else:
+            rc, parsed_b, err, dur = _run_bench_once(bench_script, code_dir)
+            latency_us = parsed_b["latency_us"]
+            large_shape_tbe_ratio = parsed_b.get("large_shape_tbe_ratio")
+            profile_version = profile_version or parsed_b.get("profile_version")
+            stages["rmit_bench"] = {
+                "passed": rc == 0,
+                "exit_code": rc,
+                "duration_ms": round(dur, 2),
+                "latency_us": latency_us,
+                "stderr_tail": err[-1024:],
+            }
+            if rc != 0:
+                return {
+                    "status": "failed",
+                    "failed_stage": "rmit_bench",
+                    "stages": stages,
+                }
+    else:
+        stages["rmit_bench"] = {
+            "skipped": True,
+            "reason": "bench_harness_unavailable",
+            "latency_us": None,
+        }
 
     if latency_us is None or (require_baseline and baseline_latency_us is None):
         measurement_status = "skipped" if bench_script is None else "inconclusive"
@@ -1963,9 +2240,19 @@ def run_npu_pipeline(
     return {
         "status": "passed",
         "measurement_status": "measured",
+        "measurement_protocol": measurement_protocol,
         "baseline_latency_us": baseline_latency_us,
         "latency_us": latency_us,
         "local_proxy": local_proxy,
+        **({"weighted_proxy": weighted_proxy} if weighted_proxy is not None else {}),
+        **({"bucket_deltas": bucket_deltas} if bucket_deltas is not None else {}),
+        **(
+            {"large_shape_tbe_ratio": large_shape_tbe_ratio}
+            if large_shape_tbe_ratio is not None
+            else {}
+        ),
+        **({"profile_version": profile_version} if profile_version is not None else {}),
+        **({"abba_samples": abba_samples} if abba_samples is not None else {}),
         "stages": stages,
         "soc_name": env_info.get("soc_name"),
         "cann_version": env_info.get("cann_version"),
@@ -2492,7 +2779,9 @@ def _execute_judge_job(
             parsed = _builtin_cannjudge_submit(
                 code_dir=code_dir,
                 session_path=session_path,
-                problem_id=str(job.get("problem_id") or ""),
+                problem_id=str(
+                    job.get("problem_object_id") or job.get("problem_id") or ""
+                ),
                 timeout_sec=float(job.get("timeout_sec") or 900.0),
             )
             rc = 0 if not parsed.get("error") else 1
@@ -2545,6 +2834,7 @@ def _execute_judge_job(
             "best_times": parsed.get("best_times"),
             "est_hid": parsed.get("est_hid"),
             "hv": parsed.get("hv"),
+            "vis_score": parsed.get("vis_score"),
             "daily_used": parsed.get("daily_used"),
             "cookie_expires_at": session_meta.get("cookie_expires_at"),
             "error_message": err_msg,

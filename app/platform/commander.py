@@ -2136,14 +2136,51 @@ def get_commander_block(
     except Exception:
         compact_kit = None
 
+    # C6 Hot/Cold Context Layering: compact hot dead_ends (<=5 items) in heartbeat/claim;
+    # full evidence chain remains queryable via wf_query_kb / wf_query_probes.
+    def _compact_dead_end(text_raw: str, max_len: int = 100) -> str:
+        s = (text_raw or "").strip()
+        if len(s) <= max_len:
+            return s
+        for sep in ("；", ";", "。", " | "):
+            pos = s.rfind(sep, 0, max_len)
+            if pos >= 30:
+                return s[:pos].rstrip() + "…"
+        return s[: max_len - 1].rstrip() + "…"
+
+    hot_dead_ends = [
+        _compact_dead_end(item)
+        for item in _dedupe_dead_ends(list(raw_dos.get("dead_ends") or []), limit=5)
+    ]
+    raw_alerts = (
+        raw_dos.get("infra_alerts")
+        if isinstance(raw_dos.get("infra_alerts"), list)
+        else []
+    )
+    active_infra_alerts = [
+        a
+        for a in raw_alerts
+        if isinstance(a, dict)
+        and not a.get("resolved_at")
+        and a.get("status") != "resolved"
+    ][:5]
+    score_tracking = (
+        raw_dos.get("score_tracking")
+        if isinstance(raw_dos.get("score_tracking"), dict)
+        else None
+    )
+
     return {
         "op_slug": op_slug,
         "archetype": dos_info["archetype"],
         "force_handoff": force_handoff,
         "hard_constraints": raw_dos.get("hard_constraints", ""),
-        "dead_ends": _dedupe_dead_ends(list(raw_dos.get("dead_ends") or []), limit=12),
+        "dead_ends": hot_dead_ends,
+        "dead_ends_total": len(list(raw_dos.get("dead_ends") or [])),
         "headroom_map": list(raw_dos.get("headroom_map") or [])[:8],
         "hypotheses": list(raw_dos.get("hypotheses") or [])[:10],
+        **({"score_tracking": score_tracking} if score_tracking else {}),
+        **({"infra_alerts": active_infra_alerts} if active_infra_alerts else {}),
         "active_directives": [
             {
                 "id": d["id"],

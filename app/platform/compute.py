@@ -29,13 +29,156 @@ VALID_NODE_STATUS = frozenset({"online", "busy", "offline"})
 VALID_REPORT_STATUS = frozenset({"passed", "failed", "canceled"})
 
 MAX_MAIN_BUCKET_REGRESSION_PCT = 1.5
+MAX_HIGH_WEIGHT_BUCKET_REGRESSION_PCT = 3.0
 MIN_LOCAL_SPEEDUP_PROXY = 1.01
+MIN_RELAXED_PROXY = 0.98
 MAX_INFRA_RETRIES = 2
 
 
 def _strict_bool(value: Any) -> bool | None:
     """Parse a gate value without treating missing or truthy strings as a pass."""
     return value if isinstance(value, bool) else None
+
+
+def _is_parse_failure(status: str, step: str, metrics: dict[str, Any]) -> bool:
+    """Identify output-parse errors that must not pollute no_gain_streak (P2-1)."""
+    failure_class = (
+        str(metrics.get("failure_class") or metrics.get("error_class") or "")
+        .strip()
+        .lower()
+    )
+    if failure_class in {"parse", "parse_error", "output_parse"}:
+        return True
+    if step.strip().lower() in {"parse_error", "output_parse_error"}:
+        return True
+    return False
+
+
+def _clear_resolved_harness_alerts(op_state: OpState | None, now: datetime) -> None:
+    """Auto-clear stale missing_bench_harness alerts after a successful measurement (P2-1)."""
+    if op_state is None:
+        return
+    dossier = op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+    raw_alerts = dossier.get("infra_alerts")
+    if not isinstance(raw_alerts, list) or not raw_alerts:
+        return
+    changed = False
+    updated: list[Any] = []
+    for item in raw_alerts:
+        if isinstance(item, dict):
+            code = str(item.get("code") or item.get("kind") or "").lower()
+            if code in {
+                "missing_bench_harness",
+                "bench_harness_unavailable",
+                "no_executable_npu_measurement",
+            } and not item.get("resolved_at"):
+                item = {**item, "resolved_at": now.isoformat(), "status": "resolved"}
+                changed = True
+        updated.append(item)
+    if changed:
+        op_state.dossier_json = {**dossier, "infra_alerts": updated}
+
+
+def _check_relaxed_lane_eligible(
+    session: Session,
+    space_id: UUID,
+    run: ExperimentRun,
+    bucket: OpBucket | None,
+) -> tuple[bool, bool, str]:
+    """Return ``(relaxed_allowed, verified_fast_lane, reason)`` per P0-1 / C1 / Advantage 4."""
+    from app.platform.models import ProbeRecord
+
+    pmu = run.pmu_summary_json if isinstance(run.pmu_summary_json, dict) else {}
+    link = pmu.get("_probe_link") if isinstance(pmu.get("_probe_link"), dict) else {}
+    pid_raw = link.get("probe_id")
+    if pid_raw:
+        try:
+            pid = UUID(str(pid_raw))
+            probe = session.scalar(
+                select(ProbeRecord).where(
+                    ProbeRecord.space_id == space_id,
+                    ProbeRecord.id == pid,
+                    ProbeRecord.op_slug == run.op_slug,
+                )
+            )
+        except ValueError:
+            probe = None
+        if (
+            probe is not None
+            and probe.status == "completed"
+            and not probe.is_noise_only
+        ):
+            p_meta = (
+                probe.raw_metrics_json
+                if isinstance(probe.raw_metrics_json, dict)
+                else {}
+            )
+            snap = session.get(OpSnapshot, run.snapshot_id) if run.snapshot_id else None
+            p_sha = str(p_meta.get("snapshot_sha256") or "").strip()
+            sha_ok = bool(
+                snap and p_sha and p_sha == (snap.archive_sha256 or "").strip()
+            )
+            pass_count = int(p_meta.get("pass_count") or 0)
+            if sha_ok:
+                return True, pass_count >= 2, "verified_probe_sha256_match"
+    if bucket is not None and bucket.current_level in ("L3", "L4"):
+        return True, False, f"bucket_level_{bucket.current_level}"
+    return False, False, ""
+
+
+def _evaluate_dual_floor(
+    metrics_data: dict[str, Any],
+    op_cfg: OpConfig | None,
+) -> list[str]:
+    """C1 dual floor check: fail closed if telemetry missing; no high-weight bucket >3% reg; large shape >= TBE 95%."""
+    failures: list[str] = []
+    bucket_deltas = metrics_data.get("bucket_deltas")
+    large_ratio = metrics_data.get("large_shape_tbe_ratio")
+    has_bucket_deltas = isinstance(bucket_deltas, dict) and bool(bucket_deltas)
+    has_large_ratio = (
+        isinstance(large_ratio, (int, float))
+        and not isinstance(large_ratio, bool)
+        and math.isfinite(float(large_ratio))
+    )
+    if not has_bucket_deltas:
+        failures.append("missing_dual_floor_telemetry:bucket_deltas")
+    if not has_large_ratio:
+        failures.append("missing_dual_floor_telemetry:large_shape_tbe_ratio")
+    if not has_bucket_deltas and not has_large_ratio:
+        return failures
+    if has_bucket_deltas:
+        for bkey, info in bucket_deltas.items():
+            if not isinstance(info, dict):
+                continue
+            raw_w = info.get("weight")
+            weight = (
+                float(raw_w)
+                if isinstance(raw_w, (int, float))
+                and not isinstance(raw_w, bool)
+                and math.isfinite(float(raw_w))
+                else None
+            )
+            reg_pct = info.get("regression_pct")
+            if (
+                (weight is None or weight >= 0.2)
+                and isinstance(reg_pct, (int, float))
+                and not isinstance(reg_pct, bool)
+                and math.isfinite(float(reg_pct))
+                and float(reg_pct) > MAX_HIGH_WEIGHT_BUCKET_REGRESSION_PCT
+            ):
+                failures.append(
+                    f"high_weight_bucket_regression:{bkey}={float(reg_pct):.2f}%>{MAX_HIGH_WEIGHT_BUCKET_REGRESSION_PCT:.1f}%"
+                )
+    min_large_ratio = (
+        float(op_cfg.large_shape_threshold_ratio)
+        if op_cfg is not None and op_cfg.large_shape_threshold_ratio
+        else 0.95
+    )
+    if has_large_ratio and float(large_ratio) < min_large_ratio:
+        failures.append(
+            f"large_shape_below_tbe_floor:{float(large_ratio):.3f}<{min_large_ratio:.2f}"
+        )
+    return failures
 
 
 def _measured_speedup(metrics: dict[str, Any]) -> float | None:
@@ -1483,12 +1626,31 @@ def report_eval_job(
         if status == "passed" and measurement_status == "measured"
         else None
     )
+    raw_weighted = metrics_data.get("weighted_proxy")
+    weighted_proxy = (
+        round(float(raw_weighted), 4)
+        if isinstance(raw_weighted, (int, float))
+        and not isinstance(raw_weighted, bool)
+        and math.isfinite(float(raw_weighted))
+        and float(raw_weighted) > 0
+        else local_proxy
+    )
     raw_pmu = metrics_data.get("pmu_summary")
     pmu_summary = (
         {key: value for key, value in raw_pmu.items() if not key.startswith("_")}
         if isinstance(raw_pmu, dict)
         else {}
     )
+    if weighted_proxy is not None:
+        pmu_summary.setdefault("weighted_proxy", weighted_proxy)
+    if isinstance(metrics_data.get("profile_version"), int):
+        pmu_summary.setdefault("profile_version", metrics_data["profile_version"])
+    if isinstance(metrics_data.get("measurement_protocol"), str):
+        pmu_summary.setdefault(
+            "measurement_protocol", metrics_data["measurement_protocol"][:16]
+        )
+    if isinstance(metrics_data.get("bucket_deltas"), dict):
+        pmu_summary.setdefault("bucket_deltas", metrics_data["bucket_deltas"])
 
     raw_reg = metrics_data.get("main_bucket_regression_pct", 0.0)
     invalid_regression = not (
@@ -1582,6 +1744,38 @@ def report_eval_job(
                 },
             )
         bucket.updated_at = now
+        _clear_resolved_harness_alerts(op_state, now)
+
+    if _is_parse_failure(status, step, metrics_data):
+        run.decision = "parse_error"
+        run.next_action = "retry_measurement"
+        run.fail_reason = str(metrics_data.get("error") or step or "PARSE_ERROR")[:500]
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name=run.author_name or "算力调度",
+            kind="eval.parse_error",
+            severity="warn",
+            summary=f"{run.op_slug} 评测输出解析失败（PARSE_ERROR），不计入策略淘汰",
+            payload={
+                "run_id": str(run.id),
+                "job_id": str(job.id),
+                "error_class": "PARSE_ERROR",
+            },
+        )
+        session.flush()
+        return finish(
+            {
+                "job_id": str(job.id),
+                "run_id": str(run.id),
+                "status": status,
+                "decision": run.decision,
+                "next_action": run.next_action,
+                "fail_reason": run.fail_reason,
+                "error_code": "PARSE_ERROR",
+            }
+        )
 
     if measurement_status in {"skipped", "inconclusive"} or (
         status == "passed" and measurement_status != "measured"
@@ -1730,6 +1924,20 @@ def report_eval_job(
 
     applied_rules = [str(r) for r in (run.applied_rule_ids_json or [])]
 
+    relaxed_allowed, verified_fast_lane, relaxed_reason = _check_relaxed_lane_eligible(
+        session, space_id, run, bucket
+    )
+    effective_proxy = weighted_proxy if weighted_proxy is not None else local_proxy
+    proxy_threshold = MIN_RELAXED_PROXY if relaxed_allowed else MIN_LOCAL_SPEEDUP_PROXY
+    dual_floor_failures = (
+        _evaluate_dual_floor(metrics_data, op_cfg)
+        if (
+            relaxed_allowed
+            and (effective_proxy is None or effective_proxy < MIN_LOCAL_SPEEDUP_PROXY)
+        )
+        else []
+    )
+
     if gate_failures:
         fail_reason = "; ".join(gate_failures)
         fail_reason_zh = "；".join(gate_failures_zh)
@@ -1768,49 +1976,135 @@ def report_eval_job(
                 "next_action": run.next_action,
             },
         )
-    elif local_proxy is not None and local_proxy >= MIN_LOCAL_SPEEDUP_PROXY:
-        run.decision = "queued_probe"
+    elif dual_floor_failures:
+        fail_reason = "; ".join(dual_floor_failures)
+        run.decision = "gate_failed"
+        run.fail_reason = fail_reason[:500]
         run.next_action = "continue"
-        run.fail_reason = ""
-        expected_gain = metrics_data.get("expected_gain")
-        probe_rows = judge_svc.enqueue_probe_submission(
-            session,
-            space_id,
-            run,
-            expected_gain=float(expected_gain)
-            if isinstance(expected_gain, (int, float))
-            and not isinstance(expected_gain, bool)
-            else None,
-        )
         emit_activity(
             session,
             space_id=space_id,
             op_slug=run.op_slug,
             actor_name=run.author_name or "算力调度",
-            kind="eval.passed",
-            severity="success",
-            summary=(
-                f"{run.op_slug} 本地评测通过（local_proxy={local_proxy:.4f}），"
-                f"已入队 {len(probe_rows)} 次探针提测"
-            ),
+            kind="eval.failed",
+            severity="warn",
+            summary=f"{run.op_slug} 放宽门禁未通过双底线校验（{fail_reason}）",
             payload={
                 "run_id": str(run.id),
                 "job_id": str(job.id),
-                "local_proxy": local_proxy,
-                "probe_attempts": len(probe_rows),
+                "fail_reason": fail_reason,
+                "next_action": run.next_action,
             },
         )
-        from app.platform import commander as commander_svc
+    elif effective_proxy is not None and effective_proxy >= proxy_threshold:
+        run.fail_reason = ""
+        run.next_action = "continue"
+        if verified_fast_lane:
+            # Round-2 fix LOW #10: only persist backfilled values onto run if fast-lane actually approves
+            from app.platform.models import ProbeRecord
 
-        commander_svc.auto_fulfill_directives(
-            session,
-            space_id,
-            op_slug=run.op_slug,
-            kinds={"REDIRECT"},
-            bucket_key=bucket.bucket_key if bucket is not None else None,
-            reason=f"候选评测通过并获正收益（local_proxy={local_proxy:.3f}）",
-            actor_name=run.author_name or "算力调度",
-        )
+            fp_row = None
+            pmu_link = (run.pmu_summary_json or {}).get("_probe_link")
+            pid_raw = pmu_link.get("probe_id") if isinstance(pmu_link, dict) else None
+            if pid_raw:
+                try:
+                    fp_row = session.get(ProbeRecord, UUID(str(pid_raw)))
+                except ValueError:
+                    fp_row = None
+            approved, _reasons = judge_svc.evaluate_auto_promote_main(
+                session, space_id, run
+            )
+            if approved and fp_row is not None and fp_row.status == "completed":
+                fp_meta = (
+                    fp_row.raw_metrics_json
+                    if isinstance(fp_row.raw_metrics_json, dict)
+                    else {}
+                )
+                if run.probe_median_score is None and fp_row.score is not None:
+                    run.probe_median_score = float(fp_row.score)
+                if run.hv is None and isinstance(fp_meta.get("hv"), (int, float)):
+                    run.hv = float(fp_meta["hv"])
+                if run.est_hid is None and fp_row.est_hid is not None:
+                    run.est_hid = float(fp_row.est_hid)
+            if approved:
+                from app.platform.models import JudgeSubmission
+
+                promote_sub = JudgeSubmission(
+                    space_id=space_id,
+                    op_slug=run.op_slug,
+                    run_id=run.id,
+                    action="promote_main",
+                    target_kind="main",
+                    snapshot_id=run.snapshot_id,
+                    queue_status="queued",
+                    attempt_no=1,
+                    total_attempts=1,
+                )
+                session.add(promote_sub)
+                run.decision = "queued_main"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=run.op_slug,
+                    actor_name=run.author_name or "算力调度",
+                    kind="judge.fast_lane_promote_queued",
+                    severity="success",
+                    summary=(
+                        f"{run.op_slug} 已证探针快车道直通主号晋升"
+                        f"（weighted_proxy={effective_proxy:.4f}，{relaxed_reason}）"
+                    ),
+                    payload={
+                        "run_id": str(run.id),
+                        "weighted_proxy": effective_proxy,
+                        "fast_lane": True,
+                    },
+                )
+            else:
+                verified_fast_lane = False
+        if not verified_fast_lane:
+            run.decision = "queued_probe"
+            expected_gain = metrics_data.get("expected_gain")
+            probe_rows = judge_svc.enqueue_probe_submission(
+                session,
+                space_id,
+                run,
+                expected_gain=float(expected_gain)
+                if isinstance(expected_gain, (int, float))
+                and not isinstance(expected_gain, bool)
+                else None,
+            )
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=run.op_slug,
+                actor_name=run.author_name or "算力调度",
+                kind="eval.passed",
+                severity="success",
+                summary=(
+                    f"{run.op_slug} 本地评测通过（weighted_proxy={effective_proxy:.4f}，"
+                    f"阈值={proxy_threshold:.2f}），已入队 {len(probe_rows)} 次探针提测"
+                ),
+                payload={
+                    "run_id": str(run.id),
+                    "job_id": str(job.id),
+                    "local_proxy": local_proxy,
+                    "weighted_proxy": weighted_proxy,
+                    "proxy_threshold": proxy_threshold,
+                    "relaxed_reason": relaxed_reason,
+                    "probe_attempts": len(probe_rows),
+                },
+            )
+            from app.platform import commander as commander_svc
+
+            commander_svc.auto_fulfill_directives(
+                session,
+                space_id,
+                op_slug=run.op_slug,
+                kinds={"REDIRECT"},
+                bucket_key=bucket.bucket_key if bucket is not None else None,
+                reason=f"候选评测通过并获正收益（proxy={effective_proxy:.3f}）",
+                actor_name=run.author_name or "算力调度",
+            )
     else:
         fail_reason = (
             "No valid measurement or significant local speedup "
