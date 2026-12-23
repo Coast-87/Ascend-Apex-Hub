@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_ATTEMPTS = 3
 CLAIM_LEASE_SECONDS = 15 * 60
-AUTO_DISPATCH_TASK_KINDS = frozenset({"REQUEST_PROBE"})
+AUTO_DISPATCH_TASK_KINDS = frozenset({"REQUEST_PROBE", "COLLECT_EVIDENCE"})
 
 
 def _persist_legacy_directive(
@@ -511,6 +511,8 @@ def _load_message_payload(
                 hi=600.0,
             ),
             "prompt_meta": prompt_meta,
+            "space_id": message.space_id,
+            "focus_op_slug": focus,
         }
 
 
@@ -822,17 +824,65 @@ def process_one_command_center_message(
         payload = _load_message_payload(engine, claimed_id, attempt_count)
         if payload is None:
             return True
-        raw, _reasoning, usage, error = commander._call_chat_completions(
-            endpoints=commander._candidate_api_urls(
-                payload["base_url"], "chat/completions"
-            ),
-            headers={
-                "Authorization": f"Bearer {payload['api_key']}",
-                "Content-Type": "application/json",
-            },
-            req_body=payload["body"],
-            timeout_s=payload["timeout_sec"],
+        endpoints = commander._candidate_api_urls(
+            payload["base_url"], "chat/completions"
         )
+        headers = {
+            "Authorization": f"Bearer {payload['api_key']}",
+            "Content-Type": "application/json",
+        }
+        tool_trace: list[dict[str, Any]] = []
+        focus_op = payload.get("focus_op_slug")
+        if focus_op:
+            from sqlalchemy import text as _sa_text
+
+            from app.platform.brain_tools import (
+                BRAIN_TOOL_SPECS,
+                fetch_brain_tool_metadata,
+                run_brain_tool_io,
+            )
+
+            space_id_val = payload["space_id"]
+
+            def _tool_exec(fn_name: str, fn_args: str) -> str:
+                try:
+                    parsed_args = json.loads(fn_args) if (fn_args or "").strip() else {}
+                except json.JSONDecodeError:
+                    return json.dumps(
+                        {"error": "工具参数不是合法 JSON"}, ensure_ascii=False
+                    )
+                if not isinstance(parsed_args, dict):
+                    return json.dumps(
+                        {"error": "工具参数必须是 JSON 对象"}, ensure_ascii=False
+                    )
+                with Session(engine) as tool_sess:
+                    tool_sess.execute(
+                        _sa_text("SELECT set_config('apex.space_id', :sid, true)"),
+                        {"sid": str(space_id_val)},
+                    )
+                    meta = fetch_brain_tool_metadata(
+                        tool_sess, space_id_val, focus_op, fn_name, parsed_args
+                    )
+                return run_brain_tool_io(
+                    meta, space_id_val, focus_op, fn_name, parsed_args
+                )
+
+            raw, _reasoning, usage, tool_trace, error = commander._run_brain_tool_loop(
+                endpoints=endpoints,
+                headers=headers,
+                base_req_body=payload["body"],
+                timeout_s=payload["timeout_sec"],
+                tool_executor=_tool_exec,
+                tools=BRAIN_TOOL_SPECS,
+                max_rounds=4,
+            )
+        else:
+            raw, _reasoning, usage, error = commander._call_chat_completions(
+                endpoints=endpoints,
+                headers=headers,
+                req_body=payload["body"],
+                timeout_s=payload["timeout_sec"],
+            )
         if error:
             raise ApiError(502, "COMMANDER_LLM_FAILED", error)
         parsed = commander._extract_json_object(raw)
@@ -841,7 +891,11 @@ def process_one_command_center_message(
             claimed_id,
             attempt_count,
             {"payload": parsed},
-            {**payload["prompt_meta"], "usage": usage or {}},
+            {
+                **payload["prompt_meta"],
+                "usage": usage or {},
+                "tool_trace": tool_trace,
+            },
         )
     except Exception as error:
         logger.exception("Command-center message processing failed: %s", claimed_id)

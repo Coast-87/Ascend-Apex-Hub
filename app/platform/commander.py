@@ -2100,6 +2100,48 @@ def check_handoff_required(
     return None
 
 
+def _hot_active_orders(
+    session: Session, space_id: UUID, op_slug: str, *, limit: int = 3
+) -> list[dict[str, Any]]:
+    """C6 Hot/Cold projection: expose at most Top-3 compact CommandCenterTask orders."""
+    try:
+        from app.platform.models import CommandCenterTask
+
+        rows = list(
+            session.scalars(
+                select(CommandCenterTask)
+                .where(
+                    CommandCenterTask.space_id == space_id,
+                    CommandCenterTask.op_slug == op_slug,
+                    CommandCenterTask.approval_status.in_(("approved", "not_required")),
+                    CommandCenterTask.status.in_(
+                        ("queued", "acknowledged", "running", "waiting_evidence")
+                    ),
+                )
+                .order_by(
+                    CommandCenterTask.priority.desc(),
+                    CommandCenterTask.created_at.asc(),
+                )
+                .limit(limit)
+            ).all()
+        )
+        return [
+            {
+                "order_id": str(row.id),
+                "task_kind": row.task_kind,
+                "title": (row.title or "")[:100],
+                "target_path": (row.target_path or "")[:140],
+                "mechanism_tags": list(row.mechanism_tags_json or [])[:6],
+                "abort_rule": (row.abort_rule or "")[:140],
+                "status": row.status,
+                "priority": int(row.priority or 50),
+            }
+            for row in rows
+        ]
+    except Exception:
+        return []
+
+
 def get_commander_block(
     session: Session, space_id: UUID, op_slug: str
 ) -> dict[str, Any]:
@@ -2181,6 +2223,7 @@ def get_commander_block(
         "hypotheses": list(raw_dos.get("hypotheses") or [])[:10],
         **({"score_tracking": score_tracking} if score_tracking else {}),
         **({"infra_alerts": active_infra_alerts} if active_infra_alerts else {}),
+        "active_orders": _hot_active_orders(session, space_id, op_slug, limit=3),
         "active_directives": [
             {
                 "id": d["id"],

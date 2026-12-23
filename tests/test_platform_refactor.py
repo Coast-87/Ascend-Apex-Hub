@@ -1820,6 +1820,8 @@ def test_remote_streamable_http_mcp_tools_and_resources(platform_hub) -> None:
         "wf_poll_run",
         "wf_report_calibration",
         "wf_release_task",
+        "wf_ack_order",
+        "wf_propose_kb",
     }
 
     # 4. resources/list -> apex://skill/core.md and apex://skill/overlay.md
@@ -1892,7 +1894,9 @@ def test_apex_edge_cli_and_worker_end_to_end(platform_hub, tmp_path) -> None:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="error", lifespan="off"
+    )
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()

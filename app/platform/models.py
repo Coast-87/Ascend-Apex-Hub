@@ -122,6 +122,7 @@ class OpSnapshot(Base):
         ForeignKey("users.id", ondelete="SET NULL")
     )
     is_golden: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    materialized_sha256: Mapped[str | None] = mapped_column(String(64))
     summary: Mapped[str] = mapped_column(String(500), server_default=text("''"))
     created_at: Mapped[datetime] = created_timestamp()
 
@@ -285,6 +286,7 @@ class ExperimentRun(Base):
     __tablename__ = "experiment_runs"
     __table_args__ = (
         Index("ix_experiment_runs_op_time", "space_id", "op_slug", "created_at"),
+        Index("ix_experiment_runs_command_task_id", "command_task_id"),
     )
 
     id: Mapped[UUID] = uuid_primary_key()
@@ -307,6 +309,12 @@ class ExperimentRun(Base):
     strategy_tag: Mapped[str] = mapped_column(String(80), server_default=text("''"))
     diff_patch: Mapped[str] = mapped_column(Text, server_default=text("''"))
     applied_rule_ids_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    command_task_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("command_center_tasks.id", ondelete="SET NULL")
+    )
+    mechanism_tags_json: Mapped[list[Any]] = mapped_column(
         JSONB, server_default=text("'[]'::jsonb")
     )
     local_proxy: Mapped[float | None] = mapped_column(Float)
@@ -570,6 +578,7 @@ class CommandCenterTask(Base):
     source_report_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("command_center_reports.id", ondelete="SET NULL")
     )
+    source_council_round_id: Mapped[UUID | None] = mapped_column()
     task_kind: Mapped[str] = mapped_column(String(40))
     title: Mapped[str] = mapped_column(String(200))
     goal: Mapped[str] = mapped_column(Text, server_default=text("''"))
@@ -1097,6 +1106,89 @@ class ProbeFact(Base):
     updated_at: Mapped[datetime] = _updated_timestamp()
 
 
+class KbCurationItem(Base):
+    """Structured KB curation proposal generated from runs, MCP feedback, or periodic scans."""
+
+    __tablename__ = "kb_curation_items"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["space_id", "team_id", "proposal_id"],
+            ["proposals.space_id", "proposals.team_id", "proposals.id"],
+            name="fk_kb_curation_items_proposal_scoped",
+        ),
+        CheckConstraint(
+            "curation_kind IN ("
+            "'STRUCTURIZE_DRAFT',"
+            "'GENERALIZE_CROSS_OP',"
+            "'MERGE_DUPLICATES',"
+            "'SPLIT_CONFLICT_SCOPE',"
+            "'DEPRECATE_STALE'"
+            ")",
+            name="ck_kb_curation_items_kind",
+        ),
+        CheckConstraint(
+            "source_kind IN ("
+            "'judge_promoted',"
+            "'judge_rejection',"
+            "'mcp_propose',"
+            "'periodic_scan'"
+            ")",
+            name="ck_kb_curation_items_source",
+        ),
+        CheckConstraint(
+            "confidence IN ('low','medium','high')",
+            name="ck_kb_curation_items_confidence",
+        ),
+        CheckConstraint(
+            "status IN ('pending_curate','ready_review','auto_submitted','approved','dismissed')",
+            name="ck_kb_curation_items_status",
+        ),
+        Index(
+            "ix_kb_curation_items_space_status_time",
+            "space_id",
+            "status",
+            "created_at",
+        ),
+        Index(
+            "ix_kb_curation_items_space_op_run",
+            "space_id",
+            "op_slug",
+            "source_run_id",
+        ),
+        Index("ix_kb_curation_items_space_dedupe", "space_id", "dedupe_key"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    team_id: Mapped[UUID | None] = mapped_column()
+    op_slug: Mapped[str] = mapped_column(String(80), server_default=text("''"))
+    curation_kind: Mapped[str] = mapped_column(String(40))
+    source_kind: Mapped[str] = mapped_column(String(40))
+    source_run_id: Mapped[UUID | None] = mapped_column()
+    source_probe_id: Mapped[UUID | None] = mapped_column()
+    title: Mapped[str] = mapped_column(String(200))
+    draft_payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    evidence_payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
+    target_entry_ids_json: Mapped[list[Any]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
+    confidence: Mapped[str] = mapped_column(String(16), server_default=text("'medium'"))
+    status: Mapped[str] = mapped_column(
+        String(24), server_default=text("'pending_curate'")
+    )
+    proposal_id: Mapped[UUID | None] = mapped_column()
+    dedupe_key: Mapped[str] = mapped_column(String(64), server_default=text("''"))
+    review_note: Mapped[str] = mapped_column(String(500), server_default=text("''"))
+    created_by: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    reviewed_by: Mapped[str] = mapped_column(String(120), server_default=text("''"))
+    created_at: Mapped[datetime] = created_timestamp()
+    updated_at: Mapped[datetime] = _updated_timestamp()
+
+
 __all__ = [
     "ActivityEvent",
     "Base",
@@ -1113,6 +1205,7 @@ __all__ = [
     "ExperimentRun",
     "JudgeSubmission",
     "JudgeSubmitter",
+    "KbCurationItem",
     "LlmProvider",
     "NpuNode",
     "OpBucket",

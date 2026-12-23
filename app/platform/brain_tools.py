@@ -13,7 +13,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.platform.models import OpSnapshot, ProbeRecord
+from app.platform.models import ExperimentRun, OpSnapshot, ProbeRecord
 from app.platform.snapshots import SnapshotStore
 
 MAX_TOOL_OUTPUT_CHARS = 10_000
@@ -116,7 +116,68 @@ BRAIN_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_kb",
+            "description": "检索当前空间最新已发布 Layer 1 知识库正文（含适用/禁用边界、code_fingerprint、证据等级与硬禁标记）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "检索关键词（算子名、瓶颈名、机制或错误码）。",
+                    },
+                    "archetype": {
+                        "type": "string",
+                        "description": "可选算子画像（如 TINY_BOUND/MEMORY_BOUND/COMPUTE_BOUND）。",
+                    },
+                    "dominant_pipe": {
+                        "type": "string",
+                        "description": "可选主导流水线（vec/mte2/mte3/scalar/mac）。",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数（1-12，默认 6）。",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_run_telemetry",
+            "description": "查看当前算子最近或指定 ExperimentRun 的四组 PMU 摘要、硬门禁结果、local_proxy 与线上 score/hv 偏差及精炼报错。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "run_id": {
+                        "type": "string",
+                        "description": "可选指定实验 run_id（UUID）。",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数（1-10，默认 5）。",
+                    },
+                },
+            },
+        },
+    },
 ]
+
+
+def get_brain_tool_specs(
+    allowed_names: set[str] | frozenset[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return all or a role-scoped subset of read-only brain tool specifications."""
+    if not allowed_names:
+        return list(BRAIN_TOOL_SPECS)
+    return [
+        spec
+        for spec in BRAIN_TOOL_SPECS
+        if spec.get("function", {}).get("name") in allowed_names
+    ]
 
 
 def is_xray_probe(probe_kind: str | None, target_signature: str | None) -> bool:
@@ -151,7 +212,7 @@ def _clamp_json(payload: dict[str, Any], max_chars: int = MAX_TOOL_OUTPUT_CHARS)
             raw = json.dumps(slim, ensure_ascii=False, allow_nan=False)
             if len(raw) <= max_chars:
                 return raw
-    for k in ("files", "probes", "snapshots", "hit_lines"):
+    for k in ("files", "probes", "snapshots", "hit_lines", "items", "runs"):
         if k in slim and isinstance(slim[k], list):
             while (
                 slim[k]
@@ -606,6 +667,117 @@ def _handle_query_probes(
     }
 
 
+def _handle_query_kb(
+    session: Session, space_id: UUID, op_slug: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    from app.publisher.schemas import SearchContext, SearchRequest
+    from app.publisher.search import rank_entries
+    from app.publisher.service import get_head, load_snapshot
+
+    head = get_head(session, space_id)
+    if head.head_seq <= 0:
+        return {"release": 0, "items": [], "message": "尚无已发布 Layer 1 知识版本"}
+    entries = load_snapshot(session, space_id, release_seq=head.head_seq)
+    if not entries:
+        return {"release": head.head_seq, "items": []}
+    raw_lim = _safe_int_arg(args.get("limit"))
+    limit = max(1, min(12, raw_lim if raw_lim is not None else 6))
+    parts = [
+        str(args.get("query") or "").strip(),
+        str(args.get("archetype") or "").strip().replace("_", " "),
+        str(args.get("dominant_pipe") or "").strip(),
+    ]
+    q_text = " ".join(p for p in parts if p).strip() or op_slug
+    res = rank_entries(
+        entries,
+        SearchRequest(
+            release=head.head_seq,
+            query=q_text[:300],
+            context=SearchContext(soc="Ascend910B", arch="dav_c220"),
+            limit=limit,
+        ),
+    )
+    items: list[dict[str, Any]] = []
+    for hit in res.items:
+        p = hit.entry.payload if isinstance(hit.entry.payload, dict) else {}
+        claim = p.get("claim") if isinstance(p.get("claim"), dict) else {}
+        items.append(
+            {
+                "entry_id": str(hit.entry.entry_id),
+                "grade": hit.entry.grade,
+                "enforcement": hit.entry.enforcement,
+                "scope_match": hit.scope_match,
+                "category": p.get("category"),
+                "statement": str(claim.get("statement") or "")[:240],
+                "when_to_apply": str(p.get("when_to_apply") or p.get("boundary") or "")[
+                    :180
+                ],
+                "when_not_to_apply": str(p.get("when_not_to_apply") or "")[:180],
+                "has_fingerprint": bool(p.get("code_fingerprint")),
+            }
+        )
+    return {"release": head.head_seq, "count": len(items), "items": items}
+
+
+def _handle_inspect_run_telemetry(
+    session: Session, space_id: UUID, op_slug: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    raw_run_id = str(args.get("run_id") or "").strip()
+    raw_lim = _safe_int_arg(args.get("limit"))
+    limit = max(1, min(10, raw_lim if raw_lim is not None else 5))
+    stmt = select(ExperimentRun).where(
+        ExperimentRun.space_id == space_id,
+        ExperimentRun.op_slug == op_slug,
+    )
+    if raw_run_id:
+        try:
+            stmt = stmt.where(ExperimentRun.id == UUID(raw_run_id))
+        except ValueError:
+            return {"error": "run_id 不是合法 UUID"}
+    rows = list(
+        session.scalars(
+            stmt.order_by(ExperimentRun.created_at.desc()).limit(limit)
+        ).all()
+    )
+    runs_out: list[dict[str, Any]] = []
+    for r in rows:
+        pmu = (
+            {
+                k: v
+                for k, v in (r.pmu_summary_json or {}).items()
+                if not str(k).startswith("_")
+            }
+            if isinstance(r.pmu_summary_json, dict)
+            else {}
+        )
+        runs_out.append(
+            {
+                "run_id": str(r.id),
+                "base_rev": r.base_rev,
+                "level": r.level,
+                "strategy_tag": r.strategy_tag,
+                "mechanism_tags": list(getattr(r, "mechanism_tags_json", None) or [])[
+                    :8
+                ],
+                "hypothesis": (r.hypothesis or "")[:180],
+                "local_proxy": r.local_proxy,
+                "probe_median_score": r.probe_median_score,
+                "est_hid": r.est_hid,
+                "hv": r.hv,
+                "guard_passed": r.guard_passed,
+                "accuracy_passed": r.accuracy_passed,
+                "sanitizer_passed": r.sanitizer_passed,
+                "decision": r.decision,
+                "next_action": r.next_action,
+                "is_counterexample": bool(r.is_counterexample),
+                "fail_reason": (r.fail_reason or "")[:200],
+                "pmu_summary": pmu,
+                "at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
+    return {"op_slug": op_slug, "count": len(runs_out), "runs": runs_out}
+
+
 def fetch_brain_tool_metadata(
     session: Session,
     space_id: UUID,
@@ -666,6 +838,12 @@ def fetch_brain_tool_metadata(
         }
     if tool_name == "query_probe_table":
         return {"result": _handle_query_probes(session, space_id, op_slug, args)}
+    if tool_name == "query_kb":
+        return {"result": _handle_query_kb(session, space_id, op_slug, args)}
+    if tool_name == "inspect_run_telemetry":
+        return {
+            "result": _handle_inspect_run_telemetry(session, space_id, op_slug, args)
+        }
     return {"error": f"未知或未授权的只读工具: {tool_name}"}
 
 

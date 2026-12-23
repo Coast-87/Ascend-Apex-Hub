@@ -23,6 +23,7 @@ from app.platform.command_center.supervisor import probe_agent_id
 from app.platform.models import (
     CommandCenterTask,
     CommanderDirective,
+    ExperimentRun,
     OpState,
     ProbeFact,
     ProbeRecord,
@@ -548,10 +549,145 @@ def distill_probe_report(
     return report
 
 
+_RUN_VERIFIED_DECISIONS = frozenset({"promoted", "promoted_main"})
+_RUN_FAILED_DECISIONS = frozenset(
+    {
+        "gate_failed",
+        "probe_rejected",
+        "rolled_back",
+        "main_no_gain",
+        "no_gain",
+        "canceled",
+    }
+)
+_RUN_TERMINAL_DECISIONS = _RUN_VERIFIED_DECISIONS | _RUN_FAILED_DECISIONS
+
+
+def close_linked_command_task(
+    session: Session,
+    space_id: UUID,
+    run: ExperimentRun,
+    *,
+    actor_id: str = "dispatcher",
+) -> bool:
+    """Close a CommandCenterTask strictly bound to ``run.command_task_id`` + ``run.id``."""
+    task_id = getattr(run, "command_task_id", None)
+    if task_id is None or run.decision not in _RUN_TERMINAL_DECISIONS:
+        return False
+    task = session.scalar(
+        select(CommandCenterTask)
+        .where(
+            CommandCenterTask.space_id == space_id,
+            CommandCenterTask.id == task_id,
+            CommandCenterTask.op_slug == run.op_slug,
+            CommandCenterTask.status.in_(
+                ("queued", "acknowledged", "running", "waiting_evidence")
+            ),
+        )
+        .with_for_update(skip_locked=True)
+    )
+    if task is None:
+        return False
+    agent = task.target_agent_id or run.agent_id or actor_id
+    if task.status == "queued":
+        cc.ack_task(session, space_id, task.id, agent_id=agent, op_slug=task.op_slug)
+    passed = run.decision in _RUN_VERIFIED_DECISIONS
+    summary = (
+        f"单变量实验 run={str(run.id)[:8]} 已晋升（score={run.probe_median_score or 'N/A'}）"
+        if passed
+        else f"单变量实验 run={str(run.id)[:8]} 结束（{run.decision}）：{(run.fail_reason or '')[:160]}"
+    )
+    cc.report_task_result(
+        session,
+        space_id,
+        task.id,
+        result={"run_id": str(run.id), "decision": run.decision},
+        status="waiting_evidence" if passed else "failed",
+        agent_id=agent,
+        op_slug=task.op_slug,
+        summary=summary,
+        evidence_refs=[str(run.id)],
+        failure_reason="" if passed else summary,
+    )
+    if passed:
+        cc.verify_task(
+            session,
+            space_id,
+            task.id,
+            passed=True,
+            actor_id=actor_id,
+            op_slug=task.op_slug,
+            summary=summary,
+            evidence_refs=[str(run.id)],
+        )
+    return True
+
+
+def _reconcile_one_order_task(session: Session) -> bool:
+    runs = session.scalars(
+        select(ExperimentRun)
+        .join(
+            CommandCenterTask,
+            CommandCenterTask.id == ExperimentRun.command_task_id,
+        )
+        .where(
+            CommandCenterTask.space_id == ExperimentRun.space_id,
+            CommandCenterTask.op_slug == ExperimentRun.op_slug,
+            CommandCenterTask.approval_status.in_(("approved", "not_required")),
+            CommandCenterTask.status.in_(
+                ("queued", "acknowledged", "running", "waiting_evidence")
+            ),
+            ExperimentRun.decision.in_(tuple(_RUN_TERMINAL_DECISIONS)),
+        )
+        .order_by(CommandCenterTask.updated_at.asc(), ExperimentRun.updated_at.asc())
+        .with_for_update(of=CommandCenterTask, skip_locked=True)
+        .limit(10)
+    ).all()
+    for run in runs:
+        try:
+            with session.begin_nested():
+                if close_linked_command_task(session, run.space_id, run):
+                    return True
+        except Exception as exc:
+            logger.exception(
+                "Order reconciliation failed for run %s (task %s)",
+                run.id,
+                getattr(run, "command_task_id", None),
+            )
+            # Push poison-pill row to the back of the queue and block after 5 failed attempts
+            try:
+                with session.begin_nested():
+                    task = session.get(CommandCenterTask, run.command_task_id)
+                    if task is not None:
+                        res_meta = dict(task.result_json or {})
+                        attempts = int(res_meta.get("reconcile_attempts") or 0) + 1
+                        res_meta["reconcile_attempts"] = attempts
+                        res_meta["reconcile_last_error"] = str(exc)[:240]
+                        res_meta["reconcile_failed_at"] = cc._now().isoformat()
+                        task.result_json = res_meta
+                        task.updated_at = cc._now()
+                        if attempts >= 5:
+                            cc._transition_task(
+                                session,
+                                task,
+                                "blocked",
+                                actor_id="dispatcher",
+                                reason=f"工单核销连续失败 {attempts} 次：{str(exc)[:180]}",
+                            )
+            except Exception:
+                logger.exception(
+                    "Failed to record reconciliation backoff for task %s",
+                    getattr(run, "command_task_id", None),
+                )
+    return False
+
+
 def dispatch_one_command_center_task(engine, *, task_id: UUID | None = None) -> bool:
     """Claim and dispatch one queued task. Return False when no task is ready."""
     with Session(engine) as session, session.begin():
-        if task_id is None and _reconcile_one_probe_task(session):
+        if task_id is None and (
+            _reconcile_one_probe_task(session) or _reconcile_one_order_task(session)
+        ):
             return True
         task = _claim_next_task(session, task_id=task_id)
         if task is None:
@@ -669,6 +805,7 @@ def dispatch_one_command_center_task(engine, *, task_id: UUID | None = None) -> 
 __all__ = [
     "build_probe_request",
     "classify_task_kind",
+    "close_linked_command_task",
     "distill_probe_report",
     "close_linked_probe_tasks",
     "dispatch_one_command_center_task",
