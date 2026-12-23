@@ -13,7 +13,7 @@ import {
 import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js';
 import { initCompute, loadComputeView } from './compute.js';
 import { initHome, loadHomeView } from './home.js';
-import { initKb, loadKbView } from './kb.js';
+import { initKb, loadKbView } from './kb.js?v=5';
 import { initModals } from './modals.js';
 import { initSettings, loadSettingsView } from './settings.js';
 

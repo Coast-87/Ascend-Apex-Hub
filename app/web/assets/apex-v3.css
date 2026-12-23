@@ -524,6 +524,8 @@ html[data-theme="dark"] aside.sidebar {
   padding: 4px 10px;
   border-radius: 8px;
   background: color-mix(in srgb, currentColor 10%, transparent);
+  flex: none;
+  white-space: nowrap;
 }
 
 .c-blue { color: var(--blue); }
@@ -579,6 +581,9 @@ html[data-theme="dark"] aside.sidebar {
   font-size: 18px;
   font-weight: 630;
   letter-spacing: -0.4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.38;
 }
 
 .scroll {
@@ -623,7 +628,7 @@ html[data-theme="dark"] aside.sidebar {
 
 .two-col {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 12px;
 }
 
@@ -1406,11 +1411,47 @@ html[data-theme="dark"] aside.sidebar {
 
 .kb-item {
   width: 100%;
-  padding: 16px 18px;
+  min-width: 0;
+  padding: 15px 18px;
   border-bottom: 1px solid var(--line);
   text-align: left;
   display: grid;
-  gap: 7px;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+  align-content: start;
+  gap: 8px;
+  white-space: normal;
+  overflow: hidden;
+}
+
+.kb-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.kb-item-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.kb-item-title {
+  font-size: 14.5px;
+  font-weight: 580;
+  line-height: 1.48;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .kb-item:hover {
@@ -1426,6 +1467,51 @@ html[data-theme="dark"] aside.sidebar {
   display: flex;
   flex-direction: column;
   gap: 18px;
+}
+
+.kb-detail > * {
+  flex-shrink: 0;
+}
+
+.kb-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+}
+
+.kb-section-lbl {
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--secondary);
+}
+
+.kb-prose {
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: var(--base);
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.kb-prose.md-rich {
+  white-space: normal;
+}
+
+.kb-stat-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.kb-id-line {
+  font-size: 12.5px;
+  color: var(--secondary);
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 
 .code-snippet {
@@ -1568,6 +1654,7 @@ html[data-theme="dark"] aside.sidebar {
   background: var(--base);
   display: grid;
   gap: 6px;
+  min-width: 0;
 }
 
 .soft-box.row-between {
@@ -1585,6 +1672,9 @@ html[data-theme="dark"] aside.sidebar {
 .soft-box b {
   font-size: 15px;
   font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .toggle-box {
@@ -1792,6 +1882,7 @@ html[data-theme="dark"] aside.sidebar {
   .kb-grid,
   .compute-top,
   .settings-grid,
+  .kb-stat-row,
   .two-col {
     grid-template-columns: 1fr;
   }
