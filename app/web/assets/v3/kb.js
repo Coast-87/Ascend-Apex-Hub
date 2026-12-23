@@ -88,12 +88,41 @@ function categoryLabel(category) {
   return raw;
 }
 
+function formatConstraint(val) {
+  if (val === null || val === undefined) return '';
+  if (typeof val === 'string' || typeof val === 'number') return String(val).trim();
+  if (Array.isArray(val)) return val.map(formatConstraint).filter(Boolean).join('/');
+  if (typeof val === 'object') {
+    if (val.exact !== undefined && val.exact !== null) return formatConstraint(val.exact);
+    if (Array.isArray(val.in)) return val.in.map(formatConstraint).filter(Boolean).join('/');
+    const bounds = [];
+    if (val.min !== undefined && val.min !== null) bounds.push(`>=${formatConstraint(val.min)}`);
+    if (val.gte !== undefined && val.gte !== null) bounds.push(`>=${formatConstraint(val.gte)}`);
+    if (val.gt !== undefined && val.gt !== null) bounds.push(`>${formatConstraint(val.gt)}`);
+    if (val.max !== undefined && val.max !== null) bounds.push(`<=${formatConstraint(val.max)}`);
+    if (val.lte !== undefined && val.lte !== null) bounds.push(`<=${formatConstraint(val.lte)}`);
+    if (val.lt !== undefined && val.lt !== null) bounds.push(`<${formatConstraint(val.lt)}`);
+    if (bounds.length) return bounds.join(' ');
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return '';
+    }
+  }
+  return String(val);
+}
+
 function formatKbScope(scope) {
   if (!scope || typeof scope !== 'object') return '910B / CANN 9.1.0';
   const parts = [];
-  if (scope.op_slug) parts.push(scope.op_slug);
-  if (scope.family) parts.push(scope.family);
-  const hw = [scope.soc, scope.arch, scope.cann ? `CANN ${scope.cann}` : ''].filter(Boolean);
+  const opVal = formatConstraint(scope.op_slug || scope.operator);
+  if (opVal) parts.push(opVal);
+  const famVal = formatConstraint(scope.family);
+  if (famVal) parts.push(famVal);
+  const socVal = formatConstraint(scope.soc);
+  const archVal = formatConstraint(scope.arch);
+  const cannVal = formatConstraint(scope.cann);
+  const hw = [socVal, archVal, cannVal ? `CANN ${cannVal}` : ''].filter(Boolean);
   if (hw.length) parts.push(hw.join(' / '));
   return parts.join(' · ') || '全空间通用';
 }
@@ -114,8 +143,20 @@ function extractEntryTitle(entry) {
 }
 
 function formatRuleScope(scope) {
-  const ops = Array.isArray(scope?.op_slugs) ? scope.op_slugs.filter(Boolean) : [];
-  return ops.length ? ops.join('、') : '全空间通用';
+  if (!scope || typeof scope !== 'object') return '全空间通用';
+  const collected = [];
+  const pushItem = (v) => {
+    if (Array.isArray(v)) {
+      for (const x of v) pushItem(x);
+      return;
+    }
+    const text = formatConstraint(v);
+    if (text && !collected.includes(text)) collected.push(text);
+  };
+  pushItem(scope.op_slugs);
+  pushItem(scope.op_slug);
+  pushItem(scope.operator);
+  return collected.length ? collected.join('、') : '全空间通用';
 }
 
 function collectStageRows(stage) {
@@ -536,6 +577,24 @@ function renderKbList() {
   renderDetail(selected);
 }
 
+async function fetchAllPublishedKbEntries() {
+  const pageSize = 1000;
+  let offset = 0;
+  let releaseSeq = 0;
+  let total = 0;
+  const all = [];
+  for (let page = 0; page < 10; page += 1) {
+    const res = await apiGetOptional(`/api/v1/kb/entries?offset=${offset}&limit=${pageSize}`);
+    if (!res || !Array.isArray(res.items)) break;
+    releaseSeq = Number(res.release_seq || releaseSeq);
+    total = Number(res.total ?? all.length + res.items.length);
+    all.push(...res.items);
+    if (!res.has_more || res.items.length === 0) break;
+    offset += res.items.length;
+  }
+  return { releaseSeq, total: Math.max(total, all.length), items: all };
+}
+
 export async function loadKbView() {
   byId('btn-kb-scan').hidden = !state.isCaptain;
   byId('btn-kb-evolve').hidden = !state.isCaptain;
@@ -544,12 +603,13 @@ export async function loadKbView() {
   const [cur, skills, kbRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
-    apiGetOptional('/api/v1/kb/entries?limit=500'),
+    fetchAllPublishedKbEntries(),
   ]);
   state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
   state.kbCache.skills = skills || {};
-  state.kbCache.entries = Array.isArray(kbRes?.items) ? kbRes.items : [];
-  state.kbCache.releaseSeq = Number(kbRes?.release_seq || 0);
+  state.kbCache.entries = kbRes.items;
+  state.kbCache.entriesTotal = kbRes.total;
+  state.kbCache.releaseSeq = kbRes.releaseSeq;
 
   const pendingCur = state.kbCache.curation.filter((c) => PENDING_CURATION_STATUSES.has(c.status)).length;
   const pendingSkill = (Array.isArray(skills?.rules) ? skills.rules : []).filter((r) =>

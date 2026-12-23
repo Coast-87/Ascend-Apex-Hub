@@ -1846,7 +1846,8 @@ _KB_ENFORCEMENT_ORDER = {
 def list_published_kb_entries(
     session: Database,
     principal: Reader,
-    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=1000),
 ):
     from app.publisher.service import get_head, load_snapshot
 
@@ -1857,6 +1858,9 @@ def list_published_kb_entries(
                 "release_seq": 0,
                 "invalidation_epoch": head.invalidation_epoch,
                 "total": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
                 "items": [],
             }
         entries = load_snapshot(session, principal.space_id, release_seq=head.head_seq)
@@ -1886,11 +1890,15 @@ def list_published_kb_entries(
             )
 
         serialized.sort(key=_sort_key)
+        page = serialized[offset : offset + limit]
         return {
             "release_seq": int(head.head_seq),
             "invalidation_epoch": int(head.invalidation_epoch),
             "total": len(serialized),
-            "items": serialized[:limit],
+            "offset": offset,
+            "limit": limit,
+            "has_more": (offset + len(page)) < len(serialized),
+            "items": page,
         }
 
     return _call_service(session, _load)

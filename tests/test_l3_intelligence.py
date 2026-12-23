@@ -170,12 +170,15 @@ def test_list_published_kb_entries_ordering_and_empty(monkeypatch) -> None:
         lambda _s, _sid: SimpleNamespace(head_seq=0, invalidation_epoch=2),
     )
     empty = platform_routes.list_published_kb_entries(
-        session=fake_session, principal=principal, limit=50
+        session=fake_session, principal=principal, offset=0, limit=50
     )
     assert empty == {
         "release_seq": 0,
         "invalidation_epoch": 2,
         "total": 0,
+        "offset": 0,
+        "limit": 50,
+        "has_more": False,
         "items": [],
     }
 
@@ -214,10 +217,11 @@ def test_list_published_kb_entries_ordering_and_empty(monkeypatch) -> None:
         lambda _s, _sid, *, release_seq: [e_adv, e_non_dict_claim, e_ban],
     )
     res = platform_routes.list_published_kb_entries(
-        session=fake_session, principal=principal, limit=50
+        session=fake_session, principal=principal, offset=0, limit=50
     )
     assert res["release_seq"] == 6
     assert res["total"] == 3
+    assert res["has_more"] is False
     assert [x["enforcement"] for x in res["items"]] == [
         "hard_ban",
         "conditional_warn",
@@ -225,11 +229,21 @@ def test_list_published_kb_entries_ordering_and_empty(monkeypatch) -> None:
     ]
     assert res["items"][0]["evidence_count"] == 2
     capped = platform_routes.list_published_kb_entries(
-        session=fake_session, principal=principal, limit=1
+        session=fake_session, principal=principal, offset=0, limit=1
     )
     assert capped["total"] == 3
+    assert capped["has_more"] is True
     assert len(capped["items"]) == 1
     assert capped["items"][0]["enforcement"] == "hard_ban"
+    page2 = platform_routes.list_published_kb_entries(
+        session=fake_session, principal=principal, offset=1, limit=2
+    )
+    assert page2["total"] == 3
+    assert page2["has_more"] is False
+    assert [x["enforcement"] for x in page2["items"]] == [
+        "conditional_warn",
+        "advice",
+    ]
 
 
 def test_brain_tools_role_subsets_and_new_specs() -> None:
