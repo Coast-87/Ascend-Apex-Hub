@@ -19,6 +19,13 @@ const PENDING_CURATION_STATUSES = new Set([
   'auto_submitted',
 ]);
 
+const STAGE_LABELS = {
+  pending: '待审',
+  canary: '灰度',
+  active: '生效',
+  audit: '审计',
+};
+
 function kindLabel(kind) {
   const map = {
     GENERALIZE_CROSS_OP: '跨算子泛化',
@@ -30,14 +37,39 @@ function kindLabel(kind) {
   return map[kind] || kind || '规则提案';
 }
 
-function collectItems() {
-  const q = (state.kbQuery || '').trim().toLowerCase();
+function ruleStateMeta(stateName) {
+  const key = String(stateName || '').toUpperCase();
+  const map = {
+    AUTO_REJECTED: { label: '自动驳回', cls: 'c-red' },
+    DEMOTED: { label: '已降级', cls: 'c-orange' },
+    REVOKED: { label: '已撤销', cls: 'c-muted' },
+    CANARY: { label: '灰度验证', cls: 'c-purple' },
+    ACTIVE: { label: '生效中', cls: 'c-green' },
+    NEEDS_REVIEW: { label: '待审提案', cls: 'c-blue' },
+    CANDIDATE: { label: '候选提案', cls: 'c-blue' },
+  };
+  return map[key] || { label: stateName || '规则', cls: 'c-purple' };
+}
+
+function actionText(action) {
+  const key = String(action || '').toUpperCase();
+  if (key === 'DO') return '建议采用 (DO)';
+  if (key === 'AVOID') return '建议规避 (AVOID)';
+  return action || '通用策略';
+}
+
+function formatRuleScope(scope) {
+  const ops = Array.isArray(scope?.op_slugs) ? scope.op_slugs.filter(Boolean) : [];
+  return ops.length ? ops.join('、') : '全空间通用';
+}
+
+function collectStageRows(stage) {
   const skills = state.kbCache.skills || {};
   const rules = Array.isArray(skills.rules) ? skills.rules : [];
   const curation = Array.isArray(state.kbCache.curation) ? state.kbCache.curation : [];
-  let rows = [];
+  const rows = [];
 
-  if (state.kbStage === 'pending') {
+  if (stage === 'pending') {
     for (const c of curation) {
       if (!PENDING_CURATION_STATUSES.has(c.status)) continue;
       rows.push({
@@ -45,26 +77,29 @@ function collectItems() {
         source: 'curator',
         id: c.id,
         kind: kindLabel(c.curation_kind),
+        tagCls: 'c-blue',
         title: c.title || c.draft_payload?.statement || '策划提案',
-        op: c.op_slug || '全空间',
+        op: c.op_slug || '全空间通用',
         status: c.status,
         raw: c,
       });
     }
     for (const r of rules) {
       if (!['NEEDS_REVIEW', 'CANDIDATE'].includes(String(r.state || '').toUpperCase())) continue;
+      const sm = ruleStateMeta(r.state);
       rows.push({
         key: `skill:${r.rule_id}`,
         source: 'skill_review',
         id: r.rule_id,
-        kind: 'AI Skill 提案',
-        title: r.trigger_text || r.rule_id || '待审规则',
-        op: r.rule_id || '',
+        kind: sm.label,
+        tagCls: sm.cls,
+        title: r.trigger_text || r.rule_text || r.rule_id || '待审规则',
+        op: formatRuleScope(r.scope),
         status: 'pending',
         raw: r,
       });
     }
-  } else if (state.kbStage === 'canary') {
+  } else if (stage === 'canary') {
     for (const r of rules) {
       if (String(r.state || '').toUpperCase() !== 'CANARY') continue;
       rows.push({
@@ -72,13 +107,14 @@ function collectItems() {
         source: 'rule',
         id: r.rule_id,
         kind: '灰度验证',
-        title: r.trigger_text || r.rule_id,
-        op: r.action || 'CANARY',
+        tagCls: 'c-purple',
+        title: r.trigger_text || r.rule_text || r.rule_id || '灰度规则',
+        op: formatRuleScope(r.scope),
         status: 'canary',
         raw: r,
       });
     }
-  } else if (state.kbStage === 'active') {
+  } else if (stage === 'active') {
     for (const r of rules) {
       if (String(r.state || '').toUpperCase() !== 'ACTIVE') continue;
       const total = Number(r.win_count || 0) + Number(r.fail_count || 0);
@@ -87,9 +123,10 @@ function collectItems() {
         key: `act:${r.rule_id}`,
         source: 'rule',
         id: r.rule_id,
-        kind: r.action || '生效规则',
-        title: r.trigger_text || r.rule_id,
-        op: total > 0 ? `胜率 ${wr}%` : '生效中',
+        kind: String(r.action || '').toUpperCase() === 'AVOID' ? '规避规则' : '生效规则',
+        tagCls: 'c-green',
+        title: r.trigger_text || r.rule_text || r.rule_id || '生效规则',
+        op: total > 0 ? `胜率 ${wr}%` : formatRuleScope(r.scope),
         status: 'active',
         raw: r,
       });
@@ -99,13 +136,15 @@ function collectItems() {
       if (!['DEMOTED', 'AUTO_REJECTED', 'REVOKED'].includes(String(r.state || '').toUpperCase())) {
         continue;
       }
+      const sm = ruleStateMeta(r.state);
       rows.push({
         key: `aud:${r.rule_id}`,
         source: 'audit',
         id: r.rule_id,
-        kind: r.state || '已降级',
-        title: r.trigger_text || r.rule_id,
-        op: r.rule_id || '',
+        kind: sm.label,
+        tagCls: sm.cls,
+        title: r.trigger_text || r.rule_text || r.rule_id || '审计记录',
+        op: r.action ? `${String(r.action).toUpperCase()} · ${formatRuleScope(r.scope)}` : formatRuleScope(r.scope),
         status: 'audit',
         raw: r,
       });
@@ -113,23 +152,45 @@ function collectItems() {
     for (const job of skills.pending_ab_jobs || []) {
       rows.push({
         key: `ab:${job.id}`,
-        source: 'audit',
+        source: 'ab_job',
         id: job.id,
         kind: 'A/B 冲突仲裁',
+        tagCls: 'c-purple',
         title: `评测任务 #${String(job.id || '').slice(0, 6)} (${job.status || 'queued'})`,
-        op: job.step || '',
+        op: job.step || '排队中',
         status: 'audit',
         raw: job,
       });
     }
   }
+  return rows;
+}
 
+function syncStageCounts() {
+  document.querySelectorAll('#kb-stage-seg button').forEach((b) => {
+    const stage = b.dataset.stage;
+    const base = STAGE_LABELS[stage] || stage;
+    const n = collectStageRows(stage).length;
+    b.textContent = n > 0 ? `${base} ${n}` : base;
+  });
+}
+
+function collectItems() {
+  const q = (state.kbQuery || '').trim().toLowerCase();
+  let rows = collectStageRows(state.kbStage);
   if (q) {
     rows = rows.filter((item) =>
       `${item.title} ${item.op} ${item.kind} ${JSON.stringify(item.raw)}`.toLowerCase().includes(q),
     );
   }
   return rows;
+}
+
+function buildSection(label, content, isCode = false) {
+  const sec = el('div', 'kb-section');
+  sec.appendChild(el('div', 'kb-section-lbl', label));
+  sec.appendChild(el(isCode ? 'pre' : 'div', isCode ? 'code-snippet' : 'kb-prose', content));
+  return sec;
 }
 
 function renderDetail(item) {
@@ -147,6 +208,7 @@ function renderDetail(item) {
 
   titleEl.textContent = item.title;
   kindEl.textContent = item.kind;
+  kindEl.className = `tag ${item.tagCls || 'c-purple'}`;
   kindEl.hidden = false;
 
   const raw = item.raw || {};
@@ -241,29 +303,65 @@ function renderDetail(item) {
     return;
   }
 
-  // Active / Canary / Audit detail
+  if (item.source === 'ab_job') {
+    const grid = el('div', 'two-col');
+    const m1 = el('div', 'soft-box');
+    m1.appendChild(el('span', 'lbl', '任务状态'));
+    m1.appendChild(el('b', 'mono', raw.status || 'queued'));
+    const m2 = el('div', 'soft-box');
+    m2.appendChild(el('span', 'lbl', '当前阶段'));
+    m2.appendChild(el('b', '', raw.step || 'A/B 仲裁'));
+    grid.appendChild(m1);
+    grid.appendChild(m2);
+    body.appendChild(grid);
+    body.appendChild(buildSection('仲裁任务负载', JSON.stringify(raw.payload || raw, null, 2), true));
+    body.appendChild(el('div', 'kb-id-line mono', `任务 ID：${raw.id || '—'}`));
+    return;
+  }
+
+  // Active / Canary / Audit rule detail
   const grid = el('div', 'two-col');
   const m1 = el('div', 'soft-box');
-  m1.appendChild(el('span', 'lbl', '规则标识'));
-  m1.appendChild(el('b', 'mono', raw.rule_id || raw.id || '—'));
+  m1.appendChild(el('span', 'lbl', '策略方向'));
+  m1.appendChild(el('b', '', actionText(raw.action)));
   const m2 = el('div', 'soft-box');
-  m2.appendChild(el('span', 'lbl', '效用 / 胜率'));
-  m2.appendChild(
-    el(
-      'b',
-      'mono',
-      raw.utility_score !== undefined
-        ? `${fmtNum(raw.utility_score, 2)} · ${raw.win_count || 0} 胜 / ${raw.fail_count || 0} 负`
-        : item.op || '—',
-    ),
-  );
+  m2.appendChild(el('span', 'lbl', '适用范围'));
+  m2.appendChild(el('b', '', formatRuleScope(raw.scope)));
   grid.appendChild(m1);
   grid.appendChild(m2);
   body.appendChild(grid);
-  body.appendChild(el('pre', 'code-snippet', raw.rule_text || raw.trigger_text || JSON.stringify(raw, null, 2)));
+
+  const stats = el('div', 'kb-stat-row');
+  const s1 = el('div', 'soft-box');
+  s1.appendChild(el('span', 'lbl', '证据 / 应用'));
+  s1.appendChild(el('b', 'mono', `${raw.evidence_count || 0} 证据 · ${raw.applied_count || 0} 次`));
+  const s2 = el('div', 'soft-box');
+  s2.appendChild(el('span', 'lbl', '胜 / 负 / 反例'));
+  s2.appendChild(el('b', 'mono', `${raw.win_count || 0} / ${raw.fail_count || 0} / ${raw.counterexample_count || 0}`));
+  const s3 = el('div', 'soft-box');
+  s3.appendChild(el('span', 'lbl', '效用评分'));
+  s3.appendChild(el('b', 'mono', fmtNum(raw.utility_score ?? 0, 2)));
+  stats.appendChild(s1);
+  stats.appendChild(s2);
+  stats.appendChild(s3);
+  body.appendChild(stats);
+
+  if (raw.trigger_text) {
+    body.appendChild(buildSection('触发条件', raw.trigger_text));
+  }
+  if (raw.rule_text) {
+    body.appendChild(buildSection(item.source === 'audit' ? '规则与审计正文' : '规则正文', raw.rule_text));
+  }
+  if (raw.scope?.rationale) {
+    body.appendChild(buildSection('审计 / 提炼依据', raw.scope.rationale));
+  }
+  body.appendChild(
+    el('div', 'kb-id-line mono', `规则标识：${raw.rule_id || raw.id || '—'}${raw.source_kind ? ` · 来源 ${raw.source_kind}` : ''}`),
+  );
 }
 
 function renderKbList() {
+  syncStageCounts();
   const list = byId('kb-list');
   clear(list);
   const items = collectItems();
@@ -278,11 +376,11 @@ function renderKbList() {
   for (const item of items) {
     const b = el('button', `kb-item${item.key === selected.key ? ' selected' : ''}`);
     b.type = 'button';
-    const top = el('div', 'row-between');
-    top.appendChild(tagEl(item.kind, 'c-purple'));
-    if (item.op) top.appendChild(el('span', 'mono', item.op));
+    const top = el('div', 'kb-item-top');
+    top.appendChild(tagEl(item.kind, item.tagCls || 'c-purple'));
+    if (item.op) top.appendChild(el('span', 'kb-item-meta', item.op));
     b.appendChild(top);
-    b.appendChild(el('strong', '', item.title));
+    b.appendChild(el('span', 'kb-item-title', item.title));
     b.addEventListener('click', () => {
       state.kbSelectedKey = item.key;
       renderKbList();
