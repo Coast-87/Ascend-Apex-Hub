@@ -868,7 +868,7 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
     )
     cann_by_op = {cfg.op_slug: cfg.cann_version for cfg in op_configs}
 
-    # Extractor 1: cross_op_win
+    # Extractor 1: cross_op_win (L3 P2-1: prefer mechanism_tags over raw strategy_tag)
     winning_runs = list(
         session.scalars(
             select(ExperimentRun).where(
@@ -876,15 +876,23 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
                 ExperimentRun.decision.in_(
                     ("promoted", "promoted_main", "queued_main")
                 ),
-                ExperimentRun.strategy_tag != "",
             )
         )
     )
     win_groups: dict[str, list[ExperimentRun]] = defaultdict(list)
     for run in winning_runs:
-        norm_tag = _collapse_ws(run.strategy_tag).casefold()
-        if norm_tag:
-            win_groups[norm_tag].append(run)
+        mech_tags = [
+            _collapse_ws(str(t)).casefold()
+            for t in (getattr(run, "mechanism_tags_json", None) or [])
+            if str(t).strip()
+        ]
+        if mech_tags:
+            for mt in set(mech_tags):
+                win_groups[mt].append(run)
+        elif run.strategy_tag:
+            norm_tag = _collapse_ws(run.strategy_tag).casefold()
+            if norm_tag:
+                win_groups[norm_tag].append(run)
 
     for norm_tag, runs in sorted(win_groups.items()):
         ops = {r.op_slug for r in runs if r.op_slug}
@@ -999,9 +1007,18 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
     )
     ce_groups: dict[str, list[ExperimentRun]] = defaultdict(list)
     for run in ce_runs:
-        key_raw = run.strategy_tag or run.fail_reason or "proxy_divergence"
-        norm_key = _normalize_reason(key_raw) or "proxy_divergence"
-        ce_groups[norm_key].append(run)
+        mech_tags = [
+            _collapse_ws(str(t)).casefold()
+            for t in (getattr(run, "mechanism_tags_json", None) or [])
+            if str(t).strip()
+        ]
+        if mech_tags:
+            for mt in set(mech_tags):
+                ce_groups[mt].append(run)
+        else:
+            key_raw = run.strategy_tag or run.fail_reason or "proxy_divergence"
+            norm_key = _normalize_reason(key_raw) or "proxy_divergence"
+            ce_groups[norm_key].append(run)
 
     for norm_key, runs in sorted(ce_groups.items()):
         if len(runs) >= 2:

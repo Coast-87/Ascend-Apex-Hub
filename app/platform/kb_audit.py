@@ -143,14 +143,54 @@ def _rule_score(
     return base, reasons
 
 
+def _find_match_locations(
+    pattern: str | None,
+    file_sources: dict[str, str] | None,
+    *,
+    file_glob: str = "",
+    max_hits: int = 3,
+) -> list[dict[str, Any]]:
+    if not pattern or not file_sources:
+        return []
+    try:
+        rx = re.compile(pattern)
+    except re.error:
+        return []
+    globs = [g.strip() for g in file_glob.split("|") if g.strip()]
+    locations: list[dict[str, Any]] = []
+    from fnmatch import fnmatch
+
+    for rel_path in sorted(file_sources):
+        if globs and not any(
+            fnmatch(rel_path, g) or fnmatch(rel_path.rsplit("/", 1)[-1], g)
+            for g in globs
+        ):
+            continue
+        content = file_sources[rel_path]
+        for idx, line in enumerate(content.splitlines(), start=1):
+            if rx.search(line):
+                locations.append(
+                    {
+                        "file": rel_path,
+                        "line": idx,
+                        "snippet": line.strip()[:140],
+                    }
+                )
+                if len(locations) >= max_hits:
+                    return locations
+    return locations
+
+
 def _match_kb_hits(
     kb_hits: list[dict[str, Any]],
     *,
     source_text: str,
+    file_sources: dict[str, str] | None = None,
     archetype: str,
     dominant_bands: set[str],
 ) -> list[dict[str, Any]]:
     matched: list[dict[str, Any]] = []
+    has_source = bool((source_text or "").strip())
     for hit in kb_hits:
         payload = hit.get("payload") if isinstance(hit.get("payload"), dict) else {}
         claim = payload.get("claim") if isinstance(payload.get("claim"), dict) else {}
@@ -162,17 +202,56 @@ def _match_kb_hits(
         ).strip()
         when_not = str(payload.get("when_not_to_apply") or "").strip()
         rule_id = str(hit.get("entry_id") or "")[:16]
-        fp = str(payload.get("code_fingerprint") or "").strip()
-        if fp and source_text:
+        fp = payload.get("code_fingerprint")
+        locations: list[dict[str, Any]] = []
+        fp_reason = "来自空间已发布 KB（按算子画像加权）"
+        if isinstance(fp, str) and fp.strip() and has_source:
             try:
-                if re.search(fp, source_text):
+                if re.search(fp.strip(), source_text):
                     continue
             except re.error:
                 pass
+        elif isinstance(fp, dict) and has_source:
+            present_pat = fp.get("present_pattern")
+            missing_pat = fp.get("missing_pattern")
+            anti_pat = fp.get("anti_pattern")
+            req_if = fp.get("require_if_present_pattern")
+            must_contain = fp.get("must_contain_pattern")
+            file_glob = str(fp.get("file_glob") or "")
+            try:
+                if present_pat and re.search(str(present_pat), source_text):
+                    continue
+                if req_if and must_contain:
+                    if not re.search(str(req_if), source_text) or re.search(
+                        str(must_contain), source_text
+                    ):
+                        continue
+                    locations = _find_match_locations(
+                        str(req_if), file_sources, file_glob=file_glob
+                    )
+                    fp_reason = f"KB 指纹命中：缺少必需调用 `{must_contain}`"
+                elif anti_pat:
+                    if not re.search(str(anti_pat), source_text):
+                        continue
+                    locations = _find_match_locations(
+                        str(anti_pat), file_sources, file_glob=file_glob
+                    )
+                    fp_reason = f"KB 反例指纹命中：`{anti_pat}`"
+                elif missing_pat:
+                    if not re.search(str(missing_pat), source_text):
+                        continue
+                    locations = _find_match_locations(
+                        str(missing_pat), file_sources, file_glob=file_glob
+                    )
+                    fp_reason = f"KB 待优化指纹命中：`{missing_pat}`"
+            except re.error:
+                pass
         score = 45.0
-        if hit.get("scope_match"):
+        if locations:
+            score += 18.0
+        if hit.get("scope_match") == "MATCH" or hit.get("scope_match") is True:
             score += 15.0
-        if hit.get("grade") in {"verified", "stable", "gold"}:
+        if hit.get("grade") in {"L2", "verified", "stable", "gold"}:
             score += 10.0
         if archetype and archetype.lower() in (when_to + " " + statement).lower():
             score += 12.0
@@ -180,25 +259,26 @@ def _match_kb_hits(
             b.lower() in (when_to + " " + statement).lower() for b in dominant_bands
         ):
             score += 10.0
-        matched.append(
-            {
-                "rule_id": rule_id or "kb-hit",
-                "source": "kb",
-                "title": statement[:100],
-                "when_to_apply": when_to or f"适用画像：{archetype or '通用'}",
-                "when_not_to_apply": when_not
-                or "未命中前提条件或出现反向探针信号时禁用",
-                "single_var_hint": "单独作为 1 个实验变量提交验证（max_kb_rules_per_run=1）",
-                "_score": score,
-                "reason": "来自空间已发布 KB（按算子画像加权）",
-            }
-        )
+        entry_out: dict[str, Any] = {
+            "rule_id": rule_id or "kb-hit",
+            "source": "kb",
+            "title": statement[:100],
+            "when_to_apply": when_to or f"适用画像：{archetype or '通用'}",
+            "when_not_to_apply": when_not or "未命中前提条件或出现反向探针信号时禁用",
+            "single_var_hint": "单独作为 1 个实验变量提交验证（max_kb_rules_per_run=1）",
+            "_score": score,
+            "reason": fp_reason,
+        }
+        if locations:
+            entry_out["match_locations"] = locations
+        matched.append(entry_out)
     return matched
 
 
 def build_kb_audit_queue(
     *,
     source_text: str = "",
+    file_sources: dict[str, str] | None = None,
     archetype: str = "",
     headroom_map: list[Any] | None = None,
     kb_hits: list[dict[str, Any]] | None = None,
@@ -221,6 +301,7 @@ def build_kb_audit_queue(
         req_if = rule.get("require_if_present_pattern")
         must_contain = rule.get("must_contain_pattern")
         hit_reason = ""
+        locations: list[dict[str, Any]] = []
         if has_source:
             if present_pat and re.search(present_pat, source_text):
                 continue
@@ -229,14 +310,17 @@ def build_kb_audit_queue(
                     must_contain, source_text
                 ):
                     continue
+                locations = _find_match_locations(req_if, file_sources)
                 hit_reason = f"源码检测到 `{req_if}` 但缺少必需调用 `{must_contain}`"
             elif anti_pat:
                 if not re.search(anti_pat, source_text):
                     continue
+                locations = _find_match_locations(anti_pat, file_sources)
                 hit_reason = f"源码检测到反例指纹 `{anti_pat}`"
             elif missing_pat:
                 if not re.search(missing_pat, source_text):
                     continue
+                locations = _find_match_locations(missing_pat, file_sources)
                 hit_reason = f"源码命中待优化指纹 `{missing_pat}`"
         else:
             # Without source text, only surface positive high-priority rules for manual check
@@ -249,23 +333,25 @@ def build_kb_audit_queue(
         )
         when_cfg = rule.get("when_to_apply") or {}
         when_not_cfg = rule.get("when_not_to_apply") or {}
-        candidates.append(
-            {
-                "rule_id": rid,
-                "source": "builtin_fingerprint",
-                "title": rule["title"],
-                "when_to_apply": str(when_cfg.get("description") or ""),
-                "when_not_to_apply": str(when_not_cfg.get("description") or ""),
-                "single_var_hint": str(rule.get("single_var_hint") or ""),
-                "reason": "；".join([hit_reason, *extra_reasons]),
-                "_score": score,
-            }
-        )
+        cand_out: dict[str, Any] = {
+            "rule_id": rid,
+            "source": "builtin_fingerprint",
+            "title": rule["title"],
+            "when_to_apply": str(when_cfg.get("description") or ""),
+            "when_not_to_apply": str(when_not_cfg.get("description") or ""),
+            "single_var_hint": str(rule.get("single_var_hint") or ""),
+            "reason": "；".join([hit_reason, *extra_reasons]),
+            "_score": score,
+        }
+        if locations:
+            cand_out["match_locations"] = locations
+        candidates.append(cand_out)
 
     candidates.extend(
         _match_kb_hits(
             list(kb_hits or []),
             source_text=source_text,
+            file_sources=file_sources,
             archetype=archetype,
             dominant_bands=dominant_bands,
         )

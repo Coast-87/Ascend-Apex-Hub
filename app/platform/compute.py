@@ -1943,6 +1943,18 @@ def report_eval_job(
         fail_reason_zh = "；".join(gate_failures_zh)
         run.decision = "gate_failed"
         run.fail_reason = fail_reason[:500]
+        if getattr(run, "command_task_id", None) is not None:
+            try:
+                from app.platform.command_center.dispatcher import (
+                    close_linked_command_task,
+                )
+
+                with session.begin_nested():
+                    close_linked_command_task(
+                        session, space_id, run, actor_id="compute"
+                    )
+            except Exception:
+                pass
         if op_state is not None:
             run.next_action = workflow_svc.escalate_bucket_on_failure(
                 session,

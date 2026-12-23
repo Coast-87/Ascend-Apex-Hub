@@ -250,11 +250,13 @@ def test_dashboard_shell_serves_same_origin_assets():
 
         page = client.get("/manage")
         assert page.status_code == 200
-        assert "冲榜进度" in page.text
-        assert "算力与提测" in page.text
-        assert "战队与知识库" in page.text
+        assert "AI 指挥台" in page.text
+        assert "算力与流水" in page.text
+        assert "设置与成员" in page.text
         assert page.headers["cache-control"] == "no-store"
         assert "connect-src 'self'" in page.headers["content-security-policy"]
+        assert client.get("/manage/assets/apex-v3.css").status_code == 200
+        assert client.get("/manage/assets/v3/main.js").status_code == 200
         assert client.get("/manage/assets/platform.css").status_code == 200
         assert client.get("/manage/assets/platform.js").status_code == 200
         assert client.get("/manage/assets/login.js").status_code == 200

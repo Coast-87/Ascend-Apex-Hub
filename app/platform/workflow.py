@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -37,7 +38,9 @@ from app.platform.ranking import (
     BoardMcpClient,
     compute_bucket_priority,
     compute_op_roi,
+    compute_weighted_score_gap,
     determine_route_track,
+    should_seal_large_bucket,
     trim_outlier_tbest,
 )
 from app.platform.snapshots import (
@@ -182,13 +185,33 @@ def _load_skill_overlay_and_version(
     return overlay, applied_rule_ids, revoked_rule_ids, upgrade_action
 
 
+def _extract_dominant_pipe(pmu_summary: dict[str, Any] | None) -> str:
+    if not isinstance(pmu_summary, dict):
+        return ""
+    candidates: dict[str, float] = {}
+    for key in ("vec", "aic_vec", "mte2", "mte3", "scalar", "mac", "cube"):
+        val = pmu_summary.get(key)
+        if val is None and isinstance(pmu_summary.get("pipe_ratios"), dict):
+            val = pmu_summary["pipe_ratios"].get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            norm = "vec" if key == "aic_vec" else ("mac" if key == "cube" else key)
+            candidates[norm] = max(candidates.get(norm, 0.0), float(val))
+    if not candidates:
+        return ""
+    return max(candidates, key=candidates.get)
+
+
 def _fetch_kb_hits(
     session: Session,
     space_id: UUID,
     *,
     display_name: str,
     op_slug: str,
-    limit: int = 5,
+    archetype: str = "",
+    dominant_pipe: str = "",
+    size_band: str = "",
+    error_codes: list[str] | None = None,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
     try:
         from app.publisher.schemas import SearchContext, SearchRequest
@@ -201,26 +224,60 @@ def _fetch_kb_hits(
         entries = load_snapshot(session, space_id, release_seq=head.head_seq)
         if not entries:
             return []
-        request = SearchRequest(
-            release=head.head_seq,
-            query=display_name or op_slug,
-            context=SearchContext(operator=display_name or op_slug),
-            limit=limit,
-        )
-        result = rank_entries(entries, request)
-        hits: list[dict[str, Any]] = []
-        for hit in result.items:
-            hits.append(
-                {
-                    "entry_id": str(hit.entry.entry_id),
+
+        merged: dict[str, dict[str, Any]] = {}
+
+        def _collect(req: SearchRequest) -> None:
+            result = rank_entries(entries, req)
+            for hit in result.items:
+                eid = str(hit.entry.entry_id)
+                if eid in merged:
+                    continue
+                merged[eid] = {
+                    "entry_id": eid,
                     "revision": hit.entry.revision,
                     "grade": hit.entry.grade,
                     "enforcement": hit.entry.enforcement,
                     "scope_match": hit.scope_match,
                     "payload": hit.entry.payload,
                 }
+
+        # Pass 1: exact operator scope recall
+        _collect(
+            SearchRequest(
+                release=head.head_seq,
+                query=display_name or op_slug,
+                context=SearchContext(
+                    operator=display_name or op_slug,
+                    error_codes=list(error_codes or [])[:6],
+                ),
+                limit=limit,
             )
-        return hits
+        )
+        # Pass 2: cross-op recall by hardware bottleneck archetype / dominant PMU pipe / size_band
+        cross_terms = [
+            t
+            for t in (
+                archetype.replace("_", " ").lower(),
+                dominant_pipe.lower(),
+                size_band.lower(),
+            )
+            if t
+        ]
+        if cross_terms or error_codes:
+            _collect(
+                SearchRequest(
+                    release=head.head_seq,
+                    query=" ".join(cross_terms),
+                    context=SearchContext(
+                        soc="Ascend910B",
+                        arch="dav_c220",
+                        error_codes=list(error_codes or [])[:6],
+                    ),
+                    limit=limit,
+                )
+            )
+        return list(merged.values())[:limit]
     except Exception:
         return []
 
@@ -705,6 +762,8 @@ def get_op_overview(
     )
 
     team_rank: int | None = None
+    team_total_score: float | None = None
+    leaderboard_top: list[dict[str, Any]] = []
     board_team_name: str | None = None
     for c in all_configs:
         prof = c.bench_profile_json or {}
@@ -716,6 +775,14 @@ def get_op_overview(
             tr = prof.get("team_rank")
             if isinstance(tr, int) and tr > 0:
                 team_rank = tr
+        if team_total_score is None:
+            ts = prof.get("team_total_score")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                team_total_score = round(float(ts), 2)
+        if not leaderboard_top:
+            lb = prof.get("leaderboard_top")
+            if isinstance(lb, list) and lb:
+                leaderboard_top = [item for item in lb[:10] if isinstance(item, dict)]
     if board_team_name is None:
         env_team = (os.getenv("APEX_BOARD_TEAM_NAME") or "").strip()
         if env_team:
@@ -944,6 +1011,8 @@ def get_op_overview(
         ]
     kpi_payload = {
         "team_rank": team_rank,
+        "team_total_score": team_total_score,
+        "leaderboard_top": leaderboard_top,
         "estimated_rank": estimated_rank and team_rank is not None,
         "rank_history": rank_history,
         "board_team_name": board_team_name,
@@ -1303,6 +1372,7 @@ def sync_board_for_space(
     team_rank: int | None = None
     team_total_score: float | None = None
     team_gap_to_top10: float | None = None
+    leaderboard_top_entries: list[dict[str, Any]] = []
 
     if board_data is not None:
         ops_payload, team_rank = _extract_board_ops_map(board_data, configs)
@@ -1369,6 +1439,32 @@ def sync_board_for_space(
                     ):
                         top10_cutoff = float(entry["score"])
                         break
+            raw_leaders = (
+                cutoff_res.data.get("top_teams")
+                or cutoff_res.data.get("leaderboard")
+                or cutoff_res.data.get("standings")
+                or raw_cutoffs
+            )
+            if isinstance(raw_leaders, list):
+                for entry in raw_leaders[:10]:
+                    if not isinstance(entry, dict):
+                        continue
+                    rk = entry.get("rank")
+                    sc = entry.get("score")
+                    nm = (
+                        entry.get("team")
+                        or entry.get("team_name")
+                        or entry.get("name")
+                        or (f"第 {rk} 名线" if isinstance(rk, int) else "")
+                    )
+                    if isinstance(rk, int) and isinstance(sc, (int, float)):
+                        leaderboard_top_entries.append(
+                            {
+                                "rank": rk,
+                                "team": str(nm)[:80],
+                                "score": round(float(sc), 2),
+                            }
+                        )
             if top10_cutoff is None and isinstance(
                 cutoff_res.data.get("cutoffScore"), (int, float)
             ):
@@ -1441,6 +1537,12 @@ def sync_board_for_space(
             profile_changed = True
         if team_gap_to_top10 is not None:
             profile["team_gap_to_top10"] = team_gap_to_top10
+            profile_changed = True
+        if team_total_score is not None:
+            profile["team_total_score"] = round(float(team_total_score), 2)
+            profile_changed = True
+        if leaderboard_top_entries:
+            profile["leaderboard_top"] = leaderboard_top_entries
             profile_changed = True
         if profile_changed:
             cfg.bench_profile_json = profile
@@ -1833,7 +1935,31 @@ def _select_unleased_open_bucket(
     )
     if not candidates:
         return None
-    candidates.sort(
+    # L3 P2-1: Proactively seal any saturated LARGE buckets (>=0.95 w_bi_ratio)
+    # even when higher-priority TINY/SMALL buckets will be selected first.
+    open_candidates: list[OpBucket] = []
+    for candidate in candidates:
+        if should_seal_large_bucket(candidate.size_band, candidate.last_w_bi_ratio):
+            sealed_row = session.scalar(
+                select(OpBucket)
+                .where(
+                    OpBucket.space_id == space_id,
+                    OpBucket.id == candidate.id,
+                    OpBucket.status == "OPEN",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if sealed_row is not None and should_seal_large_bucket(
+                sealed_row.size_band, sealed_row.last_w_bi_ratio
+            ):
+                sealed_row.status = "SUFFICIENT"
+                sealed_row.updated_at = _utcnow()
+                session.flush()
+            continue
+        open_candidates.append(candidate)
+    if not open_candidates:
+        return None
+    open_candidates.sort(
         key=lambda b: (
             -compute_bucket_priority(
                 b.size_band,
@@ -1845,7 +1971,7 @@ def _select_unleased_open_bucket(
             b.bucket_key,
         )
     )
-    for candidate in candidates:
+    for candidate in open_candidates:
         locked = session.scalar(
             select(OpBucket)
             .where(
@@ -1865,6 +1991,12 @@ def _select_unleased_open_bucket(
         )
         if lease is not None and lease.expires_at > _utcnow():
             continue
+        # L3 P2-1: Seal saturated LARGE buckets automatically (>=0.95 w_bi_ratio)
+        if should_seal_large_bucket(locked.size_band, locked.last_w_bi_ratio):
+            locked.status = "SUFFICIENT"
+            locked.updated_at = _utcnow()
+            session.flush()
+            continue
         return locked
     return None
 
@@ -1882,6 +2014,7 @@ def claim_task(
     client_contest_kit_version: str = "",
     client_contest_kit_sha256: str = "",
     handoff_ack: str = "",
+    defer_source_materialize: bool = False,
 ) -> dict[str, Any]:
     """Claim an exclusive 30-minute bucket lease with ROI routing, calibration interception, and skill overlay."""
     ensure_default_ops(session, space_id)
@@ -2046,8 +2179,34 @@ def claim_task(
         if not pairs:
             raise ApiError(404, "NO_OPS_CONFIGURED", "No operators found for space")
 
+        # L3 P2-1: Hard ROI x Headroom scheduling across candidate ops
+        def _op_hard_priority(
+            item: tuple[OpConfig, OpState],
+        ) -> tuple[float, float, str]:
+            c_cfg, c_st = item
+            w_gap = compute_weighted_score_gap(
+                live_main_score=float(c_st.main_best_score or 0.0),
+                target_score=c_st.target_cutoff,
+                leader_score_clean=c_st.leader_score_clean,
+                difficulty_weight=int(c_cfg.difficulty_weight or 1),
+            )
+            track_mult = {
+                "BLIND_SPOT": 1.25,
+                "FRAMEWORK_OPT": 1.1,
+                "PARADIGM_SWAP": 1.0,
+                "BASIC_ARCH": 1.05,
+            }.get(str(c_st.route_track or ""), 1.0)
+            return (
+                -(w_gap * track_mult + float(c_st.estimated_roi or 0.0) * 0.1),
+                -float(c_st.estimated_roi or 0.0),
+                c_cfg.op_slug,
+            )
+
+        pairs.sort(key=_op_hard_priority)
+
         first_all_leased_slug: str | None = None
         first_halted_state: OpState | None = None
+        first_calibrate_state: OpState | None = None
 
         for cand_cfg, cand_state in pairs:
             if _enforce_anti_loop_halt(
@@ -2058,7 +2217,9 @@ def claim_task(
                 continue
 
             if cand_state.bench_mode == "CALIBRATE_BENCH":
-                return _calibration_response(cand_state)
+                if first_calibrate_state is None:
+                    first_calibrate_state = cand_state
+                continue
 
             if prefer_bucket is not None:
                 pref_bucket = session.scalar(
@@ -2140,6 +2301,8 @@ def claim_task(
                 first_halted_state = cand_state
 
         if chosen_bucket is None or cfg is None or op_state is None:
+            if first_calibrate_state is not None:
+                return _calibration_response(first_calibrate_state)
             if first_all_leased_slug is not None:
                 active = list(
                     session.scalars(
@@ -2243,36 +2406,98 @@ def claim_task(
             client_skill_version=client_skill_version,
         )
     )
+    dominant_pipe = _extract_dominant_pipe(chosen_bucket.pmu_summary_json or {})
+    recent_err_codes: list[str] = []
+    try:
+        for fr in session.scalars(
+            select(ExperimentRun.fail_reason)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.op_slug == target_op_slug,
+                ExperimentRun.fail_reason != "",
+            )
+            .order_by(ExperimentRun.created_at.desc())
+            .limit(3)
+        ).all():
+            for code in re.findall(r"\b\d{6}\b", str(fr or "")):
+                if code not in recent_err_codes:
+                    recent_err_codes.append(code)
+    except Exception:
+        recent_err_codes = []
     kb_hits = _fetch_kb_hits(
         session,
         space_id,
         display_name=cfg.display_name,
         op_slug=target_op_slug,
+        archetype=str(op_state.archetype or ""),
+        dominant_pipe=dominant_pipe,
+        size_band=str(chosen_bucket.size_band or ""),
+        error_codes=recent_err_codes[:6],
     )
+    deferred_kb_audit: dict[str, Any] | None = None
     try:
         from app.platform.kb_audit import build_kb_audit_queue
+        from app.platform.source_materialize import (
+            fetch_materialization_meta,
+            materialize_source_from_meta,
+        )
 
         dos_raw = (
             op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+        )
+        headroom_map = (
+            dos_raw.get("headroom_map")
+            if isinstance(dos_raw.get("headroom_map"), list)
+            else []
         )
         tried_tags = {
             str(e.get("strategy_tag") or "").strip()
             for e in (chosen_bucket.tried_strategies_json or [])
             if isinstance(e, dict)
         }
-        # Round-2 fix MEDIUM #5: golden_snap.patch_text is an incremental diff, not full source;
-        # avoid false-positive neg-002 (InitSocState missing) by passing empty source_text.
-        kb_audit = build_kb_audit_queue(
-            source_text="",
-            archetype=str(op_state.archetype or ""),
-            headroom_map=dos_raw.get("headroom_map")
-            if isinstance(dos_raw.get("headroom_map"), list)
-            else [],
-            kb_hits=kb_hits,
-            tried_strategy_tags=tried_tags,
+        mat_meta = (
+            fetch_materialization_meta(session, space_id, target_op_slug, golden_snap)
+            if golden_snap is not None
+            else None
         )
+        if defer_source_materialize:
+            kb_audit = None
+            deferred_kb_audit = {
+                "mat_meta": mat_meta,
+                "golden_snap_id": str(golden_snap.id) if golden_snap else None,
+                "golden_mat_sha": golden_snap.materialized_sha256
+                if golden_snap
+                else None,
+                "archetype": str(op_state.archetype or ""),
+                "headroom_map": headroom_map,
+                "kb_hits": kb_hits,
+                "tried_tags": sorted(tried_tags),
+            }
+        else:
+            mat_source_text = ""
+            mat_file_sources: dict[str, str] | None = None
+            if mat_meta:
+                mat = materialize_source_from_meta(mat_meta)
+                if mat.materialized:
+                    mat_source_text = mat.source_text
+                    mat_file_sources = mat.file_sources
+                    if (
+                        golden_snap is not None
+                        and mat.sha256
+                        and golden_snap.materialized_sha256 != mat.sha256
+                    ):
+                        golden_snap.materialized_sha256 = mat.sha256
+            kb_audit = build_kb_audit_queue(
+                source_text=mat_source_text,
+                file_sources=mat_file_sources,
+                archetype=str(op_state.archetype or ""),
+                headroom_map=headroom_map,
+                kb_hits=kb_hits,
+                tried_strategy_tags=tried_tags,
+            )
     except Exception:
         kb_audit = None
+        deferred_kb_audit = None
 
     emit_activity(
         session,
@@ -2346,6 +2571,11 @@ def claim_task(
         "tried_strategies": list(chosen_bucket.tried_strategies_json or []),
         "kb_hits": kb_hits,
         **({"kb_audit": kb_audit} if kb_audit is not None else {}),
+        **(
+            {"_deferred_kb_audit": deferred_kb_audit}
+            if deferred_kb_audit is not None
+            else {}
+        ),
         "skill_overlay": skill_overlay,
         "applied_rule_ids": applied_rule_ids,
         "revoked_rule_ids": revoked_rule_ids,
@@ -2355,6 +2585,68 @@ def claim_task(
         "route_track": op_state.route_track,
         "allow_probe": op_state.route_track != "BASIC_ARCH",
     }
+
+
+def finalize_deferred_kb_audit(
+    claim_res: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Run tar/diff source materialization and KB audit outside the DB claim lock.
+
+    Pops ``_deferred_kb_audit`` from ``claim_res``, populates ``kb_audit`` in place,
+    and returns ``(golden_snap_id, materialized_sha256)`` when the cached hash needs
+    a short follow-up DB update.
+    """
+    ctx = claim_res.pop("_deferred_kb_audit", None)
+    if not isinstance(ctx, dict):
+        return (None, None)
+    try:
+        from app.platform.kb_audit import build_kb_audit_queue
+        from app.platform.source_materialize import materialize_source_from_meta
+
+        mat_source_text = ""
+        mat_file_sources: dict[str, str] | None = None
+        new_sha: str | None = None
+        mat_meta = ctx.get("mat_meta")
+        if isinstance(mat_meta, dict) and mat_meta:
+            mat = materialize_source_from_meta(mat_meta)
+            if mat.materialized:
+                mat_source_text = mat.source_text
+                mat_file_sources = mat.file_sources
+                if mat.sha256 and mat.sha256 != ctx.get("golden_mat_sha"):
+                    new_sha = mat.sha256
+        kb_audit = build_kb_audit_queue(
+            source_text=mat_source_text,
+            file_sources=mat_file_sources,
+            archetype=str(ctx.get("archetype") or ""),
+            headroom_map=ctx.get("headroom_map")
+            if isinstance(ctx.get("headroom_map"), list)
+            else [],
+            kb_hits=ctx.get("kb_hits") if isinstance(ctx.get("kb_hits"), list) else [],
+            tried_strategy_tags=set(ctx.get("tried_tags") or []),
+        )
+        if kb_audit is not None:
+            claim_res["kb_audit"] = kb_audit
+        snap_id = ctx.get("golden_snap_id")
+        return (str(snap_id), new_sha) if (snap_id and new_sha) else (None, None)
+    except Exception:
+        return (None, None)
+
+
+def persist_materialized_sha256(
+    session: Session, space_id: UUID, snapshot_id: str, sha256: str
+) -> None:
+    """Persist materialized source hash on OpSnapshot in a short non-blocking update."""
+    try:
+        snap_uuid = UUID(snapshot_id)
+    except ValueError:
+        return
+    snap = session.scalar(
+        select(OpSnapshot).where(
+            OpSnapshot.id == snap_uuid, OpSnapshot.space_id == space_id
+        )
+    )
+    if snap is not None and snap.materialized_sha256 != sha256:
+        snap.materialized_sha256 = sha256
 
 
 def heartbeat_task(
@@ -2551,6 +2843,8 @@ def submit_candidate(
     request_id: str | None = None,
     experiment_key: str | None = None,
     force_retest: bool = False,
+    command_task_id: UUID | None = None,
+    mechanism_tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate diff, enforce CAS base_rev + strategy blacklist, persist snapshot, and queue EvalJob."""
     clean_request_id = (request_id or "").strip()[:160]
@@ -2889,6 +3183,53 @@ def submit_candidate(
     session.add(snap)
     session.flush()
 
+    clean_mech_tags: list[str] = [
+        str(t).strip().lower()[:40] for t in (mechanism_tags or []) if str(t).strip()
+    ][:10]
+    if command_task_id is not None:
+        from app.platform.models import CommandCenterTask
+
+        linked_task = session.scalar(
+            select(CommandCenterTask)
+            .where(
+                CommandCenterTask.space_id == space_id,
+                CommandCenterTask.id == command_task_id,
+            )
+            .with_for_update()
+        )
+        if linked_task is None:
+            raise ApiError(404, "TASK_NOT_FOUND", "绑定的工单 order_id 不存在")
+        if linked_task.op_slug != bucket.op_slug:
+            raise ApiError(
+                409,
+                "COMMAND_SCOPE_VIOLATION",
+                f"工单锁定 {linked_task.op_slug}，不能绑定到 {bucket.op_slug} 的候选",
+            )
+        if linked_task.approval_status not in {"approved", "not_required"}:
+            raise ApiError(
+                409,
+                "TASK_NOT_APPROVED",
+                f"工单审批状态为 '{linked_task.approval_status}'，尚不可绑定执行",
+            )
+        if linked_task.status not in {"queued", "acknowledged", "running"}:
+            raise ApiError(
+                409,
+                "TASK_NOT_BINDABLE",
+                f"工单当前状态为 '{linked_task.status}'，无法绑定新候选",
+            )
+        if linked_task.target_agent_id and linked_task.target_agent_id != agent_id:
+            raise ApiError(
+                409,
+                "TASK_OWNED_BY_OTHER",
+                f"工单已由 '{linked_task.target_agent_id}' 认领",
+            )
+        if not clean_mech_tags and linked_task.mechanism_tags_json:
+            clean_mech_tags = [
+                str(t).strip().lower()[:40]
+                for t in linked_task.mechanism_tags_json
+                if str(t).strip()
+            ][:10]
+
     initial_pmu: dict[str, Any] = {"_request": request_meta}
     if probe_link:
         initial_pmu["_probe_link"] = probe_link
@@ -2907,11 +3248,53 @@ def submit_candidate(
         diff_patch=diff_patch,
         pmu_summary_json=initial_pmu,
         applied_rule_ids_json=clean_rules,
+        command_task_id=command_task_id,
+        mechanism_tags_json=clean_mech_tags,
         decision="queued_eval",
         next_action="continue",
     )
     session.add(run)
     session.flush()
+    if command_task_id is not None:
+        from app.platform import command_center as cc
+
+        try:
+            with session.begin_nested():
+                task_row = session.get(CommandCenterTask, command_task_id)
+                if task_row is not None and task_row.status in {
+                    "queued",
+                    "acknowledged",
+                    "running",
+                }:
+                    if task_row.status == "queued":
+                        cc.ack_task(
+                            session,
+                            space_id,
+                            command_task_id,
+                            agent_id=agent_id,
+                            op_slug=bucket.op_slug,
+                            focus_op_slug=bucket.op_slug,
+                        )
+                    cc.report_task_result(
+                        session,
+                        space_id,
+                        command_task_id,
+                        result={"run_id": str(run.id), "handoff": "order_submitted"},
+                        status="waiting_evidence",
+                        agent_id=agent_id,
+                        op_slug=bucket.op_slug,
+                        summary=f"已提交单变量候选 run={str(run.id)[:8]}，等待评测与裁决",
+                        evidence_refs=[str(run.id)],
+                    )
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "Failed to transition linked task %s for run %s: %s",
+                command_task_id,
+                run.id,
+                exc,
+            )
 
     eval_job = EvalJob(
         space_id=space_id,
@@ -3325,6 +3708,8 @@ def poll_run(session: Session, space_id: UUID, run_id: UUID) -> dict[str, Any]:
         "snapshot_id": str(run.snapshot_id) if run.snapshot_id else None,
         "decision": run.decision,
         "next_action": next_action,
+        "hypothesis": run.hypothesis or "",
+        "diff_patch": run.diff_patch or "",
         "fail_reason": run.fail_reason,
         "local_proxy": run.local_proxy,
         "guard_passed": run.guard_passed,

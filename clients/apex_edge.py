@@ -2880,6 +2880,8 @@ def _worker_slug(args: argparse.Namespace) -> str:
         )
     elif role == "skill-sync":
         default_name = f"skill-sync-{socket.gethostname()}"
+    elif role == "coder":
+        default_name = f"coder-{socket.gethostname()}"
     else:
         default_name = (
             f"{role}-{socket.gethostname()}-dev{getattr(args, 'device_id', 0)}"
@@ -3196,6 +3198,22 @@ def run_edge_loop(args: argparse.Namespace) -> int:
     client = EdgeHubClient(hub_url, token, timeout=args.timeout)
     # Strip Hub bearer token from process environment so candidate build/bench subprocesses never inherit it
     os.environ.pop("APEX_HUB_TOKEN", None)
+
+    if args.role == "coder":
+        agent_cmd = getattr(args, "agent_cmd", None) or ""
+        if not agent_cmd.strip():
+            raise EdgeError("MISSING_AGENT_CMD", "--role coder requires --agent-cmd")
+        from clients.apex_coder_worker import run_coder_loop
+
+        run_coder_loop(
+            client,
+            agent_cmd,
+            op_slug=getattr(args, "op_slug", None),
+            agent_id=_worker_slug(args),
+            max_rounds=1 if args.once else int(getattr(args, "max_rounds", 0) or 0),
+            idle_sleep=max(1.0, float(getattr(args, "poll_interval", 15.0) or 15.0)),
+        )
+        return 0
 
     want_npu = args.role in {"npu", "both"}
     want_submitter = args.role in {"submitter", "both"}
@@ -4123,9 +4141,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--role",
-        choices=["npu", "submitter", "both", "skill-sync"],
+        choices=["npu", "submitter", "both", "skill-sync", "coder"],
         required=True,
-        help="Worker role to execute ('skill-sync' runs lightweight contest-kit auto-install/update only).",
+        help="Worker role to execute ('skill-sync' runs lightweight contest-kit sync; 'coder' runs L3 autonomous single-variable loop).",
+    )
+    p_run.add_argument(
+        "--agent-cmd",
+        default=None,
+        help="Absolute path executable command for --role coder (JSON stdin/stdout adapter).",
+    )
+    p_run.add_argument(
+        "--op-slug",
+        default=None,
+        help="Optional operator lock for --role coder (STRICT_OP).",
+    )
+    p_run.add_argument(
+        "--max-rounds",
+        type=int,
+        default=0,
+        help="Optional max autonomous rounds for --role coder (0 = continuous).",
     )
     p_run.add_argument(
         "--hub-url",

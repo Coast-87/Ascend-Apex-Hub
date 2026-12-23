@@ -439,6 +439,14 @@ def _append_kb_draft_card(
     drafts.insert(0, draft)
     dos["kb_drafts"] = drafts[:20]
     op_state.dossier_json = dos
+    # L3 P0-2: dual-write into kb_curation_items while preserving dossier_json["kb_drafts"]
+    try:
+        from app.platform.kb_curator import enqueue_draft_from_judge
+
+        with session.begin_nested():
+            enqueue_draft_from_judge(session, space_id, op_state, run, draft)
+    except Exception:
+        pass
     emit_activity(
         session,
         space_id=space_id,
@@ -2069,6 +2077,18 @@ def report_judge_submission(
                         reason=reason_str,
                         now=now,
                     )
+                if getattr(run, "command_task_id", None) is not None:
+                    try:
+                        from app.platform.command_center.dispatcher import (
+                            close_linked_command_task,
+                        )
+
+                        with session.begin_nested():
+                            close_linked_command_task(
+                                session, space_id, run, actor_id="judge"
+                            )
+                    except Exception:
+                        pass
                 med_txt = (
                     f"{run.probe_median_score:.2f}"
                     if run.probe_median_score is not None
@@ -2235,6 +2255,18 @@ def report_judge_submission(
                 reason="main_judge_promoted",
                 now=now,
             )
+            if run is not None and getattr(run, "command_task_id", None) is not None:
+                try:
+                    from app.platform.command_center.dispatcher import (
+                        close_linked_command_task,
+                    )
+
+                    with session.begin_nested():
+                        close_linked_command_task(
+                            session, space_id, run, actor_id="judge"
+                        )
+                except Exception:
+                    pass
             _trigger_skill_evolution(session, space_id)
 
         elif not _is_judge_pass(sub.status) or (
