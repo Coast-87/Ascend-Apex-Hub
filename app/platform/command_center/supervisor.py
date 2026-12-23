@@ -173,12 +173,28 @@ def build_supervisor_report(snapshot: dict[str, Any]) -> dict[str, Any]:
     bench_mode = _clean(state.get("bench_mode") or "NORMAL", 32).upper()
     reports = snapshot.get("reports") or []
     last_report = reports[0] if reports and isinstance(reports[0], dict) else {}
+    raw_dos = (
+        state.get("dossier_json") if isinstance(state.get("dossier_json"), dict) else {}
+    )
+    raw_alerts = (
+        raw_dos.get("infra_alerts")
+        if isinstance(raw_dos.get("infra_alerts"), list)
+        else []
+    )
+    active_infra_alerts = [
+        a
+        for a in raw_alerts
+        if isinstance(a, dict)
+        and not a.get("resolved_at")
+        and a.get("status") != "resolved"
+    ]
 
     facts = [
         {"name": "active_task_count", "value": len(tasks)},
         {"name": "no_gain_streak", "value": no_gain},
         {"name": "counterexample_streak", "value": counterexamples},
         {"name": "bench_mode", "value": bench_mode},
+        {"name": "active_infra_alert_count", "value": len(active_infra_alerts)},
     ]
     priority = 50
     report_kind = "heartbeat"
@@ -207,13 +223,17 @@ def build_supervisor_report(snapshot: dict[str, Any]) -> dict[str, Any]:
             "abort_rule": "缺少可复现输入或正确性门禁失败时停止",
         }
     elif no_gain >= 3:
-        summary = f"{op_slug} 连续 {no_gain} 轮无收益，监督 Agent 请求一发单题探针"
+        summary = (
+            f"{op_slug} 连续 {no_gain} 轮无收益，已标记深度诊断并派发结构化停滞探针"
+        )
         report_kind = "stagnation"
         agent_status = "planning"
         priority = 90
+        facts.append({"name": "needs_deep_diagnosis", "value": True})
         follow_up = {
             "task_kind": "REQUEST_PROBE",
             "title": "发射单题停滞诊断探针",
+            "target_path": f"stagnation_diag:{op_slug}",
             "goal": "只针对当前题目验证下一条最可能的瓶颈假设，避免重复已证伪路径",
             "expected_signal": "返回可复用的探针事实或明确排除当前假设",
             "abort_rule": "探针签名已存在或无法满足当前题目硬约束时停止",
@@ -368,6 +388,7 @@ def run_supervisor_for_op(
             op_slug=clean_op,
             task_kind=_clean(follow_up.get("task_kind"), 40),
             title=_clean(follow_up.get("title"), 200),
+            target_path=_clean(follow_up.get("target_path"), 200),
             goal=_clean(follow_up.get("goal"), 4000),
             expected_signal=_clean(follow_up.get("expected_signal"), 500),
             abort_rule=_clean(follow_up.get("abort_rule"), 500),

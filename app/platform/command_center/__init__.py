@@ -1465,6 +1465,32 @@ def get_op_snapshot(session: Session, space_id: UUID, op_slug: str) -> dict[str,
     release_seq, invalidation_epoch, release_available = _release_metadata(
         session, space_id
     )
+    from app.platform.models import ExperimentRun, ProbeRecord
+
+    recent_runs_rows = list(
+        session.scalars(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.op_slug == clean_op,
+            )
+            .order_by(ExperimentRun.created_at.desc())
+            .limit(5)
+        ).all()
+    )
+    recent_probes_rows = list(
+        session.scalars(
+            select(ProbeRecord)
+            .where(
+                ProbeRecord.space_id == space_id,
+                ProbeRecord.op_slug == clean_op,
+                ProbeRecord.status == "completed",
+                ProbeRecord.is_noise_only.is_(False),
+            )
+            .order_by(ProbeRecord.created_at.desc())
+            .limit(5)
+        ).all()
+    )
     payload = {
         "op_slug": clean_op,
         "display_name": cfg.display_name if cfg else clean_op,
@@ -1478,6 +1504,31 @@ def get_op_snapshot(session: Session, space_id: UUID, op_slug: str) -> dict[str,
             "counterexample_streak": state.counterexample_streak if state else None,
             "dossier": dict(state.dossier_json or {}) if state else {},
         },
+        "recent_runs": [
+            {
+                "id": str(r.id),
+                "base_rev": r.base_rev,
+                "strategy_tag": r.strategy_tag,
+                "local_proxy": r.local_proxy,
+                "probe_median_score": r.probe_median_score,
+                "hv": r.hv,
+                "guard_passed": r.guard_passed,
+                "accuracy_passed": r.accuracy_passed,
+                "decision": r.decision,
+                "fail_reason": (r.fail_reason or "")[:140],
+            }
+            for r in recent_runs_rows
+        ],
+        "recent_probes": [
+            {
+                "id": str(p.id),
+                "sig": p.target_signature,
+                "score": p.score,
+                "est_hid": p.est_hid,
+                "conclusion": (p.conclusion or "")[:160],
+            }
+            for p in recent_probes_rows
+        ],
         "tasks": list_tasks(session, space_id, op_slug=clean_op, limit=100),
         "agents": list_agents(session, space_id, op_slug=clean_op),
         "reports": [_serialize_report(r) for r in reports],

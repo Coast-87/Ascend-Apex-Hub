@@ -223,3 +223,79 @@ def remove(thread_id: UUID, s: Database, owner: Owner):
     s.delete(t)
     s.commit()
     return dict(deleted=True)
+
+
+class PromoteCouncilTaskBody(Input):
+    op_slug: str | None = Field(default=None, max_length=80)
+    task_kind: str | None = Field(default=None, max_length=40)
+    title: str | None = Field(default=None, max_length=200)
+    hypothesis: str | None = Field(default=None, max_length=600)
+    target_path: str | None = Field(default=None, max_length=200)
+    mechanism_tags: list[str] | None = None
+    expected_signal: str | None = Field(default=None, max_length=500)
+    abort_rule: str | None = Field(default=None, max_length=500)
+    priority: int = Field(default=80, ge=1, le=200)
+
+
+@router.post("/rounds/{round_id}/promote-task", status_code=201)
+def promote_round_to_task(
+    round_id: UUID,
+    body: PromoteCouncilTaskBody,
+    s: Database,
+    owner: Owner,
+    p: Contributor,
+):
+    """Explicitly promote one private council hypothesis card into a public work order.
+
+    Never copies private conversation history into shared tables.
+    """
+    from app.platform import command_center as cc
+    from app.platform.models import CommandCenterTask
+
+    r = s.scalar(select(Round).filter_by(**owner, id=round_id))
+    if not r:
+        missing()
+    card = dict((r.result or {}).get("hypothesis_card") or {})
+    sources = dict((r.result or {}).get("sources") or {})
+    op_slug = (body.op_slug or card.get("op_slug") or sources.get("op") or "").strip()
+    if not op_slug:
+        raise ApiError(422, "OP_SLUG_REQUIRED", "转为正式工单必须指定具体算子 op_slug")
+    hypothesis = (body.hypothesis or card.get("hypothesis") or "").strip()
+    if not hypothesis:
+        raise ApiError(422, "HYPOTHESIS_REQUIRED", "请填写明确的单变量假设")
+    title = (body.title or card.get("title") or hypothesis[:80]).strip()
+    task_kind = (
+        (body.task_kind or card.get("task_kind") or "RUN_EXPERIMENT").strip().upper()
+    )
+    is_maintainer = "maintainer:write" in p.scopes
+    low_risk_auto = task_kind == "REQUEST_PROBE"
+    can_auto_queue = is_maintainer or low_risk_auto
+    actor = p.display_name or p.username or str(p.agent_id)[:8]
+    created = cc.create_task(
+        s,
+        owner["space_id"],
+        op_slug=op_slug,
+        task_kind=task_kind,
+        title=title,
+        goal=hypothesis,
+        hypothesis=hypothesis,
+        target_path=(body.target_path or card.get("target_path") or "").strip(),
+        mechanism_tags=body.mechanism_tags
+        if body.mechanism_tags is not None
+        else list(card.get("mechanism_tags") or []),
+        expected_signal=(
+            body.expected_signal or card.get("expected_signal") or ""
+        ).strip(),
+        abort_rule=(body.abort_rule or card.get("abort_rule") or "").strip(),
+        priority=body.priority,
+        approval_status="approved" if can_auto_queue else "pending",
+        status="queued" if can_auto_queue else "proposed",
+        created_by=f"council-promote:{actor}"[:120],
+        focus_op_slug=op_slug,
+        scope_policy="STRICT_OP",
+    )
+    row = s.get(CommandCenterTask, UUID(created["id"]))
+    if row is not None:
+        row.source_council_round_id = r.id
+    s.commit()
+    return {"task": created, "source_council_round_id": str(r.id)}

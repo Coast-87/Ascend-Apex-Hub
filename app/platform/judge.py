@@ -33,12 +33,16 @@ from app.platform.models import (
     OpSnapshot,
     OpState,
 )
-from app.platform.ranking import compute_op_roi
+from app.platform.ranking import DEFAULT_CONTEST_OPS, compute_op_roi
 
 COOLDOWN_SECONDS = 180
 DEFAULT_MAIN_DROP_ROLLBACK = 1.5
 COOKIE_EXPIRY_WARN_HOURS = 48
 COOKIE_EXPIRY_WARN_COOLDOWN_HOURS = 6
+GREY_ZONE_HALF_WIDTH = 2.5
+CLEAR_WIN_SCORE_DELTA = 4.0
+CLEAR_WIN_HV_DELTA = 0.03
+SIGN_CONFLICT_HV_EPS = 0.005
 
 VALID_SUBMITTER_KINDS = frozenset({"main", "probe"})
 VALID_SUBMITTER_STATUS = frozenset({"online", "offline", "cooldown"})
@@ -51,8 +55,236 @@ _POLICY_ONLY_BLOCKERS = frozenset(
 )
 
 
+def _resolve_base_reanchor_flag(
+    session: Session,
+    space_id: UUID,
+    op_state: OpState,
+    run: ExperimentRun,
+    *,
+    hv: float | None,
+    now: datetime,
+    failure_reason: str = "",
+) -> None:
+    """Update base_hv on valid re-anchor probe, or clear lock with warn on failure to avoid permanent deadlock."""
+    dos_re = dict(op_state.dossier_json or {})
+    tr_re = dict(dos_re.get("score_tracking") or {})
+    tr_re["needs_base_reanchor"] = False
+    if hv is not None:
+        op_state.main_best_hv = float(hv)
+        if run.est_hid is not None:
+            op_state.est_hid = float(run.est_hid)
+        tr_re["reanchored_at"] = now.isoformat()
+        tr_re["reanchored_hv"] = round(float(hv), 4)
+        tr_re.pop("reanchor_failed_reason", None)
+        dos_re["score_tracking"] = tr_re
+        op_state.dossier_json = dos_re
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name="提测仲裁",
+            kind="op.base_reanchored",
+            severity="success",
+            summary=f"{run.op_slug} base_rev 重锚定探针完成，base_hv 更新至 {float(hv):.4f}",
+            payload={"run_id": str(run.id), "reanchored_hv": float(hv)},
+        )
+    else:
+        tr_re["reanchor_failed_at"] = now.isoformat()
+        tr_re["reanchor_failed_reason"] = (failure_reason or "unknown")[:160]
+        dos_re["score_tracking"] = tr_re
+        op_state.dossier_json = dos_re
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=run.op_slug,
+            actor_name="提测仲裁",
+            kind="op.base_reanchor_failed",
+            severity="warn",
+            summary=f"{run.op_slug} base_rev 重锚定失败（{failure_reason}），已解除晋升阻塞避免死锁",
+            payload={"run_id": str(run.id), "reason": failure_reason},
+        )
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _is_judge_pass(status: str | None) -> bool:
+    return (status or "").strip().lower() in {"pass", "accepted"}
+
+
+def resolve_problem_object_id(
+    op_cfg: OpConfig | None, op_slug: str | None = None
+) -> str | None:
+    """Resolve CANNJudge 24-hex ObjectId from op_cfg or DEFAULT_CONTEST_OPS fallback."""
+    if op_cfg is not None:
+        prof = (
+            op_cfg.bench_profile_json
+            if isinstance(op_cfg.bench_profile_json, dict)
+            else {}
+        )
+        oid = str(prof.get("problem_object_id") or "").strip()
+        if oid:
+            return oid
+        slug = op_cfg.op_slug
+        pid_str = str(op_cfg.problem_id or "").strip()
+    else:
+        slug = str(op_slug or "").strip()
+        pid_str = ""
+    for item in DEFAULT_CONTEST_OPS:
+        if item.get("op_slug") == slug or (
+            pid_str and str(item.get("problem_id") or "") == pid_str
+        ):
+            return str(item.get("problem_object_id") or "").strip() or None
+    return None
+
+
+def get_effective_main_anchor(op_state: OpState) -> tuple[float, float]:
+    """Return ``(live_main_score, peak_recorded_score)`` for promotion checks (P0-2 / C3)."""
+    dossier = op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+    tracking = (
+        dossier.get("score_tracking")
+        if isinstance(dossier.get("score_tracking"), dict)
+        else {}
+    )
+    raw_live = tracking.get("live_main_score")
+    raw_peak = tracking.get("peak_recorded_score")
+    fallback = float(op_state.main_best_score or 0.0)
+    live = (
+        float(raw_live)
+        if isinstance(raw_live, (int, float))
+        and not isinstance(raw_live, bool)
+        and math.isfinite(float(raw_live))
+        else fallback
+    )
+    peak = (
+        float(raw_peak)
+        if isinstance(raw_peak, (int, float))
+        and not isinstance(raw_peak, bool)
+        and math.isfinite(float(raw_peak))
+        else max(fallback, live)
+    )
+    return live, max(peak, live)
+
+
+def _update_score_tracking(
+    op_state: OpState,
+    *,
+    live_score: float | None = None,
+    peak_score: float | None = None,
+    now: datetime | None = None,
+) -> None:
+    dossier = dict(op_state.dossier_json or {})
+    tracking = dict(dossier.get("score_tracking") or {})
+    cur_live, cur_peak = get_effective_main_anchor(op_state)
+    new_live = float(live_score) if live_score is not None else cur_live
+    new_peak = max(
+        cur_peak, new_live, float(peak_score) if peak_score is not None else 0.0
+    )
+    tracking["live_main_score"] = round(new_live, 4)
+    tracking["peak_recorded_score"] = round(new_peak, 4)
+    if now is not None:
+        tracking["updated_at"] = now.isoformat()
+    dossier["score_tracking"] = tracking
+    op_state.dossier_json = dossier
+
+
+def _verified_fast_lane_probe_ok(
+    session: Session,
+    space_id: UUID,
+    run: ExperimentRun,
+    op_state: OpState,
+    op_cfg: OpConfig | None = None,
+) -> tuple[bool, Any | None]:
+    """Check if run links to a verified >=2-pass probe with matching snapshot SHA256 and dual anchor (C1 + Advantage 4)."""
+    from app.platform.models import ProbeRecord
+
+    pmu = run.pmu_summary_json if isinstance(run.pmu_summary_json, dict) else {}
+    link = pmu.get("_probe_link") if isinstance(pmu.get("_probe_link"), dict) else {}
+    pid_raw = link.get("probe_id")
+    if not pid_raw or run.snapshot_id is None:
+        return False, None
+    try:
+        pid = UUID(str(pid_raw))
+    except ValueError:
+        return False, None
+    probe = session.scalar(
+        select(ProbeRecord).where(
+            ProbeRecord.space_id == space_id,
+            ProbeRecord.id == pid,
+            ProbeRecord.op_slug == run.op_slug,
+        )
+    )
+    if probe is None or probe.status != "completed" or probe.is_noise_only:
+        return False, None
+    snap = session.get(OpSnapshot, run.snapshot_id)
+    if snap is None or not (snap.archive_sha256 or "").strip():
+        return False, None
+    p_meta = probe.raw_metrics_json if isinstance(probe.raw_metrics_json, dict) else {}
+    p_sha = str(p_meta.get("snapshot_sha256") or "").strip()
+    if not p_sha or p_sha != snap.archive_sha256:
+        return False, None
+    pass_count = int(p_meta.get("pass_count") or 0)
+    if pass_count < 2:
+        return False, None
+    prof = (
+        op_cfg.bench_profile_json
+        if (op_cfg is not None and isinstance(op_cfg.bench_profile_json, dict))
+        else {}
+    )
+    raw_min_hv = prof.get("min_hv_gain", 0.0)
+    min_hv_gain = (
+        float(raw_min_hv)
+        if isinstance(raw_min_hv, (int, float))
+        and not isinstance(raw_min_hv, bool)
+        and math.isfinite(float(raw_min_hv))
+        else 0.0
+    )
+    base_hv = float(op_state.main_best_hv or 0.0)
+    p_hv = p_meta.get("hv")
+    if isinstance(p_hv, (int, float)) and not isinstance(p_hv, bool):
+        hv_ok = (
+            float(p_hv) >= (base_hv + min_hv_gain)
+            if base_hv > 0.0
+            else float(p_hv) > 0.0
+        )
+        return hv_ok, probe
+    return False, None
+
+
+def _is_probe_only_run(run: ExperimentRun | None) -> bool:
+    if run is None:
+        return False
+    pmu = run.pmu_summary_json if isinstance(run.pmu_summary_json, dict) else {}
+    return bool(pmu.get("_probe_only")) or str(run.strategy_tag or "").startswith(
+        "probe_only"
+    )
+
+
+def _probe_queue_tier(
+    session: Session,
+    sub: JudgeSubmission,
+) -> int:
+    """3-tier probe priority: P0 promote/rollback/retest < P1 candidate < P2 X-Ray/probe_only (C2)."""
+    if sub.action == "rollback_main":
+        return 0
+    if sub.action == "promote_main":
+        return 1
+    if int(sub.attempt_no or 1) >= 2:
+        return 2
+    if sub.run_id is not None:
+        run = session.get(ExperimentRun, sub.run_id)
+        if _is_probe_only_run(run):
+            return 4
+        if run is not None:
+            pmu = run.pmu_summary_json if isinstance(run.pmu_summary_json, dict) else {}
+            if isinstance(pmu.get("_probe_priority"), int):
+                return (
+                    2
+                    if pmu["_probe_priority"] <= 0
+                    else (3 if pmu["_probe_priority"] == 1 else 4)
+                )
+    return 3
 
 
 def _record_rule_feedback(
@@ -86,11 +318,148 @@ def _trigger_skill_evolution(session: Session, space_id: UUID) -> None:
     skill_engine.evolve_skills(session, space_id)
 
 
+def _effective_cooldown_seconds(submitter: JudgeSubmitter) -> int:
+    """Resolve per-submitter cooldown seconds (env override supported for multi-probe tuning)."""
+    import os as _os
+
+    raw = _os.getenv("APEX_JUDGE_COOLDOWN_SECONDS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if 0 <= val <= 3600:
+                return val
+        except ValueError:
+            pass
+    return COOLDOWN_SECONDS
+
+
 def _cooldown_remaining(submitter: JudgeSubmitter, now: datetime) -> int:
     if submitter.last_submit_at is None:
         return 0
     elapsed = (now - submitter.last_submit_at).total_seconds()
-    return max(0, int(math.ceil(COOLDOWN_SECONDS - elapsed)))
+    return max(0, int(math.ceil(_effective_cooldown_seconds(submitter) - elapsed)))
+
+
+def select_best_probe_submitter(
+    session: Session,
+    space_id: UUID,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Select the healthiest online probe submitter using least-cooldown / fewest-inflight balancing (C2)."""
+    cur = now or _utcnow()
+    submitters = list(
+        session.scalars(
+            select(JudgeSubmitter).where(
+                JudgeSubmitter.space_id == space_id,
+                JudgeSubmitter.kind == "probe",
+                JudgeSubmitter.status.in_(("online", "cooldown")),
+                JudgeSubmitter.daily_used < JudgeSubmitter.daily_limit,
+            )
+        ).all()
+    )
+    if not submitters:
+        return None
+    dispatched_counts: dict[UUID, int] = {}
+    for sub in session.scalars(
+        select(JudgeSubmission).where(
+            JudgeSubmission.space_id == space_id,
+            JudgeSubmission.target_kind == "probe",
+            JudgeSubmission.queue_status == "dispatched",
+        )
+    ).all():
+        if sub.submitter_id is not None:
+            dispatched_counts[sub.submitter_id] = (
+                dispatched_counts.get(sub.submitter_id, 0) + 1
+            )
+    submitters.sort(
+        key=lambda s: (
+            dispatched_counts.get(s.id, 0),
+            _cooldown_remaining(s, cur),
+            int(s.daily_used or 0),
+        )
+    )
+    best = submitters[0]
+    return {
+        "submitter_id": str(best.id),
+        "label": best.label,
+        "cooldown_remaining_sec": _cooldown_remaining(best, cur),
+        "in_flight": dispatched_counts.get(best.id, 0),
+        "daily_remaining": max(0, int(best.daily_limit) - int(best.daily_used)),
+    }
+
+
+def _append_kb_draft_card(
+    session: Session,
+    space_id: UUID,
+    op_state: OpState,
+    run: ExperimentRun | None,
+    *,
+    outcome: str,
+    score: float | None,
+    delta_score: float | None,
+    hv: float | None,
+    delta_hv: float | None,
+    reason: str = "",
+    now: datetime,
+) -> dict[str, Any]:
+    """Auto-generate a structured KB draft card after promotion or major rejection (Advantage 2)."""
+    from uuid import uuid4 as _uuid4
+
+    draft = {
+        "draft_id": f"draft-{str(_uuid4())[:8]}",
+        "op_slug": op_state.op_slug,
+        "archetype": op_state.archetype,
+        "outcome": outcome,
+        "strategy_tag": (run.strategy_tag if run else "") or "unnamed",
+        "hypothesis": (run.hypothesis[:240] if run and run.hypothesis else ""),
+        "run_id": str(run.id) if run is not None else None,
+        "score": round(float(score), 4) if score is not None else None,
+        "delta_score": round(float(delta_score), 4)
+        if delta_score is not None
+        else None,
+        "hv": round(float(hv), 4) if hv is not None else None,
+        "delta_hv": round(float(delta_hv), 4) if delta_hv is not None else None,
+        "when_to_apply": (
+            f"算子画像 {op_state.archetype}"
+            if outcome == "promoted"
+            else "仅在存在全新反证或不同 shape 分布时谨慎复验"
+        ),
+        "when_not_to_apply": (
+            ""
+            if outcome == "promoted"
+            else f"已实证重大驳回/反例（{reason[:120] or outcome}）"
+        ),
+        "reason": (reason or "")[:300],
+        "status": "draft",
+        "created_at": now.isoformat(),
+    }
+    dos = dict(op_state.dossier_json or {})
+    drafts = list(dos.get("kb_drafts") or [])
+    drafts.insert(0, draft)
+    dos["kb_drafts"] = drafts[:20]
+    op_state.dossier_json = dos
+    # L3 P0-2: dual-write into kb_curation_items while preserving dossier_json["kb_drafts"]
+    try:
+        from app.platform.kb_curator import enqueue_draft_from_judge
+
+        with session.begin_nested():
+            enqueue_draft_from_judge(session, space_id, op_state, run, draft)
+    except Exception:
+        pass
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=op_state.op_slug,
+        actor_name="知识蒸馏",
+        kind="kb.draft_generated",
+        severity="info",
+        summary=(
+            f"已为 {op_state.op_slug} 自动生成 KB 草稿卡（{outcome} / {draft['strategy_tag']}）"
+        ),
+        payload={"draft_id": draft["draft_id"], "outcome": outcome},
+    )
+    return draft
 
 
 def _is_cookie_expiring_soon(cookie_expires_at: datetime | None, now: datetime) -> bool:
@@ -115,6 +484,7 @@ _PROBE_REASON_ZH: dict[str, str] = {
     "auto_promote_disabled": "未开启自动晋升",
     "rollback_locked": "回滚保护锁开启",
     "main_submitter_quota_or_unavailable": "主号配额不足或离线",
+    "pending_base_hv_reanchor": "榜首突变，等待 base_rev 重锚定探针完成",
 }
 
 
@@ -417,6 +787,7 @@ def evaluate_auto_promote_main(
     failed_reasons: list[str] = []
 
     # Condition 1: All completed probe submissions for this run have status == "Pass" (>= 1 completed)
+    # OR Advantage 4 fast-lane: linked verified 2-pass probe with matching snapshot SHA256 and Δhv > 0.
     probes = list(
         session.scalars(
             select(JudgeSubmission).where(
@@ -427,26 +798,67 @@ def evaluate_auto_promote_main(
         ).all()
     )
     completed_probes = [p for p in probes if p.queue_status == "completed"]
-    if not completed_probes:
+    fast_lane_ok, fast_lane_probe = _verified_fast_lane_probe_ok(
+        session, space_id, run, op_state, op_cfg
+    )
+    if not completed_probes and not fast_lane_ok:
         failed_reasons.append("no_completed_probe_submissions")
-    else:
+    elif completed_probes:
         expected_attempts = max((p.total_attempts for p in probes), default=1)
         if len(completed_probes) < expected_attempts:
             failed_reasons.append(
                 f"incomplete_probe_attempts:{len(completed_probes)}/{expected_attempts}"
             )
-        if any(p.status != "Pass" for p in completed_probes):
+        if any(not _is_judge_pass(p.status) for p in completed_probes):
             failed_reasons.append("probe_not_all_pass")
 
-    # Condition 2: probe_median_score > main_best_score + min_gain AND hv >= main_best_hv
+    # Condition 2 (P0-2 + C3 Dual Anchor): probe_median_score > live_main_score + min_gain
+    # AND hv >= main_best_hv + min_hv_gain (prevents fake promotion after leader jumps).
+    live_main_score, _peak_score = get_effective_main_anchor(op_state)
+    prof = (
+        op_cfg.bench_profile_json if isinstance(op_cfg.bench_profile_json, dict) else {}
+    )
+    raw_min_hv = prof.get("min_hv_gain", 0.0)
+    min_hv_gain = (
+        float(raw_min_hv)
+        if isinstance(raw_min_hv, (int, float))
+        and not isinstance(raw_min_hv, bool)
+        and math.isfinite(float(raw_min_hv))
+        else 0.0
+    )
+    eff_score = run.probe_median_score
+    eff_hv = run.hv
+    if fast_lane_ok and fast_lane_probe is not None:
+        fp_meta = (
+            fast_lane_probe.raw_metrics_json
+            if isinstance(fast_lane_probe.raw_metrics_json, dict)
+            else {}
+        )
+        if eff_score is None and fast_lane_probe.score is not None:
+            eff_score = float(fast_lane_probe.score)
+        if eff_hv is None and isinstance(fp_meta.get("hv"), (int, float)):
+            eff_hv = float(fp_meta["hv"])
     if (
-        run.probe_median_score is None
-        or not math.isfinite(run.probe_median_score)
-        or run.probe_median_score <= (op_state.main_best_score + op_cfg.min_gain)
+        eff_score is None
+        or not math.isfinite(eff_score)
+        or eff_score <= (live_main_score + op_cfg.min_gain)
     ):
         failed_reasons.append("insufficient_probe_score_gain")
-    if (run.hv or 0.0) < (op_state.main_best_hv or 0.0):
+    base_hv = float(op_state.main_best_hv or 0.0)
+    if base_hv > 0.0 and eff_hv is None:
+        failed_reasons.append("hv_missing_for_dual_anchor")
+    elif (eff_hv or 0.0) < (base_hv + min_hv_gain):
         failed_reasons.append("hv_regression")
+
+    # C3: Defer auto-promotion while base_rev hv re-anchor is pending after leader jump
+    dos_raw = op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+    tr_raw = (
+        dos_raw.get("score_tracking")
+        if isinstance(dos_raw.get("score_tracking"), dict)
+        else {}
+    )
+    if tr_raw.get("needs_base_reanchor") is True:
+        failed_reasons.append("pending_base_hv_reanchor")
 
     # Condition 3: run.base_rev == op_state.base_rev
     if run.base_rev != op_state.base_rev:
@@ -642,24 +1054,67 @@ def poll_judge_submission(
 
     submitter.status = "online"
 
-    action_priority = case(
+    # C2 SQL-level 3-tier priority (avoids LIMIT starvation & N+1 run lookups):
+    # 0=rollback_main, 1=promote_main, 2=base_reanchor or grey-zone retest (no queued attempt_no=1 left),
+    # 3=candidate probe, 4=probe_only/X-Ray
+    from sqlalchemy.orm import aliased
+
+    sibling_attempt1 = aliased(JudgeSubmission)
+    has_queued_attempt1 = (
+        select(sibling_attempt1.id)
+        .where(
+            sibling_attempt1.space_id == JudgeSubmission.space_id,
+            sibling_attempt1.run_id == JudgeSubmission.run_id,
+            sibling_attempt1.action == "probe",
+            sibling_attempt1.queue_status == "queued",
+            sibling_attempt1.attempt_no == 1,
+        )
+        .exists()
+    )
+    tier_expr = case(
         (JudgeSubmission.action == "rollback_main", 0),
         (JudgeSubmission.action == "promote_main", 1),
-        else_=2,
+        (ExperimentRun.strategy_tag == "probe_only:base_reanchor", 2),
+        (
+            (JudgeSubmission.attempt_no >= 2)
+            & JudgeSubmission.run_id.is_not(None)
+            & ~has_queued_attempt1,
+            2,
+        ),
+        (ExperimentRun.strategy_tag.like("probe_only%"), 4),
+        else_=3,
     )
 
     while True:
-        sub = session.scalar(
-            select(JudgeSubmission)
-            .where(
-                JudgeSubmission.space_id == space_id,
-                JudgeSubmission.target_kind == submitter.kind,
-                JudgeSubmission.queue_status == "queued",
-            )
-            .order_by(action_priority.asc(), JudgeSubmission.created_at.asc())
-            .with_for_update(skip_locked=True)
-            .limit(1)
+        ordered_ids = list(
+            session.scalars(
+                select(JudgeSubmission.id)
+                .outerjoin(ExperimentRun, JudgeSubmission.run_id == ExperimentRun.id)
+                .where(
+                    JudgeSubmission.space_id == space_id,
+                    JudgeSubmission.target_kind == submitter.kind,
+                    JudgeSubmission.queue_status == "queued",
+                )
+                .order_by(
+                    tier_expr.asc(),
+                    JudgeSubmission.created_at.asc(),
+                    JudgeSubmission.attempt_no.asc(),
+                )
+                .limit(64)
+            ).all()
         )
+        sub: JudgeSubmission | None = None
+        for cand_id in ordered_ids:
+            sub = session.scalar(
+                select(JudgeSubmission)
+                .where(
+                    JudgeSubmission.id == cand_id,
+                    JudgeSubmission.queue_status == "queued",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if sub is not None:
+                break
         if sub is None:
             session.flush()
             return None
@@ -722,12 +1177,14 @@ def poll_judge_submission(
         base_info = resolve_base_tarball_and_patches(
             session, space_id, sub.op_slug, snap
         )
+        problem_object_id = resolve_problem_object_id(op_cfg, sub.op_slug)
         return {
             "submission_row_id": str(sub.id),
             "action": sub.action,
             "target_kind": sub.target_kind,
             "op_slug": sub.op_slug,
             "problem_id": op_cfg.problem_id if op_cfg is not None else None,
+            "problem_object_id": problem_object_id,
             "run_id": str(sub.run_id) if sub.run_id else None,
             "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
             "snapshot_rev": snap.rev if snap is not None else None,
@@ -742,12 +1199,45 @@ def poll_judge_submission(
         }
 
 
+def _compute_vis_score(
+    vis_times: dict[str, Any] | None, best_times: dict[str, Any] | None
+) -> float | None:
+    """Compute visible testcase mean speedup score (0..100+) for node speed classification."""
+    if not isinstance(vis_times, dict) or not isinstance(best_times, dict):
+        return None
+    ratios: list[float] = []
+    for k, tv in vis_times.items():
+        bv = best_times.get(k)
+        if (
+            isinstance(tv, (int, float))
+            and not isinstance(tv, bool)
+            and isinstance(bv, (int, float))
+            and not isinstance(bv, bool)
+            and float(tv) > 0.0
+            and float(bv) > 0.0
+            and math.isfinite(float(tv))
+            and math.isfinite(float(bv))
+        ):
+            ratios.append(float(bv) / float(tv))
+    if not ratios:
+        return None
+    return round((sum(ratios) / len(ratios)) * 100.0, 4)
+
+
 def _sync_probe_ledger(
     session: Session,
     sub: JudgeSubmission,
     run: ExperimentRun | None,
+    *,
+    vis_score: float | None = None,
 ) -> None:
     from app.platform import probes
+
+    effective_vis_score = (
+        float(vis_score)
+        if vis_score is not None and math.isfinite(float(vis_score))
+        else _compute_vis_score(sub.vis_times_json, sub.best_times_json)
+    )
 
     raw_link = (run.pmu_summary_json or {}).get("_probe_link") if run else None
     probe_link = raw_link if isinstance(raw_link, dict) else {}
@@ -776,6 +1266,7 @@ def _sync_probe_ledger(
                 vis_times=sub.vis_times_json,
                 est_hid=sub.est_hid,
                 hv=sub.hv,
+                vis_score=effective_vis_score,
                 status=sub.status or "UNKNOWN",
                 hypothesis=run.hypothesis if run else "",
                 run_id=sub.run_id,
@@ -799,10 +1290,23 @@ def _sync_probe_ledger(
         return
 
     scored = [row for row in batch if row.queue_status == "completed"]
-    passed = all((row.status or "").strip().lower() == "pass" for row in scored)
+    passed = all(_is_judge_pass(row.status) for row in scored)
     scores = [row.score for row in scored if row.score is not None]
+    pass_count = sum(
+        1 for row in scored if _is_judge_pass(row.status) and row.score is not None
+    )
     est_hids = [row.est_hid for row in scored if row.est_hid is not None]
     hvs = [row.hv for row in scored if row.hv is not None]
+    vis_scores = [
+        vs
+        for vs in (
+            _compute_vis_score(row.vis_times_json, row.best_times_json)
+            for row in scored
+        )
+        if vs is not None
+    ]
+    if not vis_scores and effective_vis_score is not None:
+        vis_scores = [effective_vis_score]
     probes.record_probe_from_judge(
         session,
         sub.space_id,
@@ -812,12 +1316,14 @@ def _sync_probe_ledger(
         vis_times=None,
         est_hid=statistics.median(est_hids) if est_hids else None,
         hv=statistics.median(hvs) if hvs else None,
+        vis_score=statistics.median(vis_scores) if vis_scores else None,
         status="Pass"
         if passed and len(scores) == sub.total_attempts
         else "BATCH_FAILED",
         hypothesis=run.hypothesis if run else "",
         run_id=sub.run_id,
         total_attempts=sub.total_attempts,
+        pass_count=pass_count,
         **scope,
     )
 
@@ -834,6 +1340,7 @@ def report_judge_submission(
     best_times: dict[str, Any] | None = None,
     est_hid: float | None = None,
     hv: float | None = None,
+    vis_score: float | None = None,
     error_message: str = "",
     daily_used: int | None = None,
     cookie_expires_at: datetime | None = None,
@@ -925,9 +1432,48 @@ def report_judge_submission(
     applied_rules = [str(r) for r in (run.applied_rule_ids_json or [])] if run else []
 
     if sub.action == "probe":
-        _sync_probe_ledger(session, sub, run)
+        _sync_probe_ledger(session, sub, run, vis_score=vis_score)
 
     if is_dispatch_error:
+        # Round-2 fix HIGH #2: clear needs_base_reanchor if base_reanchor fails dispatch so promote is not deadlocked
+        if (
+            sub.action == "probe"
+            and run is not None
+            and op_state is not None
+            and str(run.strategy_tag or "").startswith("probe_only:base_reanchor")
+        ):
+            _resolve_base_reanchor_flag(
+                session,
+                space_id,
+                op_state,
+                run,
+                hv=None,
+                now=now,
+                failure_reason=f"dispatch_error:{sub.status}",
+            )
+        # MEDIUM #11: Unblock reserved ProbeRecord immediately on dispatch error
+        if sub.action == "probe" and run is not None:
+            from app.platform.models import ProbeRecord
+
+            raw_link = (run.pmu_summary_json or {}).get("_probe_link")
+            pid_raw = raw_link.get("probe_id") if isinstance(raw_link, dict) else None
+            if pid_raw:
+                try:
+                    p_row = session.scalar(
+                        select(ProbeRecord).where(
+                            ProbeRecord.space_id == space_id,
+                            ProbeRecord.id == UUID(str(pid_raw)),
+                            ProbeRecord.status.in_(("reserved", "running")),
+                        )
+                    )
+                    if p_row is not None:
+                        p_row.status = "failed"
+                        p_row.conclusion = (
+                            f"派发异常（{sub.status}）：{sub.error_message}"
+                        )[:600]
+                        p_row.updated_at = now
+                except ValueError:
+                    pass
         if run is not None:
             run.fail_reason = (error_message or f"Local dispatch error ({sub.status})")[
                 :500
@@ -1071,12 +1617,199 @@ def report_judge_submission(
         valid_hids = [p.est_hid for p in finished if p.est_hid is not None]
         valid_hvs = [p.hv for p in finished if p.hv is not None]
 
+        # P2-1: Parse/tool error isolation — Pass with score=None must NOT pollute no_gain_streak
+        if (
+            _is_judge_pass(sub.status)
+            and not valid_scores
+            and all(_is_judge_pass(p.status) for p in finished)
+        ):
+            if str(run.strategy_tag or "").startswith("probe_only:base_reanchor"):
+                _resolve_base_reanchor_flag(
+                    session,
+                    space_id,
+                    op_state,
+                    run,
+                    hv=None,
+                    now=now,
+                    failure_reason="parse_error:missing_score",
+                )
+            run.decision = "parse_error"
+            run.next_action = "retry_measurement"
+            run.fail_reason = "PARSE_ERROR: judge returned Pass without numeric score"
+            run.updated_at = now
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=run.op_slug,
+                actor_name="提测仲裁",
+                kind="judge.parse_error",
+                severity="warn",
+                summary=(
+                    f"{run.op_slug} 探针返回 Pass 但缺失有效 score（PARSE_ERROR），"
+                    "已隔离，不计入 no_gain_streak"
+                ),
+                payload={
+                    "run_id": str(run.id),
+                    "submission_row_id": str(sub.id),
+                    "error_class": "PARSE_ERROR",
+                },
+            )
+            session.flush()
+            return {
+                "submission_row_id": str(sub.id),
+                "action": "probe",
+                "status": sub.status,
+                "score": None,
+                "error_code": "PARSE_ERROR",
+                "run_decision": run.decision,
+                "next_action": run.next_action,
+                "base_rev": op_state.base_rev,
+                "main_best_score": op_state.main_best_score,
+                "bench_mode": op_state.bench_mode,
+                "rollback_locked": op_cfg.rollback_locked if op_cfg else False,
+            }
+
         if valid_scores:
             run.probe_median_score = float(statistics.median(valid_scores))
         if valid_hids:
             run.est_hid = float(statistics.median(valid_hids))
         if valid_hvs:
             run.hv = float(statistics.median(valid_hvs))
+
+        # P1-1: probe_only / X-Ray runs record facts directly without entering promotion or escalation
+        if _is_probe_only_run(run):
+            run.decision = "probe_only_completed"
+            run.next_action = "continue"
+            run.fail_reason = ""
+            run.updated_at = now
+            # C3 (Round-2 fix HIGH #2): resolve base_reanchor flag on both success and failure to avoid permanent deadlock
+            if str(run.strategy_tag or "").startswith("probe_only:base_reanchor"):
+                _resolve_base_reanchor_flag(
+                    session,
+                    space_id,
+                    op_state,
+                    run,
+                    hv=run.hv if _is_judge_pass(sub.status) else None,
+                    now=now,
+                    failure_reason=""
+                    if (_is_judge_pass(sub.status) and run.hv is not None)
+                    else f"reanchor_incomplete:{sub.status}",
+                )
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=run.op_slug,
+                actor_name=run.author_name or "提测仲裁",
+                kind="judge.probe_only_completed",
+                severity="info",
+                summary=(
+                    f"{run.op_slug} 轻量探针完成（{sub.status}，score={run.probe_median_score}，hv={run.hv}）"
+                ),
+                payload={
+                    "run_id": str(run.id),
+                    "score": run.probe_median_score,
+                    "hv": run.hv,
+                    "est_hid": run.est_hid,
+                },
+            )
+            session.flush()
+            return {
+                "submission_row_id": str(sub.id),
+                "action": "probe",
+                "status": sub.status,
+                "score": sub.score,
+                "probe_median_score": run.probe_median_score,
+                "hv": run.hv,
+                "est_hid": run.est_hid,
+                "run_decision": run.decision,
+                "next_action": run.next_action,
+                "base_rev": op_state.base_rev,
+                "main_best_score": op_state.main_best_score,
+                "bench_mode": op_state.bench_mode,
+                "rollback_locked": op_cfg.rollback_locked if op_cfg else False,
+            }
+
+        # P1-2 + C2: Grey-zone auto 2-run retest (strictly triggered on grey zone or Δscore/Δhv conflict)
+        if (
+            expected_total == 1
+            and _is_judge_pass(sub.status)
+            and run.probe_median_score is not None
+            and op_cfg is not None
+        ):
+            live_anchor, _peak_anchor = get_effective_main_anchor(op_state)
+            delta_score = float(run.probe_median_score) - live_anchor
+            base_hv_val = float(op_state.main_best_hv or 0.0)
+            delta_hv = (
+                float(run.hv) - base_hv_val
+                if (run.hv is not None and base_hv_val > 0.0)
+                else None
+            )
+            threshold_score = live_anchor + float(op_cfg.min_gain)
+            clear_win = delta_score >= CLEAR_WIN_SCORE_DELTA and (
+                delta_hv is None or delta_hv >= CLEAR_WIN_HV_DELTA
+            )
+            in_grey_zone = (
+                abs(float(run.probe_median_score) - threshold_score)
+                <= GREY_ZONE_HALF_WIDTH
+            )
+            sign_conflict = delta_hv is not None and (
+                (delta_score > 0 and delta_hv < -SIGN_CONFLICT_HV_EPS)
+                or (delta_score < 0 and delta_hv > SIGN_CONFLICT_HV_EPS)
+            )
+            if (in_grey_zone or sign_conflict) and not clear_win:
+                for p in all_probes:
+                    p.total_attempts = 2
+                retest_sub = JudgeSubmission(
+                    space_id=space_id,
+                    op_slug=run.op_slug,
+                    run_id=run.id,
+                    action="probe",
+                    target_kind="probe",
+                    snapshot_id=run.snapshot_id,
+                    queue_status="queued",
+                    attempt_no=2,
+                    total_attempts=2,
+                )
+                session.add(retest_sub)
+                reason_tag = "sign_conflict" if sign_conflict else "grey_zone"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=run.op_slug,
+                    actor_name="提测仲裁",
+                    kind="judge.grey_zone_retest_queued",
+                    severity="info",
+                    summary=(
+                        f"{run.op_slug} 探针落入{'Δscore/Δhv 冲突' if sign_conflict else '灰区'}"
+                        f"（score={run.probe_median_score:.2f} vs 阈值 {threshold_score:.2f}），"
+                        "已自动追加 P0 第 2 次复测"
+                    ),
+                    payload={
+                        "run_id": str(run.id),
+                        "reason": reason_tag,
+                        "delta_score": round(delta_score, 4),
+                        "delta_hv": round(delta_hv, 4)
+                        if delta_hv is not None
+                        else None,
+                    },
+                )
+                session.flush()
+                return {
+                    "submission_row_id": str(sub.id),
+                    "action": "probe",
+                    "status": sub.status,
+                    "score": sub.score,
+                    "run_decision": run.decision,
+                    "next_action": run.next_action,
+                    "attempts_done": 1,
+                    "total_attempts": 2,
+                    "grey_zone_retest_queued": True,
+                    "retest_reason": reason_tag,
+                    "base_rev": op_state.base_rev,
+                    "main_best_score": live_anchor,
+                    "bench_mode": op_state.bench_mode,
+                    "rollback_locked": op_cfg.rollback_locked,
+                }
 
         prev_hv = op_state.main_best_hv if op_state.main_best_hv > 0.0 else None
         is_ce = detect_counterexample(
@@ -1185,6 +1918,32 @@ def report_judge_submission(
                 },
             )
         else:
+            # P0-2: Refresh live board score right before 6-condition promotion check (skipped in pytest)
+            import os as _os
+
+            if _os.getenv(
+                "APEX_AUTO_INITIAL_BOARD_SYNC", "1"
+            ) != "0" and not _os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    workflow_svc.sync_board_for_space(
+                        session,
+                        space_id,
+                        op_slug=run.op_slug,
+                        actor_name="晋升前实时同步",
+                        overwrite_scores=True,
+                    )
+                    session.refresh(op_state)
+                except Exception as sync_exc:
+                    emit_activity(
+                        session,
+                        space_id=space_id,
+                        op_slug=run.op_slug,
+                        actor_name="提测仲裁",
+                        kind="board.sync_failed_pre_promote",
+                        severity="warn",
+                        summary=f"{run.op_slug} 晋升前实时榜同步失败：{str(sync_exc)[:160]}",
+                        payload={"error": str(sync_exc)[:300]},
+                    )
             approved, failed_reasons = evaluate_auto_promote_main(
                 session, space_id, run
             )
@@ -1289,6 +2048,47 @@ def report_judge_submission(
                     succeeded=False,
                     is_counterexample=bool(run.is_counterexample),
                 )
+                live_rej, _peak_rej = get_effective_main_anchor(op_state)
+                d_score_rej = (
+                    float(run.probe_median_score) - live_rej
+                    if run.probe_median_score is not None
+                    else None
+                )
+                d_hv_rej = (
+                    float(run.hv) - float(op_state.main_best_hv or 0.0)
+                    if (
+                        run.hv is not None and float(op_state.main_best_hv or 0.0) > 0.0
+                    )
+                    else None
+                )
+                if bool(run.is_counterexample) or (
+                    d_score_rej is not None and d_score_rej <= -2.0
+                ):
+                    _append_kb_draft_card(
+                        session,
+                        space_id,
+                        op_state,
+                        run,
+                        outcome="major_rejection",
+                        score=run.probe_median_score,
+                        delta_score=d_score_rej,
+                        hv=run.hv,
+                        delta_hv=d_hv_rej,
+                        reason=reason_str,
+                        now=now,
+                    )
+                if getattr(run, "command_task_id", None) is not None:
+                    try:
+                        from app.platform.command_center.dispatcher import (
+                            close_linked_command_task,
+                        )
+
+                        with session.begin_nested():
+                            close_linked_command_task(
+                                session, space_id, run, actor_id="judge"
+                            )
+                    except Exception:
+                        pass
                 med_txt = (
                     f"{run.probe_median_score:.2f}"
                     if run.probe_median_score is not None
@@ -1314,9 +2114,9 @@ def report_judge_submission(
                 )
 
     elif sub.action == "promote_main" and op_state is not None:
-        prev_main_best = float(op_state.main_best_score)
+        prev_main_best, prev_peak_best = get_effective_main_anchor(op_state)
         if (
-            sub.status == "Pass"
+            _is_judge_pass(sub.status)
             and sub.score is not None
             and sub.score > prev_main_best
         ):
@@ -1339,6 +2139,12 @@ def report_judge_submission(
                 op_state.base_rev = int(op_state.base_rev) + 1
 
             op_state.main_best_score = float(sub.score)
+            _update_score_tracking(
+                op_state,
+                live_score=float(sub.score),
+                peak_score=max(prev_peak_best, float(sub.score)),
+                now=now,
+            )
             if sub.hv is not None:
                 op_state.main_best_hv = float(sub.hv)
             elif run is not None and run.hv is not None:
@@ -1436,9 +2242,34 @@ def report_judge_submission(
                 succeeded=True,
                 is_counterexample=False,
             )
+            _append_kb_draft_card(
+                session,
+                space_id,
+                op_state,
+                run,
+                outcome="promoted",
+                score=float(sub.score),
+                delta_score=float(sub.score) - prev_main_best,
+                hv=sub.hv if sub.hv is not None else (run.hv if run else None),
+                delta_hv=None,
+                reason="main_judge_promoted",
+                now=now,
+            )
+            if run is not None and getattr(run, "command_task_id", None) is not None:
+                try:
+                    from app.platform.command_center.dispatcher import (
+                        close_linked_command_task,
+                    )
+
+                    with session.begin_nested():
+                        close_linked_command_task(
+                            session, space_id, run, actor_id="judge"
+                        )
+                except Exception:
+                    pass
             _trigger_skill_evolution(session, space_id)
 
-        elif sub.status != "Pass" or (
+        elif not _is_judge_pass(sub.status) or (
             sub.score is not None
             and sub.score < (prev_main_best - DEFAULT_MAIN_DROP_ROLLBACK)
         ):
@@ -1475,8 +2306,8 @@ def report_judge_submission(
             score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"
             trigger_desc = (
                 f"主号未 Pass（{sub.status}）"
-                if sub.status != "Pass"
-                else f"主号掉分超过阈值（{score_txt} vs 历史最高 {prev_main_best:.2f}）"
+                if not _is_judge_pass(sub.status)
+                else f"主号掉分超过阈值（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
             )
             emit_activity(
                 session,
@@ -1523,7 +2354,7 @@ def report_judge_submission(
                 severity="warn",
                 summary=(
                     f"{sub.op_slug} 主号 Pass 但未创新高"
-                    f"（{score_txt} vs 历史最高 {prev_main_best:.2f}）"
+                    f"（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
                 ),
                 payload={"score": sub.score, "prev_best": prev_main_best},
             )
@@ -1577,6 +2408,7 @@ def report_local_submission(
     best_times: dict[str, Any] | None = None,
     est_hid: float | None = None,
     hv: float | None = None,
+    vis_score: float | None = None,
     run_id: UUID | None = None,
     note: str = "",
 ) -> dict[str, Any]:
@@ -1629,6 +2461,7 @@ def report_local_submission(
         best_times=best_times,
         est_hid=est_hid,
         hv=hv,
+        vis_score=vis_score,
     )
 
     kind_zh = "主号" if target_kind == "main" else "探针"
@@ -1796,9 +2629,23 @@ def list_judge_status(
         ),
     }
 
+    probe_subs = [
+        s
+        for s in submitters
+        if s.kind == "probe" and s.status in {"online", "cooldown"}
+    ]
+    cooldowns = [_cooldown_remaining(s, now) for s in probe_subs]
+    probe_pool_summary = {
+        "online_count": len(probe_subs),
+        "ready_count": sum(1 for c in cooldowns if c == 0),
+        "next_ready_in_sec": min(cooldowns) if cooldowns else None,
+        "recommended": select_best_probe_submitter(session, space_id, now=now),
+    }
+
     return {
         "submitters": [_serialize_submitter(s, now) for s in submitters],
         "submissions": [_serialize_submission(s) for s in submissions],
         "queue": [_serialize_submission(s) for s in all_active],
         "queue_counts": queue_counts,
+        "probe_pool_summary": probe_pool_summary,
     }

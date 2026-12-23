@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -92,7 +92,33 @@ def _reusable_probe_conditions():
     )
 
 
+def _classify_node_speed(
+    rec: ProbeRecord, *, baseline_vis_score: float | None = None
+) -> str | None:
+    """Tag completed probes as fast_node / mid_node / slow_node from vis_score (Advantage 3)."""
+    meta = rec.raw_metrics_json if isinstance(rec.raw_metrics_json, dict) else {}
+    vis_score = meta.get("vis_score")
+    if isinstance(vis_score, (int, float)) and not isinstance(vis_score, bool):
+        vs = float(vis_score)
+        if baseline_vis_score is not None and baseline_vis_score > 0.0:
+            delta = vs - float(baseline_vis_score)
+            if delta >= 2.0:
+                return "fast_node"
+            if delta <= -2.0:
+                return "slow_node"
+            return "mid_node"
+        if vs >= 76.0:
+            return "fast_node"
+        if vs >= 70.0:
+            return "mid_node"
+        return "slow_node"
+    if rec.node_noise_tag in {"fast_node", "mid_node", "slow_node"}:
+        return rec.node_noise_tag
+    return None
+
+
 def _serialize_record(rec: ProbeRecord) -> dict[str, Any]:
+    meta = rec.raw_metrics_json if isinstance(rec.raw_metrics_json, dict) else {}
     return {
         "id": str(rec.id),
         "space_id": str(rec.space_id),
@@ -112,9 +138,11 @@ def _serialize_record(rec: ProbeRecord) -> dict[str, Any]:
         "score": rec.score,
         "vis_times": rec.vis_times_json,
         "est_hid": rec.est_hid,
+        "hv": meta.get("hv"),
         "node_noise_tag": rec.node_noise_tag,
+        "node_speed_band": _classify_node_speed(rec),
         "is_noise_only": bool(rec.is_noise_only),
-        "raw_metrics": dict(rec.raw_metrics_json or {}),
+        "raw_metrics": dict(meta),
         "conclusion": rec.conclusion,
         "created_at": rec.created_at.isoformat() if rec.created_at else None,
         "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
@@ -370,6 +398,58 @@ def reserve_probe(
                 ),
                 "in_flight_record": _serialize_record(in_flight),
             }
+
+    # Advantage 1 (Round-2 fix HIGH #1): Enforce soft_probe_cap AFTER dedup/in-flight reuse and stale expiry
+    if not force and not is_xray_probe_flag:
+        from app.platform.models import OpConfig
+        from app.platform.ranking import default_soft_probe_cap
+
+        op_cfg = session.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+            )
+        )
+        if op_cfg is not None:
+            cfg_prof = (
+                op_cfg.bench_profile_json
+                if isinstance(op_cfg.bench_profile_json, dict)
+                else {}
+            )
+            soft_cap = cfg_prof.get("soft_probe_cap")
+            if not isinstance(soft_cap, int) or isinstance(soft_cap, bool):
+                soft_cap = default_soft_probe_cap(op_cfg.difficulty_weight)
+            if isinstance(soft_cap, int) and soft_cap > 0:
+                used_count = int(
+                    session.scalar(
+                        select(func.count(ProbeRecord.id)).where(
+                            ProbeRecord.space_id == space_id,
+                            ProbeRecord.op_slug == clean_op,
+                            ProbeRecord.is_noise_only.is_(False),
+                            or_(
+                                ProbeRecord.status == "completed",
+                                and_(
+                                    ProbeRecord.status.in_(("reserved", "running")),
+                                    ProbeRecord.created_at >= cutoff,
+                                ),
+                            ),
+                            ~ProbeRecord.raw_metrics_json.has_key("_judge_sample"),
+                        )
+                    )
+                    or 0
+                )
+                if used_count >= soft_cap:
+                    return {
+                        "ok": False,
+                        "action": "SOFT_PROBE_CAP_REACHED",
+                        "reused": False,
+                        "error_code": "SOFT_PROBE_CAP_REACHED",
+                        "probe_count": used_count,
+                        "soft_probe_cap": soft_cap,
+                        "message": (
+                            f"{clean_op} 已触及探针软上限（{used_count}/{soft_cap}），"
+                            "请优先将配额留给 ×3/×2 高权重题；若确需突破请传 force=true。"
+                        ),
+                    }
 
     wo_meta: dict[str, Any] = {}
     if directive_id is not None:
@@ -819,6 +899,51 @@ def complete_probe(
                 d_row.criteria_json = c_json
         if verified_ids:
             session.flush()
+    if (
+        st == "completed"
+        and rec.probe_kind == "shape_bisect"
+        and isinstance(raw_metrics, dict)
+    ):
+        hmap = raw_metrics.get("headroom_map")
+        bweights = raw_metrics.get("bucket_weights")
+        if isinstance(hmap, list) or isinstance(bweights, dict):
+            from app.platform.models import OpConfig, OpState
+
+            op_st = session.scalar(
+                select(OpState)
+                .where(OpState.space_id == space_id, OpState.op_slug == rec.op_slug)
+                .with_for_update()
+            )
+            op_cfg = session.scalar(
+                select(OpConfig)
+                .where(OpConfig.space_id == space_id, OpConfig.op_slug == rec.op_slug)
+                .with_for_update()
+            )
+            if op_st is not None and isinstance(hmap, list):
+                dos = dict(op_st.dossier_json or {})
+                dos["headroom_map"] = hmap[:16]
+                op_st.dossier_json = dos
+            clean_bw = (
+                {
+                    str(k): float(v)
+                    for k, v in bweights.items()
+                    if isinstance(v, (int, float))
+                    and not isinstance(v, bool)
+                    and math.isfinite(float(v))
+                    and float(v) >= 0.0
+                }
+                if isinstance(bweights, dict)
+                else {}
+            )
+            if op_cfg is not None and (isinstance(hmap, list) or clean_bw):
+                prof = dict(op_cfg.bench_profile_json or {})
+                if isinstance(hmap, list):
+                    prof["headroom_map"] = hmap[:16]
+                if clean_bw:
+                    prof["bucket_weights"] = clean_bw
+                prof["profile_version"] = int(prof.get("profile_version") or 1) + 1
+                op_cfg.bench_profile_json = prof
+            session.flush()
     if st in {"completed", "failed", "cancelled"}:
         _close_command_center_probe_tasks(
             session,
@@ -890,7 +1015,7 @@ def record_judge_probe_sample(
         if linked is not None
         else normalize_signature(kind, target_signature or f"judge_probe:{sub.run_id}")
     )
-    passed = (sub.status or "").strip().lower() == "pass"
+    passed = (sub.status or "").strip().lower() in {"pass", "accepted"}
     session.add(
         ProbeRecord(
             space_id=sub.space_id,
@@ -939,6 +1064,8 @@ def record_probe_from_judge(
     environment: dict[str, Any] | None = None,
     run_id: UUID | None = None,
     total_attempts: int | None = None,
+    pass_count: int | None = None,
+    vis_score: float | None = None,
 ) -> dict[str, Any]:
     """Auto-sync completed probe judge submissions into the unified probe ledger (savepoint-isolated)."""
     try:
@@ -1005,7 +1132,12 @@ def record_probe_from_judge(
                 conclusion_parts.append(f"h/v={hv:.3f}")
             if hypothesis:
                 conclusion_parts.append(f"假设：{hypothesis[:180]}")
-            passed = (status or "").strip().lower() == "pass"
+            passed = (status or "").strip().lower() in {"pass", "accepted"}
+            effective_pass_count = (
+                int(pass_count)
+                if pass_count is not None
+                else (1 if passed and score is not None else 0)
+            )
             result = complete_probe(
                 session,
                 space_id,
@@ -1019,7 +1151,16 @@ def record_probe_from_judge(
                 score=score,
                 vis_times=vis_times,
                 est_hid=est_hid,
-                raw_metrics={"hv": hv, "judge_status": status},
+                raw_metrics={
+                    "hv": hv,
+                    "judge_status": status,
+                    "pass_count": effective_pass_count,
+                    **(
+                        {"vis_score": round(float(vis_score), 4)}
+                        if vis_score is not None and math.isfinite(float(vis_score))
+                        else {}
+                    ),
+                },
                 conclusion=" · ".join(conclusion_parts),
                 actor_name=actor_name,
                 is_maintainer=True,

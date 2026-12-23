@@ -307,6 +307,43 @@ def process_one(
 BOARD_SYNC_INTERVAL_SEC = 150.0
 SKILL_EVOLVE_INTERVAL_SEC = 60.0
 COMMANDER_SCAN_INTERVAL_SEC = 60.0
+KB_CURATION_SCAN_INTERVAL_SEC = 6 * 3600.0
+
+
+def _kb_curator_enabled() -> bool:
+    import os
+
+    return os.getenv("APEX_KB_CURATOR_ENABLED", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def process_one_kb_curation(engine) -> bool:
+    """Process one pending KB curation item deterministically."""
+    if not _kb_curator_enabled():
+        return False
+    from app.platform.kb_curator import process_one_curation_cycle
+
+    return process_one_curation_cycle(engine)
+
+
+def run_kb_curation_scan_all(engine) -> None:
+    """Run periodic KB curation scans across all spaces."""
+    if not _kb_curator_enabled():
+        return
+    from app.platform.kb_curator import run_periodic_curation_scan
+
+    with Session(engine) as session:
+        space_ids = list(session.scalars(select(Space.id)))
+    for space_id in space_ids:
+        try:
+            with Session(engine) as session, session.begin():
+                run_periodic_curation_scan(session, space_id)
+        except Exception:
+            logger.exception("KB curation scan failed for space %s", space_id)
 
 
 def run_platform_maintenance(
@@ -382,7 +419,7 @@ def run_platform_maintenance(
                 if sync_board:
                     sync_fn = getattr(workflow, "sync_board_for_space", None)
                     if callable(sync_fn):
-                        sync_fn(session, space_id)
+                        sync_fn(session, space_id, overwrite_scores=True)
                         summary["boards_synced"] += 1
         except Exception:
             logger.exception("Platform maintenance failed for space %s", space_id)
@@ -466,6 +503,7 @@ def main() -> None:
     last_board_sync: float | None = None
     last_skill_evolve: float | None = None
     last_commander_scan: float | None = None
+    last_kb_curation_scan: float | None = None
     from app.platform.command_center.council_worker import process_one_council
 
     council = None
@@ -518,7 +556,23 @@ def main() -> None:
             except Exception:
                 logger.exception("Supervisor worker cycle failed")
                 supervisor_processed = False
+            try:
+                kb_curation_processed = process_one_kb_curation(engine)
+            except Exception:
+                logger.exception("KB curation worker cycle failed")
+                kb_curation_processed = False
             now = time.monotonic()
+            should_scan_kb_curation = (
+                args.once
+                or last_kb_curation_scan is None
+                or (now - last_kb_curation_scan) >= KB_CURATION_SCAN_INTERVAL_SEC
+            )
+            if should_scan_kb_curation:
+                try:
+                    run_kb_curation_scan_all(engine)
+                except Exception:
+                    logger.exception("Periodic KB curation scan failed")
+                last_kb_curation_scan = now
             should_sync_board = (
                 args.once
                 or last_board_sync is None
@@ -557,6 +611,7 @@ def main() -> None:
                 command_center_processed
                 or command_center_task_processed
                 or supervisor_processed
+                or kb_curation_processed
             ):
                 # The worker loop reports this through normal logging and then
                 # immediately checks for another queued dialogue message.

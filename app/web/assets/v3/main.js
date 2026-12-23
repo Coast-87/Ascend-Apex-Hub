@@ -1,0 +1,241 @@
+/* Ascend Apex Smart Workbench v3 Entrypoint: Auth Boot, View Routing, Theme & Live SSE */
+
+import {
+  apiFetch,
+  byId,
+  clear,
+  el,
+  fmtRole,
+  greetingText,
+  showToast,
+  state,
+} from './api.js';
+import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js';
+import { initCompute, loadComputeView } from './compute.js';
+import { initHome, loadHomeView } from './home.js';
+import { initKb, loadKbView } from './kb.js';
+import { initModals } from './modals.js';
+import { initSettings, loadSettingsView } from './settings.js';
+
+const THEME_KEY = 'apex-theme';
+const VIEW_TITLES = {
+  ai: 'AI 指挥台',
+  kb: '知识库',
+  compute: '算力与流水',
+  settings: '设置与成员',
+};
+
+let sseSource = null;
+let sseRefreshTimer = null;
+let sseReadyAt = 0;
+
+function applyTheme(theme) {
+  const mode = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = mode;
+  byId('theme-label').textContent = mode === 'dark' ? '浅色外观' : '深色外观';
+  try {
+    localStorage.setItem(THEME_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function bootSession() {
+  const me = await apiFetch('/api/v1/auth/me');
+  if (!me?.authenticated) {
+    window.location.replace('/login');
+    return false;
+  }
+  state.me = me;
+  const workspaces = Array.isArray(me.workspaces) ? me.workspaces : [];
+  const activeWs = me.active_workspace || workspaces[0] || null;
+  state.activeWorkspace = activeWs;
+  state.isCaptain = activeWs?.role === 'maintainer';
+
+  const teamLabel = (ws) => ws?.team_name || ws?.team_slug || '当前战队';
+  const staticTeam = byId('team-name-static');
+  const switcher = byId('team-switcher');
+  if (workspaces.length <= 1) {
+    staticTeam.textContent = teamLabel(activeWs);
+    staticTeam.hidden = false;
+    switcher.hidden = true;
+  } else {
+    staticTeam.hidden = true;
+    clear(switcher);
+    for (const ws of workspaces) {
+      const opt = el('option', '', teamLabel(ws));
+      opt.value = `${ws.space_id}::${ws.team_id}`;
+      if (
+        activeWs &&
+        String(ws.space_id) === String(activeWs.space_id) &&
+        String(ws.team_id) === String(activeWs.team_id)
+      ) {
+        opt.selected = true;
+      }
+      switcher.appendChild(opt);
+    }
+    switcher.hidden = false;
+  }
+
+  const displayName = me.user?.display_name || me.user?.username || '成员';
+  byId('user-avatar').textContent = displayName.slice(0, 1).toUpperCase();
+  byId('user-name').textContent = displayName;
+  byId('user-role-badge').textContent = fmtRole(activeWs?.role);
+  return true;
+}
+
+function resolveInitialView() {
+  const hash = (window.location.hash || '').replace(/^#/, '').toLowerCase();
+  if (hash === 'commander' || hash === 'ai') return 'ai';
+  if (hash === 'team' || hash === 'kb') return 'kb';
+  if (hash === 'compute') return 'compute';
+  if (hash === 'settings' || hash === 'members') return 'settings';
+  return 'home';
+}
+
+async function activateView(viewName, opts = {}) {
+  const target = ['home', 'ai', 'kb', 'compute', 'settings'].includes(viewName) ? viewName : 'home';
+  if (target !== 'ai') stopAiPoll();
+  state.activeView = target;
+  window.history.replaceState(null, '', `#${target}`);
+
+  document.querySelectorAll('.navitem[data-view]').forEach((btn) => {
+    const isAct = btn.dataset.view === target;
+    btn.classList.toggle('active', isAct);
+    if (btn.getAttribute('role') === 'tab') {
+      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
+    }
+  });
+  for (const name of ['home', 'ai', 'kb', 'compute', 'settings']) {
+    byId(`view-${name}`).hidden = name !== target;
+  }
+
+  const displayName = state.me?.user?.display_name || state.me?.user?.username || '成员';
+  byId('stage-title').textContent = target === 'home' ? greetingText(displayName) : VIEW_TITLES[target];
+
+  try {
+    if (target === 'home') {
+      await loadHomeView({ onJumpAi: jumpToAi });
+    } else if (target === 'ai') {
+      await loadAiView(opts);
+    } else if (target === 'kb') {
+      await loadKbView();
+    } else if (target === 'compute') {
+      await loadComputeView({ onJumpAi: jumpToAi });
+    } else if (target === 'settings') {
+      await loadSettingsView(opts);
+    }
+  } catch (err) {
+    if (err.message !== 'UNAUTHENTICATED') showToast(err.message);
+  }
+}
+
+function jumpToAi(opSlug, prefillPrompt) {
+  activateView('ai', { opSlug: opSlug || '', prefillPrompt });
+}
+
+function setSseState(kind, label) {
+  byId('sse-dot').className = kind === 'ok' ? '' : kind === 'err' ? 'red' : 'amber';
+  byId('sse-label').textContent = label;
+}
+
+function isUserEditing() {
+  const tag = String(document.activeElement?.tagName || '').toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function scheduleLiveRefresh() {
+  if (Date.now() < sseReadyAt) return;
+  if (state.activeView === 'settings' || isUserEditing()) return;
+  clearTimeout(sseRefreshTimer);
+  sseRefreshTimer = setTimeout(() => {
+    if (document.hidden || state.activeView === 'settings' || isUserEditing()) return;
+    if (state.activeView === 'ai') {
+      loadAiRail().catch(() => {});
+    } else {
+      activateView(state.activeView);
+    }
+  }, 1600);
+}
+
+function connectEventStream() {
+  if (sseSource) {
+    sseSource.close();
+    sseSource = null;
+  }
+  if (typeof EventSource === 'undefined') return;
+  setSseState('wait', '连接中');
+  sseReadyAt = Date.now() + 2500;
+  sseSource = new EventSource('/api/v1/events/stream');
+  sseSource.addEventListener('open', () => {
+    sseReadyAt = Date.now() + 2000;
+    setSseState('ok', '已连接');
+  });
+  sseSource.addEventListener('activity', () => scheduleLiveRefresh());
+  sseSource.addEventListener('error', () => setSseState('wait', '重连中'));
+}
+
+async function init() {
+  const saved = (() => {
+    try {
+      return localStorage.getItem(THEME_KEY);
+    } catch {
+      return null;
+    }
+  })();
+  applyTheme(saved || 'light');
+
+  byId('btn-theme').addEventListener('click', () => {
+    applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  document.querySelectorAll('.navitem[data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => activateView(btn.dataset.view));
+  });
+
+  byId('btn-global-refresh').addEventListener('click', () => activateView(state.activeView));
+
+  byId('team-switcher').addEventListener('change', async (e) => {
+    const [spaceId, teamId] = String(e.target.value || '').split('::');
+    if (!spaceId || !teamId) return;
+    try {
+      await apiFetch('/api/v1/auth/switch-workspace', {
+        method: 'POST',
+        body: JSON.stringify({ space_id: spaceId, team_id: teamId }),
+      });
+      window.location.reload();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  initModals({
+    onJumpAi: jumpToAi,
+    onTaskCreated: () => loadAiRail(),
+    onProfileUpdated: async () => {
+      await bootSession();
+      if (state.activeView === 'home') {
+        const displayName = state.me?.user?.display_name || state.me?.user?.username || '成员';
+        byId('stage-title').textContent = greetingText(displayName);
+      }
+    },
+  });
+  initHome({ onNavigate: activateView, onJumpAi: jumpToAi });
+  initAi();
+  initKb();
+  initCompute({ onJumpAi: jumpToAi });
+  initSettings({ onOverviewDirty: () => loadHomeView({ onJumpAi: jumpToAi }) });
+
+  const ok = await bootSession();
+  if (!ok) return;
+
+  // Prime overview so op selectors across all views have real ops immediately
+  await loadHomeView({ onJumpAi: jumpToAi }).catch(() => {});
+  const initial = resolveInitialView();
+  if (initial !== 'home') {
+    await activateView(initial);
+  }
+  connectEventStream();
+}
+
+init();

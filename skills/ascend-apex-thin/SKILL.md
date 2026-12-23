@@ -8,17 +8,17 @@ version: "1.0.0"
 
 Ascend Apex Hub is the single source of truth for workflow state, commander directives, probe facts, and blacklists. Never maintain parallel state or bypass remote governance.
 
-## 1. Remote MCP Loop (11 Tools)
+## 1. Remote MCP Loop (14 Tools)
 
 1. **Inspect**: `wf_get_op_overview(op_slug?)` — read ROI rank, `base_rev`, `bench_mode`, buckets, active leases.
-2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.0.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `tried_strategies`, `commander_block`, and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
+2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.0.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `kb_audit` (source-inspected single-variable queue), `tried_strategies`, `commander_block` (with Top-3 `active_orders`), and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
 3. **Handshake & Auto Skill Sync**:
    - If `upgrade_action == "SKILL_UPGRADE_REQUIRED"`, stop editing, run `apex-edge sync-skill`, reload thin `SKILL.md`, and re-claim.
    - If `~/.gemini/config/skills/ascendc-op-contest-kit/SKILL.md` is missing (`INSTALL_REQUIRED`) or `contest_kit.action == "UPGRADE_REQUIRED"` (Hub sha256/version changed), immediately run `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed` (auto-installs on first run, auto-updates only on release change, skips if up-to-date) and reload `ascendc-op-contest-kit/SKILL.md`.
-4. **KB & Probes**: Call `wf_query_kb(...)` and `wf_query_probes(op_slug)` before coding or probing. Before any new probe, call `wf_reserve_probe(...)` to reuse existing facts or join in-flight probes; afterward call `wf_record_probe_result(...)`.
+4. **KB, Orders & Probes**: Call `wf_query_kb(...)` and `wf_query_probes(op_slug)` before coding or probing. If `commander_block.active_orders` is non-empty, call `wf_ack_order(order_id)` before executing it. Before any new probe, call `wf_reserve_probe(...)` to reuse existing facts or join in-flight probes; afterward call `wf_record_probe_result(...)`.
 5. **Heartbeat**: Call `wf_heartbeat(task_id, progress_note)` before long compiles/sanitizers/profiling to renew lease and read `needs_rebase` / `commander_block`.
-6. **Submit & Poll**: Apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?)`, then `wf_poll_run(run_id)` until `terminal == true`.
-7. **Calibrate / Release**: On `CALIBRATE_BENCH`, follow Section 5 and call `wf_report_calibration(...)`. On block, saturation, or `FORCE_HANDOFF`, call `wf_release_task(task_id, reason)`.
+6. **Submit & Poll**: Apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?, order_id?, mechanism_tags?)`, then `wf_poll_run(run_id)` until `terminal == true`.
+7. **Distill / Calibrate / Release**: After a promoted win or verified regression, call `wf_propose_kb(...)` linked to `run_id`/`probe_id` so KB Curator structures it. On `CALIBRATE_BENCH`, follow Section 5 and call `wf_report_calibration(...)`. On block, saturation, or `FORCE_HANDOFF`, call `wf_release_task(task_id, reason)`.
 
 ## 2. Dynamic Governance & Commander Compliance
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -625,3 +626,169 @@ def compute_op_roi(
             top1_bonus = 10.0 * weight
 
     return round(base_gain + cutoff_urgency + top1_bonus, 4)
+
+
+def compute_weighted_score_gap(
+    *,
+    live_main_score: float,
+    target_score: float | None,
+    leader_score_clean: float | None,
+    difficulty_weight: int,
+) -> float:
+    """Compute ``difficulty_weight * (target_score - live_main_score)`` for global ROI scheduling."""
+    weight = max(1, int(difficulty_weight))
+    live = float(live_main_score) if math.isfinite(live_main_score) else 0.0
+    if target_score is not None and math.isfinite(target_score):
+        target = float(target_score)
+    elif leader_score_clean is not None and math.isfinite(leader_score_clean):
+        target = float(leader_score_clean)
+    else:
+        target = 100.0
+    return round(weight * max(0.0, target - live), 4)
+
+
+def default_soft_probe_cap(difficulty_weight: int) -> int | None:
+    """Apply a soft probe cap for ×1 low-weight problems while prioritizing ×3/×2."""
+    w = max(1, int(difficulty_weight))
+    if w == 1:
+        return 20
+    return None
+
+
+def fetch_cannjudge_problem_ranking(
+    problem_object_id: str,
+    *,
+    team_name: str | None = None,
+    user_id: str | None = None,
+    base_url: str | None = None,
+    max_pages: int = 10,
+    timeout: float = 8.0,
+) -> BoardSyncResult:
+    """Read-only direct fetch of CANNJudge ``/api/problems/{objectId}/ranking`` (P0-2)."""
+    oid = str(problem_object_id or "").strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", oid):
+        return BoardSyncResult(
+            ok=False, tool="cannjudge_ranking", error="invalid problem_object_id"
+        )
+    origin = (
+        base_url or os.getenv("CANNJUDGE_BASE_URL", "https://cannjudge.cn")
+    ).rstrip("/")
+    scores: list[float] = []
+    matched_score: float | None = None
+    matched_rank: int | None = None
+    top10_cutoff: float | None = None
+    rank_cursor = 0
+    team_low = (team_name or "").strip().lower()
+    uid_clean = (user_id or "").strip()
+    try:
+        with httpx.Client(timeout=timeout, follow_redirects=False) as client:
+            for page in range(1, max(1, int(max_pages)) + 1):
+                url = f"{origin}/api/problems/{oid}/ranking?page={page}&size=100"
+                resp = client.get(url, headers={"Accept": "application/json"})
+                if resp.status_code == 429:
+                    return BoardSyncResult(
+                        ok=bool(scores),
+                        tool="cannjudge_ranking",
+                        status_code=429,
+                        data=(
+                            {
+                                "problem_object_id": oid,
+                                "scores": scores,
+                                "leader_score": max(scores) if scores else None,
+                                "target_cutoff": top10_cutoff,
+                                **(
+                                    {"main_best_score": matched_score}
+                                    if matched_score is not None
+                                    else {}
+                                ),
+                                **(
+                                    {"online_rank": matched_rank}
+                                    if matched_rank is not None
+                                    else {}
+                                ),
+                            }
+                            if scores
+                            else None
+                        ),
+                        error="HTTP 429 rate limited",
+                    )
+                if resp.status_code != 200:
+                    if page == 1:
+                        return BoardSyncResult(
+                            ok=False,
+                            tool="cannjudge_ranking",
+                            status_code=resp.status_code,
+                            error=f"HTTP {resp.status_code}",
+                        )
+                    break
+                payload = resp.json()
+                rows = payload.get("rows") if isinstance(payload, dict) else None
+                if not isinstance(rows, list) or not rows:
+                    break
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    rank_cursor += 1
+                    row_rank = (
+                        int(row["rank"])
+                        if isinstance(row.get("rank"), int) and row["rank"] > 0
+                        else rank_cursor
+                    )
+                    rs = row.get("score")
+                    score_val = (
+                        float(rs)
+                        if isinstance(rs, (int, float))
+                        and not isinstance(rs, bool)
+                        and math.isfinite(float(rs))
+                        else None
+                    )
+                    if score_val is not None:
+                        scores.append(score_val)
+                        if top10_cutoff is None and row_rank >= 10:
+                            top10_cutoff = score_val
+                    user_obj = (
+                        row.get("user") if isinstance(row.get("user"), dict) else {}
+                    )
+                    r_uid = str(row.get("user_id") or user_obj.get("_id") or "").strip()
+                    r_name = (
+                        str(
+                            row.get("team_name")
+                            or row.get("team")
+                            or user_obj.get("username")
+                            or user_obj.get("name")
+                            or ""
+                        )
+                        .strip()
+                        .lower()
+                    )
+                    if matched_score is None and score_val is not None:
+                        if (uid_clean and r_uid == uid_clean) or (
+                            team_low and r_name and r_name == team_low
+                        ):
+                            matched_score = score_val
+                            matched_rank = row_rank
+                try:
+                    pages_total = int((payload or {}).get("pages") or 1)
+                except (TypeError, ValueError):
+                    pages_total = 1
+                # Avoid hammering public ranking pages when no explicit user_id/team_name can match
+                if not uid_clean and not team_low and top10_cutoff is not None:
+                    break
+                if page >= pages_total or (
+                    matched_score is not None and top10_cutoff is not None
+                ):
+                    break
+    except Exception as exc:
+        return BoardSyncResult(ok=False, tool="cannjudge_ranking", error=str(exc))
+
+    data: dict[str, Any] = {
+        "problem_object_id": oid,
+        "scores": scores,
+        "leader_score": max(scores) if scores else None,
+        "target_cutoff": top10_cutoff,
+    }
+    if matched_score is not None:
+        data["main_best_score"] = matched_score
+    if matched_rank is not None:
+        data["online_rank"] = matched_rank
+    return BoardSyncResult(ok=True, tool="cannjudge_ranking", data=data)

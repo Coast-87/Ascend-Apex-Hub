@@ -7,11 +7,12 @@ plus 2 read-only skill resources.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -370,9 +371,66 @@ class AuthenticatedMcpApp:
         is_stream = str(scope.get("method", "")).upper() == "GET"
         if is_stream:
             _ACTIVE_MCP_STREAMS[stream_key] = _ACTIVE_MCP_STREAMS.get(stream_key, 0) + 1
+
+        # P1-3: Periodic SSE keepalive comments (: keepalive\n\n every 15s) to prevent Caddy/NAT idle disconnects
+        sse_lock = asyncio.Lock() if is_stream else None
+        sse_started = False
+        sse_closed = False
+        keepalive_task: asyncio.Task[None] | None = None
+
+        async def _send_with_keepalive(message: dict[str, Any]) -> None:
+            nonlocal sse_started, sse_closed, keepalive_task
+            if not is_stream or sse_lock is None:
+                await send(message)
+                return
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                headers = message.get("headers") or []
+                is_sse = any(
+                    k.lower() == b"content-type" and b"text/event-stream" in v.lower()
+                    for k, v in headers
+                )
+                await send(message)
+                if is_sse:
+                    sse_started = True
+
+                    async def _heartbeat() -> None:
+                        while not sse_closed:
+                            await asyncio.sleep(15.0)
+                            if sse_closed:
+                                break
+                            async with sse_lock:
+                                if sse_closed:
+                                    break
+                                try:
+                                    await send(
+                                        {
+                                            "type": "http.response.body",
+                                            "body": b": keepalive\n\n",
+                                            "more_body": True,
+                                        }
+                                    )
+                                except Exception:
+                                    break
+
+                    keepalive_task = asyncio.create_task(_heartbeat())
+                return
+            if msg_type == "http.response.body" and sse_started:
+                async with sse_lock:
+                    if not message.get("more_body", False):
+                        sse_closed = True
+                    await send(message)
+                return
+            await send(message)
+
         try:
-            await self._inner_app(forward_scope, receive, send)
+            await self._inner_app(forward_scope, receive, _send_with_keepalive)
         finally:
+            sse_closed = True
+            if keepalive_task is not None and not keepalive_task.done():
+                keepalive_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await keepalive_task
             if is_stream:
                 rem = _ACTIVE_MCP_STREAMS.get(stream_key, 1) - 1
                 if rem <= 0:
@@ -391,6 +449,34 @@ def create_mcp_asgi_app(app_state_getter: Callable[[], Any]) -> AuthenticatedMcp
 # ---------------------------------------------------------------------------
 # 8 Coarse-Grained Workflow Tools (Single Source of Truth: app.platform.workflow)
 # ---------------------------------------------------------------------------
+
+
+def _normalize_wf_response(
+    payload: dict[str, Any],
+    *,
+    ok: bool = True,
+    probe_id: str | None = None,
+    run_id: str | None = None,
+    error_code: str | None = None,
+) -> dict[str, Any]:
+    """Guarantee top-level ``ok``, ``probe_id``, ``run_id``, ``error_code`` on wf_* responses (P1-3)."""
+    resolved_probe_id = probe_id if probe_id is not None else payload.get("probe_id")
+    if not resolved_probe_id:
+        for nested_key in ("probe", "existing_record", "in_flight_record"):
+            nested = payload.get(nested_key)
+            if isinstance(nested, dict) and nested.get("id"):
+                resolved_probe_id = str(nested["id"])
+                break
+    resolved_run_id = run_id if run_id is not None else payload.get("run_id")
+    resolved_err = error_code if error_code is not None else payload.get("error_code")
+    resolved_ok = bool(payload.get("ok", ok)) and not resolved_err
+    return {
+        **payload,
+        "ok": resolved_ok,
+        "probe_id": str(resolved_probe_id) if resolved_probe_id else None,
+        "run_id": str(resolved_run_id) if resolved_run_id else None,
+        "error_code": str(resolved_err) if resolved_err else None,
+    }
 
 
 @mcp_server.tool()
@@ -417,13 +503,15 @@ def wf_get_op_overview(op_slug: str | None = None) -> dict[str, Any]:
             if op_slug
             else None
         )
-        return {
-            **result,
-            "space_id": str(principal.space_id),
-            "operators": ops,
-            "recommended_op_slug": recommended,
-            **({"commander_block": commander_block} if commander_block else {}),
-        }
+        return _normalize_wf_response(
+            {
+                **result,
+                "space_id": str(principal.space_id),
+                "operators": ops,
+                "recommended_op_slug": recommended,
+                **({"commander_block": commander_block} if commander_block else {}),
+            }
+        )
 
 
 @mcp_server.tool()
@@ -455,6 +543,7 @@ def wf_claim_task(
             client_contest_kit_version=client_contest_kit_version,
             client_contest_kit_sha256=client_contest_kit_sha256,
             handoff_ack=handoff_ack,
+            defer_source_materialize=True,
         )
         target_op = res.get("op_slug") or op_slug
         cmd_block = (
@@ -462,11 +551,22 @@ def wf_claim_task(
             if target_op
             else None
         )
-        return {
+    snap_id, new_sha = workflow.finalize_deferred_kb_audit(res)
+    if snap_id and new_sha:
+        try:
+            with _scoped_session("proposals:write") as (cache_session, cache_principal):
+                workflow.persist_materialized_sha256(
+                    cache_session, cache_principal.space_id, snap_id, new_sha
+                )
+        except Exception:
+            pass
+    return _normalize_wf_response(
+        {
             **res,
             "claimed": res.get("status") == "CLAIMED",
             **({"commander_block": cmd_block} if cmd_block else {}),
         }
+    )
 
 
 def _compact_report_text(raw: str, max_chars: int = 360) -> str:
@@ -516,12 +616,18 @@ def wf_heartbeat(
             if target_op
             else None
         )
-        return {
-            "ok": True,
-            **res,
-            **({"auto_fulfilled_directives": auto_fulfilled} if auto_fulfilled else {}),
-            **({"commander_block": cmd_block} if cmd_block else {}),
-        }
+        return _normalize_wf_response(
+            {
+                "ok": True,
+                **res,
+                **(
+                    {"auto_fulfilled_directives": auto_fulfilled}
+                    if auto_fulfilled
+                    else {}
+                ),
+                **({"commander_block": cmd_block} if cmd_block else {}),
+            }
+        )
 
 
 @mcp_server.tool()
@@ -576,7 +682,7 @@ def wf_query_kb(
             cursor=0,
         )
         result = search_entries(session, principal.space_id, req)
-        return result.model_dump(mode="json")
+        return _normalize_wf_response(result.model_dump(mode="json"))
 
 
 @mcp_server.tool()
@@ -592,10 +698,13 @@ def wf_submit_candidate(
     request_id: str | None = None,
     experiment_key: str | None = None,
     force_retest: bool = False,
+    order_id: str | None = None,
+    mechanism_tags: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Submit a single-variable diff patch on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional probe_id/target_signature to auto-close a reserved probe or fulfilled_directive_ids to mark commander directives completed."""
+    """Submit a single-variable diff patch on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional order_id/mechanism_tags to bind & auto-close a CommandCenterTask, probe_id/target_signature to auto-close a reserved probe, or fulfilled_directive_ids to mark commander directives completed."""
     bucket_uuid = _parse_uuid(task_id, "task_id")
     probe_uuid = _parse_uuid(probe_id, "probe_id") if probe_id else None
+    order_uuid = _parse_uuid(order_id, "order_id") if order_id else None
     fulfill_uuids = [
         _parse_uuid(d, "fulfilled_directive_ids")
         for d in (fulfilled_directive_ids or [])
@@ -630,6 +739,8 @@ def wf_submit_candidate(
             request_id=(request_id or "").strip()[:160] or None,
             experiment_key=(experiment_key or "").strip()[:160] or None,
             force_retest=force_retest,
+            command_task_id=order_uuid,
+            mechanism_tags=mechanism_tags,
         )
         target_op = res.get("op_slug")
         auto_fulfilled: list[str] = []
@@ -648,13 +759,55 @@ def wf_submit_candidate(
             if target_op
             else None
         )
-        return {
-            "accepted": res.get("decision") == "queued_eval",
-            **res,
-            "applied_rule_ids": applied_rule_ids,
-            **({"auto_fulfilled_directives": auto_fulfilled} if auto_fulfilled else {}),
-            **({"commander_block": cmd_block} if cmd_block else {}),
-        }
+        return _normalize_wf_response(
+            {
+                "accepted": res.get("decision") == "queued_eval",
+                **res,
+                "applied_rule_ids": applied_rule_ids,
+                **(
+                    {"auto_fulfilled_directives": auto_fulfilled}
+                    if auto_fulfilled
+                    else {}
+                ),
+                **({"commander_block": cmd_block} if cmd_block else {}),
+            }
+        )
+
+
+@mcp_server.tool()
+def wf_submit_probe_only(
+    op_slug: str,
+    base_rev: int,
+    diff_patch: str = "",
+    probe_kind: str = "shape_bisect",
+    target_signature: str = "",
+    hypothesis: str = "",
+    directive_id: str | None = None,
+    force: bool = False,
+    xray_spec: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Submit a lightweight probe/X-Ray patch directly to the probe queue, skipping NPU rmit_bench (P1-1 + C2)."""
+    did = _parse_uuid(directive_id, "directive_id") if directive_id else None
+    clean_hyp = _compact_report_text(hypothesis, max_chars=360)
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            workflow.submit_probe_only,
+            session,
+            principal.space_id,
+            user_id=principal.user_id,
+            actor_name=_actor_label(principal),
+            agent_id=str(principal.agent_id),
+            op_slug=op_slug,
+            base_rev=int(base_rev),
+            diff_patch=diff_patch,
+            probe_kind=probe_kind,
+            target_signature=target_signature,
+            hypothesis=clean_hyp,
+            directive_id=did,
+            force=force,
+            xray_spec=xray_spec,
+        )
+        return _normalize_wf_response(res)
 
 
 @mcp_server.tool()
@@ -663,10 +816,12 @@ def wf_poll_run(run_id: str) -> dict[str, Any]:
     run_uuid = _parse_uuid(run_id, "run_id")
     with _scoped_session() as (session, principal):
         res = _call_workflow(workflow.poll_run, session, principal.space_id, run_uuid)
-        return {
-            **res,
-            "terminal": res.get("decision") not in _NON_TERMINAL_DECISIONS,
-        }
+        return _normalize_wf_response(
+            {
+                **res,
+                "terminal": res.get("decision") not in _NON_TERMINAL_DECISIONS,
+            }
+        )
 
 
 @mcp_server.tool()
@@ -707,11 +862,13 @@ def wf_report_calibration(
             verified_rho=rho_val,
             verified_tau=tau_val,
         )
-        return {
-            "ok": True,
-            "restored": res.get("bench_mode") == "NORMAL",
-            **res,
-        }
+        return _normalize_wf_response(
+            {
+                "ok": True,
+                "restored": res.get("bench_mode") == "NORMAL",
+                **res,
+            }
+        )
 
 
 @mcp_server.tool()
@@ -723,13 +880,15 @@ def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
         agent_arg = (
             "" if "maintainer:write" in principal.scopes else str(principal.agent_id)
         )
-        return _call_workflow(
-            workflow.release_task,
-            session,
-            principal.space_id,
-            task_id=bucket_uuid,
-            agent_id=agent_arg,
-            reason=clean_reason,
+        return _normalize_wf_response(
+            _call_workflow(
+                workflow.release_task,
+                session,
+                principal.space_id,
+                task_id=bucket_uuid,
+                agent_id=agent_arg,
+                reason=clean_reason,
+            )
         )
 
 
@@ -737,8 +896,10 @@ def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
 def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
     """Query team-wide shared probe facts, recent probe records, and in-flight probes to avoid redundant probing."""
     with _scoped_session("knowledge:read") as (session, principal):
-        return _call_workflow(
-            probes.query_probes, session, principal.space_id, op_slug=op_slug
+        return _normalize_wf_response(
+            _call_workflow(
+                probes.query_probes, session, principal.space_id, op_slug=op_slug
+            )
         )
 
 
@@ -758,7 +919,7 @@ def wf_reserve_probe(
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     with _scoped_session("proposals:write") as (session, principal):
-        return _call_workflow(
+        res = _call_workflow(
             probes.reserve_probe,
             session,
             principal.space_id,
@@ -773,6 +934,7 @@ def wf_reserve_probe(
             override_ban=override_ban,
             environment=environment,
         )
+        return _normalize_wf_response(res)
 
 
 @mcp_server.tool()
@@ -795,7 +957,7 @@ def wf_record_probe_result(
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     clean_conclusion = _compact_report_text(conclusion, max_chars=500)
     with _scoped_session("proposals:write") as (session, principal):
-        return _call_workflow(
+        res = _call_workflow(
             probes.complete_probe,
             session,
             principal.space_id,
@@ -814,6 +976,84 @@ def wf_record_probe_result(
             is_maintainer="maintainer:write" in principal.scopes,
             directive_id=did,
             environment=environment,
+        )
+        return _normalize_wf_response(res)
+
+
+@mcp_server.tool()
+def wf_ack_order(order_id: str, note: str = "") -> dict[str, Any]:
+    """Acknowledge a CommandCenterTask order from commander_block.active_orders so the workbench tracks real execution ownership."""
+    from app.platform import command_center as cc
+
+    order_uuid = _parse_uuid(order_id, "order_id")
+    clean_note = _compact_report_text(note, max_chars=240)
+    with _scoped_session("proposals:write") as (session, principal):
+        task = _call_workflow(
+            cc.ack_task,
+            session,
+            principal.space_id,
+            order_uuid,
+            agent_id=str(principal.agent_id),
+            note=clean_note,
+        )
+        return _normalize_wf_response(
+            {
+                "order_id": task.get("id"),
+                "status": task.get("status"),
+                "task": task,
+            }
+        )
+
+
+@mcp_server.tool()
+def wf_propose_kb(
+    op_slug: str,
+    statement: str,
+    category: str = "optimization",
+    predicate: str = "",
+    effect: str = "improvement",
+    scope: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    probe_id: str | None = None,
+    code_fingerprint: dict[str, Any] | str | None = None,
+    when_to_apply: str = "",
+    when_not_to_apply: str = "",
+    mechanism_tags: list[str] | None = None,
+    q1_q4: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Submit a distilled KB candidate (linked to real run_id/probe_id) into the KB Curator queue."""
+    from app.platform import kb_curator
+
+    run_uuid = _parse_uuid(run_id, "run_id") if run_id else None
+    probe_uuid = _parse_uuid(probe_id, "probe_id") if probe_id else None
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            kb_curator.enqueue_from_mcp_propose,
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+            category=category,
+            statement=statement,
+            predicate=predicate,
+            effect=effect,
+            scope=scope,
+            run_id=run_uuid,
+            probe_id=probe_uuid,
+            code_fingerprint=code_fingerprint,
+            when_to_apply=when_to_apply,
+            when_not_to_apply=when_not_to_apply,
+            mechanism_tags=mechanism_tags,
+            q1_q4=q1_q4,
+            actor_name=_actor_label(principal),
+        )
+        return _normalize_wf_response(
+            {
+                "item_id": res.get("id"),
+                "status": res.get("status"),
+                **res,
+            },
+            probe_id=str(probe_uuid) if probe_uuid else None,
+            run_id=str(run_uuid) if run_uuid else None,
         )
 
 
@@ -870,10 +1110,12 @@ __all__ = [
     "resource_contest_kit_skill",
     "resource_core_skill",
     "resource_overlay_skill",
+    "wf_ack_order",
     "wf_claim_task",
     "wf_get_op_overview",
     "wf_heartbeat",
     "wf_poll_run",
+    "wf_propose_kb",
     "wf_query_kb",
     "wf_query_probes",
     "wf_record_probe_result",
@@ -881,4 +1123,5 @@ __all__ = [
     "wf_report_calibration",
     "wf_reserve_probe",
     "wf_submit_candidate",
+    "wf_submit_probe_only",
 ]

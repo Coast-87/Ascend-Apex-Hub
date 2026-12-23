@@ -117,6 +117,7 @@ class OpConfigPatchBody(BaseModel):
     min_gain: float | None = Field(default=None, ge=0.0, le=100.0)
     large_shape_threshold_ratio: float | None = Field(default=None, gt=0.0, le=2.0)
     daily_reserve_count: int | None = Field(default=None, ge=0, le=100)
+    bench_profile_patch: dict[str, Any] | None = None
 
 
 class UnlockRollbackBody(BaseModel):
@@ -177,6 +178,8 @@ class SubmitCandidateBody(BaseModel):
     request_id: str | None = Field(default=None, max_length=160)
     experiment_key: str | None = Field(default=None, max_length=160)
     force_retest: bool = False
+    order_id: UUID | None = None
+    mechanism_tags: list[str] | None = None
 
 
 class CalibrateBody(BaseModel):
@@ -263,6 +266,7 @@ class ReportJudgeSubmissionBody(BaseModel):
     best_times: dict[str, Any] | None = None
     est_hid: float | None = None
     hv: float | None = None
+    vis_score: float | None = None
     daily_used: int | None = Field(default=None, ge=0, le=1000)
     cookie_expires_at: datetime | None = None
     error_message: str = Field(default="", max_length=500)
@@ -282,6 +286,7 @@ class ReportLocalJudgeBody(BaseModel):
     best_times: dict[str, Any] | None = None
     est_hid: float | None = None
     hv: float | None = None
+    vis_score: float | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -578,6 +583,7 @@ def workflow_claim_task(
             client_contest_kit_version=body.client_contest_kit_version,
             client_contest_kit_sha256=body.client_contest_kit_sha256,
             handoff_ack=body.handoff_ack,
+            defer_source_materialize=True,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
@@ -585,7 +591,23 @@ def workflow_claim_task(
             )
         return res
 
-    return _call_service(session, _op, commit=True)
+    res = _call_service(session, _op, commit=True)
+    snap_id, new_sha = workflow.finalize_deferred_kb_audit(res)
+    if snap_id and new_sha:
+        try:
+            from sqlalchemy import text
+
+            session.execute(
+                text("SELECT set_config('apex.space_id', :sid, true)"),
+                {"sid": str(principal.space_id)},
+            )
+            workflow.persist_materialized_sha256(
+                session, principal.space_id, snap_id, new_sha
+            )
+            session.commit()
+        except Exception:
+            session.rollback()
+    return res
 
 
 @router.post("/workflow/heartbeat")
@@ -673,6 +695,8 @@ def workflow_submit_candidate(
             request_id=body.request_id,
             experiment_key=body.experiment_key,
             force_retest=body.force_retest,
+            command_task_id=body.order_id,
+            mechanism_tags=body.mechanism_tags,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
@@ -1312,6 +1336,7 @@ def judge_report_submission(
         best_times=body.best_times,
         est_hid=body.est_hid,
         hv=body.hv,
+        vis_score=body.vis_score,
         daily_used=body.daily_used,
         cookie_expires_at=body.cookie_expires_at,
         error_message=body.error_message,
@@ -1352,6 +1377,7 @@ def judge_report_local(
         best_times=body.best_times,
         est_hid=body.est_hid,
         hv=body.hv,
+        vis_score=body.vis_score,
         run_id=body.run_id,
         commit=True,
     )
@@ -1734,4 +1760,164 @@ async def stream_events(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+# ---------------------------------------------------------------------------
+# KB Curator Endpoints (L3 P0-3)
+# ---------------------------------------------------------------------------
+
+
+class ApproveCurationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code_fingerprint: dict[str, Any] | str | None = None
+    when_to_apply: str | None = Field(default=None, max_length=400)
+    when_not_to_apply: str | None = Field(default=None, max_length=400)
+    statement: str | None = Field(default=None, max_length=600)
+    boundary: str | None = Field(default=None, max_length=400)
+    note: str = Field(default="", max_length=500)
+
+
+class DismissCurationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    note: str = Field(default="", max_length=500)
+
+
+class ProposeKbCurationBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    op_slug: str = Field(min_length=1, max_length=80)
+    statement: str = Field(min_length=1, max_length=600)
+    category: str = Field(default="optimization", max_length=40)
+    predicate: str = Field(default="", max_length=80)
+    effect: str = Field(default="improvement", max_length=32)
+    scope: dict[str, Any] | None = None
+    run_id: UUID | None = None
+    probe_id: UUID | None = None
+    code_fingerprint: dict[str, Any] | str | None = None
+    when_to_apply: str = Field(default="", max_length=400)
+    when_not_to_apply: str = Field(default="", max_length=400)
+    mechanism_tags: list[str] | None = None
+    q1_q4: dict[str, str] | None = None
+
+
+@router.post("/kb/curation-propose", status_code=201)
+def propose_kb_curation_item(
+    body: ProposeKbCurationBody,
+    session: Database,
+    principal: Contributor,
+):
+    from app.platform import kb_curator
+
+    return _call_service(
+        session,
+        kb_curator.enqueue_from_mcp_propose,
+        session,
+        principal.space_id,
+        op_slug=body.op_slug,
+        category=body.category,
+        statement=body.statement,
+        predicate=body.predicate,
+        effect=body.effect,
+        scope=body.scope,
+        run_id=body.run_id,
+        probe_id=body.probe_id,
+        code_fingerprint=body.code_fingerprint,
+        when_to_apply=body.when_to_apply,
+        when_not_to_apply=body.when_not_to_apply,
+        mechanism_tags=body.mechanism_tags,
+        q1_q4=body.q1_q4,
+        actor_name=_actor_name(principal),
+        commit=True,
+    )
+
+
+@router.get("/kb/curation-queue")
+def list_kb_curation_queue(
+    session: Database,
+    principal: Reader,
+    status: str | None = Query(default=None, max_length=32),
+    curation_kind: str | None = Query(default=None, max_length=40),
+    op_slug: str | None = Query(default=None, max_length=80),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    from app.platform import kb_curator
+
+    items = _call_service(
+        session,
+        kb_curator.list_curation_items,
+        session,
+        principal.space_id,
+        status=status,
+        curation_kind=curation_kind,
+        op_slug=op_slug,
+        limit=limit,
+    )
+    return {"items": items}
+
+
+@router.post("/kb/curation-queue/{item_id}/approve")
+def approve_kb_curation_item(
+    item_id: UUID,
+    body: ApproveCurationBody,
+    request: Request,
+    session: Database,
+    principal: Maintainer,
+):
+    from app.errors import request_id as get_req_id
+    from app.platform import kb_curator
+
+    return _call_service(
+        session,
+        kb_curator.approve_curation_item,
+        session,
+        principal,
+        item_id,
+        code_fingerprint=body.code_fingerprint,
+        when_to_apply=body.when_to_apply,
+        when_not_to_apply=body.when_not_to_apply,
+        statement=body.statement,
+        boundary=body.boundary,
+        note=body.note,
+        request_id=get_req_id(request),
+        commit=True,
+    )
+
+
+@router.post("/kb/curation-queue/{item_id}/dismiss")
+def dismiss_kb_curation_item(
+    item_id: UUID,
+    body: DismissCurationBody,
+    session: Database,
+    principal: Maintainer,
+):
+    from app.platform import kb_curator
+
+    return _call_service(
+        session,
+        kb_curator.dismiss_curation_item,
+        session,
+        principal.space_id,
+        item_id,
+        reviewer_name=_actor_name(principal),
+        note=body.note,
+        commit=True,
+    )
+
+
+@router.post("/kb/curation-runs")
+def trigger_kb_curation_run(
+    session: Database,
+    principal: Maintainer,
+):
+    from app.platform import kb_curator
+
+    return _call_service(
+        session,
+        kb_curator.run_periodic_curation_scan,
+        session,
+        principal.space_id,
+        commit=True,
     )
