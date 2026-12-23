@@ -47,6 +47,10 @@ ROLE_TOOL_NAMES = {
             "query_probe_table",
             "query_kb",
             "inspect_run_telemetry",
+            "get_roi_ranking",
+            "list_active_orders",
+            "get_compute_and_judge_health",
+            "query_kb_curation_queue",
         }
     ),
 }
@@ -342,16 +346,26 @@ def consult(engine, rid, role, turns, reports):
             max_tokens=max_out,
         )
         tool_trace = []
-        # Use role-scoped read-only brain_tools for op consultations unless _complete is monkeypatched
-        use_tool_loop = bool(op_slug_val) and (_complete is _default_complete)
+        # Use role-scoped read-only brain_tools for both single-op and global consultations
+        # unless _complete is monkeypatched in tests.
+        use_tool_loop = _complete is _default_complete
         if use_tool_loop:
             from app.platform.brain_tools import (
+                GLOBAL_BRAIN_TOOL_NAMES,
                 fetch_brain_tool_metadata,
                 get_brain_tool_specs,
                 run_brain_tool_io,
             )
 
-            allowed = ROLE_TOOL_NAMES.get(role)
+            role_allowed = ROLE_TOOL_NAMES.get(role) or frozenset()
+            allowed = (
+                role_allowed
+                if op_slug_val
+                else (role_allowed & GLOBAL_BRAIN_TOOL_NAMES)
+            )
+            if not allowed:
+                use_tool_loop = False
+        if use_tool_loop:
 
             def _tool_exec(fn_name: str, fn_args: str) -> str:
                 if allowed and fn_name not in allowed:

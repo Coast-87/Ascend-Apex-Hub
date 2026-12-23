@@ -380,6 +380,19 @@ def test_simple_inspect_run_telemetry_handler() -> None:
     assert "_request" not in res["runs"][0]["pmu_summary"]
 
 
+def test_global_brain_tool_specs_and_council_access() -> None:
+    names = {s["function"]["name"] for s in brain_tools.GLOBAL_BRAIN_TOOL_SPECS}
+    assert {
+        "get_roi_ranking",
+        "list_active_orders",
+        "get_compute_and_judge_health",
+        "query_kb_curation_queue",
+        "query_kb",
+    }.issubset(names)
+    assert "get_roi_ranking" in ROLE_TOOL_NAMES["commander"]
+    assert "list_active_orders" in ROLE_TOOL_NAMES["commander"]
+
+
 # ---------------------------------------------------------------------------
 # PostgreSQL 17 + RLS End-to-End Integration Tests (executed in tests/integration.sh)
 # ---------------------------------------------------------------------------
@@ -717,6 +730,78 @@ def test_pg_order_binding_auto_closure_and_large_bucket_sealing(
             assert str(run.id) in (t_row.verification_json or {}).get(
                 "evidence_refs", []
             )
+
+            # Verify Global Read-Only Brain Tools with NON-EMPTY rows (OpState, Lease, Curation, Order)
+            kb_curator.enqueue_from_mcp_propose(
+                s,
+                space_id,
+                op_slug=op_slug,
+                category="optimization",
+                statement="Use MIX_AIV_1_0 on TINY_BOUND",
+                predicate="mix_aiv_1_0",
+                effect="improvement",
+                mechanism_tags=["mix_aiv_1_0"],
+                actor_name="coder-1",
+            )
+            cc.create_task(
+                s,
+                space_id,
+                op_slug=op_slug,
+                task_kind="REQUEST_PROBE",
+                title="Probe TINY launch overhead",
+                approval_status="approved",
+                status="queued",
+                created_by="captain",
+                focus_op_slug=op_slug,
+                scope_policy="STRICT_OP",
+            )
+            s.flush()
+
+            roi_out = json.loads(
+                brain_tools.execute_brain_tool(
+                    s, space_id, None, "get_roi_ranking", {"limit": 5}
+                )
+            )
+            assert roi_out["count"] >= 1
+            assert roi_out["ops"][0]["op_slug"] == op_slug
+            assert roi_out["ops"][0]["large_sealed"] is True
+
+            health_out = json.loads(
+                brain_tools.execute_brain_tool(
+                    s, space_id, None, "get_compute_and_judge_health", {}
+                )
+            )
+            assert "npu" in health_out and "judge" in health_out
+            assert len(health_out["active_leases"]) >= 1
+            assert health_out["active_leases"][0]["agent_id"] == "agent-coder-1"
+
+            orders_out = json.loads(
+                brain_tools.execute_brain_tool(
+                    s, space_id, None, "list_active_orders", {}
+                )
+            )
+            assert orders_out["count"] == 1
+            assert orders_out["orders"][0]["task_kind"] == "REQUEST_PROBE"
+
+            cur_out = json.loads(
+                brain_tools.execute_brain_tool(
+                    s, space_id, None, "query_kb_curation_queue", {}
+                )
+            )
+            assert cur_out["count"] == 1
+            assert cur_out["items"][0]["curation_kind"] == "STRUCTURIZE_DRAFT"
+
+            # Regression test: sync_board_for_space with explicit board_data must not raise UnboundLocalError
+            sb = workflow.sync_board_for_space(
+                s,
+                space_id,
+                actor_name="captain",
+                board_data={
+                    "team_rank": 4,
+                    "ops": {op_slug: {"main_best_score": 72.4, "leader_score": 82.0}},
+                },
+            )
+            assert sb["team_rank"] == 4
     finally:
         with Session(admin_eng) as s, s.begin():
             for stmt in (

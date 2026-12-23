@@ -762,6 +762,8 @@ def get_op_overview(
     )
 
     team_rank: int | None = None
+    team_total_score: float | None = None
+    leaderboard_top: list[dict[str, Any]] = []
     board_team_name: str | None = None
     for c in all_configs:
         prof = c.bench_profile_json or {}
@@ -773,6 +775,14 @@ def get_op_overview(
             tr = prof.get("team_rank")
             if isinstance(tr, int) and tr > 0:
                 team_rank = tr
+        if team_total_score is None:
+            ts = prof.get("team_total_score")
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                team_total_score = round(float(ts), 2)
+        if not leaderboard_top:
+            lb = prof.get("leaderboard_top")
+            if isinstance(lb, list) and lb:
+                leaderboard_top = [item for item in lb[:10] if isinstance(item, dict)]
     if board_team_name is None:
         env_team = (os.getenv("APEX_BOARD_TEAM_NAME") or "").strip()
         if env_team:
@@ -1001,6 +1011,8 @@ def get_op_overview(
         ]
     kpi_payload = {
         "team_rank": team_rank,
+        "team_total_score": team_total_score,
+        "leaderboard_top": leaderboard_top,
         "estimated_rank": estimated_rank and team_rank is not None,
         "rank_history": rank_history,
         "board_team_name": board_team_name,
@@ -1360,6 +1372,7 @@ def sync_board_for_space(
     team_rank: int | None = None
     team_total_score: float | None = None
     team_gap_to_top10: float | None = None
+    leaderboard_top_entries: list[dict[str, Any]] = []
 
     if board_data is not None:
         ops_payload, team_rank = _extract_board_ops_map(board_data, configs)
@@ -1426,6 +1439,32 @@ def sync_board_for_space(
                     ):
                         top10_cutoff = float(entry["score"])
                         break
+            raw_leaders = (
+                cutoff_res.data.get("top_teams")
+                or cutoff_res.data.get("leaderboard")
+                or cutoff_res.data.get("standings")
+                or raw_cutoffs
+            )
+            if isinstance(raw_leaders, list):
+                for entry in raw_leaders[:10]:
+                    if not isinstance(entry, dict):
+                        continue
+                    rk = entry.get("rank")
+                    sc = entry.get("score")
+                    nm = (
+                        entry.get("team")
+                        or entry.get("team_name")
+                        or entry.get("name")
+                        or (f"第 {rk} 名线" if isinstance(rk, int) else "")
+                    )
+                    if isinstance(rk, int) and isinstance(sc, (int, float)):
+                        leaderboard_top_entries.append(
+                            {
+                                "rank": rk,
+                                "team": str(nm)[:80],
+                                "score": round(float(sc), 2),
+                            }
+                        )
             if top10_cutoff is None and isinstance(
                 cutoff_res.data.get("cutoffScore"), (int, float)
             ):
@@ -1498,6 +1537,12 @@ def sync_board_for_space(
             profile_changed = True
         if team_gap_to_top10 is not None:
             profile["team_gap_to_top10"] = team_gap_to_top10
+            profile_changed = True
+        if team_total_score is not None:
+            profile["team_total_score"] = round(float(team_total_score), 2)
+            profile_changed = True
+        if leaderboard_top_entries:
+            profile["leaderboard_top"] = leaderboard_top_entries
             profile_changed = True
         if profile_changed:
             cfg.bench_profile_json = profile
@@ -3663,6 +3708,8 @@ def poll_run(session: Session, space_id: UUID, run_id: UUID) -> dict[str, Any]:
         "snapshot_id": str(run.snapshot_id) if run.snapshot_id else None,
         "decision": run.decision,
         "next_action": next_action,
+        "hypothesis": run.hypothesis or "",
+        "diff_patch": run.diff_patch or "",
         "fail_reason": run.fail_reason,
         "local_proxy": run.local_proxy,
         "guard_passed": run.guard_passed,

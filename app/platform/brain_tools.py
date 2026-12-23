@@ -164,7 +164,85 @@ BRAIN_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_roi_ranking",
+            "description": "查询全空间 10 道题的实时冲榜 ROI 优先级榜（按 距榜首×难度权重 排序），包含排名、最高分、榜首分、瓶颈画像、已封口 LARGE 桶与停滞状态。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数（1-20，默认 10）。",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_active_orders",
+            "description": "查询当前活跃或待审批的指挥工单（CommandCenterTask），用于核对哪些算子已有工单在跑、谁已认领以及是否存在阻塞项。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op_slug": {
+                        "type": "string",
+                        "description": "可选按算子过滤。",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数（1-25，默认 15）。",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_compute_and_judge_health",
+            "description": "查询 910B NPU 算力池在线/空闲状态、评测排队数、主号/探针提测通道配额及在线活跃租约。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_kb_curation_queue",
+            "description": "查询 L3 KB Curator 知识策划队列（待审/处理中的跨算子泛化、结构化蒸馏、冲突拆分或失效降级提案）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op_slug": {
+                        "type": "string",
+                        "description": "可选按算子过滤。",
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "可选状态过滤（pending/processing/approved/dismissed，默认 pending）。",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数（1-20，默认 10）。",
+                    },
+                },
+            },
+        },
+    },
 ]
+
+GLOBAL_BRAIN_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "get_roi_ranking",
+        "list_active_orders",
+        "get_compute_and_judge_health",
+        "query_kb_curation_queue",
+        "query_kb",
+    }
+)
 
 
 def get_brain_tool_specs(
@@ -178,6 +256,11 @@ def get_brain_tool_specs(
         for spec in BRAIN_TOOL_SPECS
         if spec.get("function", {}).get("name") in allowed_names
     ]
+
+
+GLOBAL_BRAIN_TOOL_SPECS: list[dict[str, Any]] = get_brain_tool_specs(
+    GLOBAL_BRAIN_TOOL_NAMES
+)
 
 
 def is_xray_probe(probe_kind: str | None, target_signature: str | None) -> bool:
@@ -212,7 +295,17 @@ def _clamp_json(payload: dict[str, Any], max_chars: int = MAX_TOOL_OUTPUT_CHARS)
             raw = json.dumps(slim, ensure_ascii=False, allow_nan=False)
             if len(raw) <= max_chars:
                 return raw
-    for k in ("files", "probes", "snapshots", "hit_lines", "items", "runs"):
+    for k in (
+        "files",
+        "probes",
+        "snapshots",
+        "hit_lines",
+        "items",
+        "runs",
+        "ops",
+        "orders",
+        "nodes",
+    ):
         if k in slim and isinstance(slim[k], list):
             while (
                 slim[k]
@@ -778,22 +871,269 @@ def _handle_inspect_run_telemetry(
     return {"op_slug": op_slug, "count": len(runs_out), "runs": runs_out}
 
 
+def _handle_get_roi_ranking(
+    session: Session, space_id: UUID, args: dict[str, Any]
+) -> dict[str, Any]:
+    from app.platform.models import OpBucket, OpConfig, OpState
+    from app.platform.ranking import compute_weighted_score_gap
+
+    limit_raw = _safe_int_arg(args.get("limit"))
+    limit = max(1, min(20, limit_raw if limit_raw is not None else 10))
+    configs = session.scalars(
+        select(OpConfig).where(OpConfig.space_id == space_id).order_by(OpConfig.op_slug)
+    ).all()
+    states = {
+        st.op_slug: st
+        for st in session.scalars(
+            select(OpState).where(OpState.space_id == space_id)
+        ).all()
+    }
+    buckets_by_op: dict[str, list[OpBucket]] = {}
+    for b in session.scalars(
+        select(OpBucket).where(OpBucket.space_id == space_id)
+    ).all():
+        buckets_by_op.setdefault(b.op_slug, []).append(b)
+    ops_out: list[dict[str, Any]] = []
+    for cfg in configs:
+        st = states.get(cfg.op_slug)
+        if st is None:
+            continue
+        leader = (
+            st.leader_score_clean
+            if st.leader_score_clean is not None
+            else st.leader_score
+        )
+        wgap = compute_weighted_score_gap(
+            live_main_score=st.main_best_score,
+            target_score=st.target_cutoff,
+            leader_score_clean=st.leader_score_clean,
+            difficulty_weight=cfg.difficulty_weight,
+        )
+        raw_gap = (
+            round(max(0.0, float(leader) - float(st.main_best_score or 0.0)), 2)
+            if leader is not None
+            else None
+        )
+        op_buckets = buckets_by_op.get(cfg.op_slug, [])
+        large_sealed = any(
+            (b.size_band or "").upper() == "LARGE"
+            and (b.status or "").upper() in {"SUFFICIENT", "SEALED"}
+            for b in op_buckets
+        )
+        ops_out.append(
+            {
+                "op_slug": cfg.op_slug,
+                "display_name": cfg.display_name,
+                "difficulty_weight": cfg.difficulty_weight,
+                "online_rank": st.online_rank,
+                "main_best_score": round(float(st.main_best_score or 0.0), 2),
+                "leader_score": round(float(leader), 2) if leader is not None else None,
+                "score_gap": raw_gap,
+                "weighted_gap": round(wgap, 2),
+                "archetype": st.archetype,
+                "route_track": st.route_track,
+                "bench_mode": st.bench_mode,
+                "large_sealed": large_sealed,
+                "base_rev": st.base_rev,
+            }
+        )
+    ops_out.sort(
+        key=lambda item: (
+            -float(item["weighted_gap"]),
+            -(item["score_gap"] if item["score_gap"] is not None else -1.0),
+            item["op_slug"],
+        )
+    )
+    return {"count": len(ops_out[:limit]), "ops": ops_out[:limit]}
+
+
+def _handle_list_active_orders(
+    session: Session, space_id: UUID, args: dict[str, Any]
+) -> dict[str, Any]:
+    from app.platform.models import CommandCenterTask
+
+    limit_raw = _safe_int_arg(args.get("limit"))
+    limit = max(1, min(25, limit_raw if limit_raw is not None else 15))
+    op_filter = str(args.get("op_slug") or "").strip()
+    stmt = select(CommandCenterTask).where(
+        CommandCenterTask.space_id == space_id,
+        CommandCenterTask.status.in_(
+            (
+                "proposed",
+                "queued",
+                "acknowledged",
+                "running",
+                "waiting_evidence",
+                "blocked",
+            )
+        ),
+    )
+    if op_filter:
+        stmt = stmt.where(CommandCenterTask.op_slug == op_filter)
+    rows = session.scalars(
+        stmt.order_by(
+            CommandCenterTask.priority.desc(), CommandCenterTask.created_at.desc()
+        ).limit(limit)
+    ).all()
+    orders = [
+        {
+            "id": str(row.id),
+            "op_slug": row.op_slug,
+            "task_kind": row.task_kind,
+            "title": row.title,
+            "status": row.status,
+            "approval_status": row.approval_status,
+            "target_agent_id": row.target_agent_id or None,
+            "target_path": row.target_path or None,
+            "mechanism_tags": list(row.mechanism_tags_json or [])[:6],
+            "priority": row.priority,
+        }
+        for row in rows
+    ]
+    return {"count": len(orders), "orders": orders}
+
+
+def _handle_get_compute_and_judge_health(
+    session: Session, space_id: UUID
+) -> dict[str, Any]:
+    from datetime import UTC, datetime
+
+    from app.platform.models import (
+        BucketLease,
+        EvalJob,
+        JudgeSubmission,
+        JudgeSubmitter,
+        NpuNode,
+    )
+
+    now = datetime.now(UTC)
+    nodes = session.scalars(select(NpuNode).where(NpuNode.space_id == space_id)).all()
+    online_nodes = [n for n in nodes if n.status != "offline"]
+    idle_nodes = [n for n in nodes if n.status == "online"]
+    busy_nodes = [n for n in nodes if n.status == "busy"]
+    queued_jobs = session.scalars(
+        select(EvalJob.id).where(
+            EvalJob.space_id == space_id, EvalJob.status.in_(("queued", "running"))
+        )
+    ).all()
+    submitters = session.scalars(
+        select(JudgeSubmitter).where(JudgeSubmitter.space_id == space_id)
+    ).all()
+    main_sub = next((s for s in submitters if s.kind == "main"), None)
+    probe_subs = [s for s in submitters if s.kind == "probe" and s.status != "offline"]
+    pending_subs = session.scalars(
+        select(JudgeSubmission.id).where(
+            JudgeSubmission.space_id == space_id,
+            JudgeSubmission.queue_status.in_(("queued", "dispatched")),
+        )
+    ).all()
+    active_leases = session.scalars(
+        select(BucketLease).where(
+            BucketLease.space_id == space_id, BucketLease.expires_at > now
+        )
+    ).all()
+    return {
+        "npu": {
+            "total": len(nodes),
+            "online": len(online_nodes),
+            "idle": len(idle_nodes),
+            "busy": len(busy_nodes),
+            "queued_or_running_jobs": len(queued_jobs),
+        },
+        "judge": {
+            "main_status": main_sub.status if main_sub else "offline",
+            "main_daily_used": int(main_sub.daily_used) if main_sub else 0,
+            "main_daily_limit": int(main_sub.daily_limit) if main_sub else 50,
+            "probe_online_count": len(probe_subs),
+            "pending_submissions": len(pending_subs),
+        },
+        "active_leases": [
+            {
+                "op_slug": ls.op_slug,
+                "agent_id": ls.holder_agent_id,
+                "actor_name": ls.holder_name,
+            }
+            for ls in active_leases[:12]
+        ],
+    }
+
+
+def _handle_query_kb_curation_queue(
+    session: Session, space_id: UUID, args: dict[str, Any]
+) -> dict[str, Any]:
+    from app.platform.models import KbCurationItem
+
+    limit_raw = _safe_int_arg(args.get("limit"))
+    limit = max(1, min(20, limit_raw if limit_raw is not None else 10))
+    status_filter = str(args.get("status") or "pending").strip().lower()
+    op_filter = str(args.get("op_slug") or "").strip()
+    stmt = select(KbCurationItem).where(KbCurationItem.space_id == space_id)
+    if status_filter == "pending":
+        stmt = stmt.where(
+            KbCurationItem.status.in_(
+                ("pending_curate", "ready_review", "auto_submitted")
+            )
+        )
+    elif status_filter and status_filter != "all":
+        stmt = stmt.where(KbCurationItem.status == status_filter)
+    if op_filter:
+        stmt = stmt.where(KbCurationItem.op_slug == op_filter)
+    rows = session.scalars(
+        stmt.order_by(KbCurationItem.created_at.desc()).limit(limit)
+    ).all()
+    items = []
+    for row in rows:
+        draft = (
+            row.draft_payload_json if isinstance(row.draft_payload_json, dict) else {}
+        )
+        mtags = draft.get("mechanism_tags")
+        items.append(
+            {
+                "id": str(row.id),
+                "curation_kind": row.curation_kind,
+                "status": row.status,
+                "op_slug": row.op_slug,
+                "title": row.title,
+                "statement": str(draft.get("statement") or "")[:200],
+                "mechanism_tags": list(mtags)[:6] if isinstance(mtags, list) else [],
+                "confidence": str(row.confidence or "medium"),
+            }
+        )
+    return {"count": len(items), "items": items}
+
+
 def fetch_brain_tool_metadata(
     session: Session,
     space_id: UUID,
-    op_slug: str,
+    op_slug: str | None,
     tool_name: str,
     args: dict[str, Any],
 ) -> dict[str, Any]:
     """Query ONLY Postgres metadata inside a short DB session; zero tar/disk IO here."""
+    if tool_name == "get_roi_ranking":
+        return {"result": _handle_get_roi_ranking(session, space_id, args)}
+    if tool_name == "list_active_orders":
+        return {"result": _handle_list_active_orders(session, space_id, args)}
+    if tool_name == "get_compute_and_judge_health":
+        return {"result": _handle_get_compute_and_judge_health(session, space_id)}
+    if tool_name == "query_kb_curation_queue":
+        return {"result": _handle_query_kb_curation_queue(session, space_id, args)}
+
+    effective_op = (op_slug or "").strip() or str(args.get("op_slug") or "").strip()
+    if tool_name == "query_kb":
+        return {"result": _handle_query_kb(session, space_id, effective_op, args)}
+    if not effective_op:
+        return {"error": f"工具 {tool_name} 需要指定 op_slug"}
     if tool_name == "list_snapshot_files":
         rev = _safe_int_arg(args.get("rev"))
-        meta, snap_list = _select_tar_snapshot_meta(session, space_id, op_slug, rev)
-        return {"snap_meta": meta, "snap_list": snap_list}
+        meta, snap_list = _select_tar_snapshot_meta(
+            session, space_id, effective_op, rev
+        )
+        return {"snap_meta": meta, "snap_list": snap_list, "_op_slug": effective_op}
     if tool_name == "read_op_code_slice":
         rev = _safe_int_arg(args.get("rev"))
-        meta, _ = _select_tar_snapshot_meta(session, space_id, op_slug, rev)
-        return {"snap_meta": meta}
+        meta, _ = _select_tar_snapshot_meta(session, space_id, effective_op, rev)
+        return {"snap_meta": meta, "_op_slug": effective_op}
     if tool_name == "diff_snapshots":
         rev_a = _safe_int_arg(args.get("rev_a"))
         rev_b = _safe_int_arg(args.get("rev_b"))
@@ -802,7 +1142,7 @@ def fetch_brain_tool_metadata(
         snap_a_row = session.scalar(
             select(OpSnapshot).where(
                 OpSnapshot.space_id == space_id,
-                OpSnapshot.op_slug == op_slug,
+                OpSnapshot.op_slug == effective_op,
                 OpSnapshot.rev == rev_a,
             )
         )
@@ -810,7 +1150,7 @@ def fetch_brain_tool_metadata(
             session.scalar(
                 select(OpSnapshot).where(
                     OpSnapshot.space_id == space_id,
-                    OpSnapshot.op_slug == op_slug,
+                    OpSnapshot.op_slug == effective_op,
                     OpSnapshot.rev == rev_b,
                 )
             )
@@ -835,14 +1175,15 @@ def fetch_brain_tool_metadata(
             "rev_b_int": rev_b,
             "snap_a": pack(snap_a_row),
             "snap_b": pack(snap_b_row),
+            "_op_slug": effective_op,
         }
     if tool_name == "query_probe_table":
-        return {"result": _handle_query_probes(session, space_id, op_slug, args)}
-    if tool_name == "query_kb":
-        return {"result": _handle_query_kb(session, space_id, op_slug, args)}
+        return {"result": _handle_query_probes(session, space_id, effective_op, args)}
     if tool_name == "inspect_run_telemetry":
         return {
-            "result": _handle_inspect_run_telemetry(session, space_id, op_slug, args)
+            "result": _handle_inspect_run_telemetry(
+                session, space_id, effective_op, args
+            )
         }
     return {"error": f"未知或未授权的只读工具: {tool_name}"}
 
@@ -850,7 +1191,7 @@ def fetch_brain_tool_metadata(
 def run_brain_tool_io(
     meta: dict[str, Any],
     space_id: UUID,
-    op_slug: str,
+    op_slug: str | None,
     tool_name: str,
     args: dict[str, Any],
     *,
@@ -861,6 +1202,7 @@ def run_brain_tool_io(
         return _clamp_json({"error": meta["error"]})
     if "result" in meta:
         return _clamp_json(meta["result"])
+    effective_op = str(meta.get("_op_slug") or op_slug or "").strip()
     store = SnapshotStore(root_dir=snapshot_root)
     try:
         if tool_name == "list_snapshot_files":
@@ -868,12 +1210,12 @@ def run_brain_tool_io(
                 meta.get("snap_meta"),
                 meta.get("snap_list") or [],
                 space_id,
-                op_slug,
+                effective_op,
                 store,
             )
         elif tool_name == "read_op_code_slice":
             res = _handle_read_code_slice(
-                meta.get("snap_meta"), space_id, op_slug, args, store
+                meta.get("snap_meta"), space_id, effective_op, args, store
             )
         elif tool_name == "diff_snapshots":
             file_filter = str(args.get("file_filter") or "").strip().lower()
@@ -883,7 +1225,7 @@ def run_brain_tool_io(
                 int(meta["rev_a_int"]),
                 meta.get("rev_b_int"),
                 space_id,
-                op_slug,
+                effective_op,
                 file_filter,
                 store,
             )
@@ -897,7 +1239,7 @@ def run_brain_tool_io(
 def execute_brain_tool(
     session: Session,
     space_id: UUID,
-    op_slug: str,
+    op_slug: str | None,
     tool_name: str,
     arguments: dict[str, Any] | str | None,
     *,

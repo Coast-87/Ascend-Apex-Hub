@@ -750,6 +750,21 @@ def _persist_success(
                 )
         normalized["created_tasks"] = created_tasks
         normalized["created_task_ids"] = [item["id"] for item in created_tasks]
+        normalized["action_cards"] = [
+            {
+                "card_type": "order",
+                "task_id": item["id"],
+                "op_slug": item.get("op_slug"),
+                "task_kind": item.get("task_kind"),
+                "title": item.get("title"),
+                "target_path": item.get("target_path") or "",
+                "target_agent_id": item.get("target_agent_id") or "",
+                "status": item.get("status"),
+                "approval_status": item.get("approval_status"),
+                "risk": item.get("risk") or "medium",
+            }
+            for item in created_tasks
+        ]
         normalized["legacy_directives"] = legacy_directives
         normalized["legacy_directive_ids"] = [item["id"] for item in legacy_directives]
         normalized["context_meta"] = context_meta
@@ -833,56 +848,54 @@ def process_one_command_center_message(
         }
         tool_trace: list[dict[str, Any]] = []
         focus_op = payload.get("focus_op_slug")
-        if focus_op:
-            from sqlalchemy import text as _sa_text
+        from sqlalchemy import text as _sa_text
 
-            from app.platform.brain_tools import (
-                BRAIN_TOOL_SPECS,
-                fetch_brain_tool_metadata,
-                run_brain_tool_io,
-            )
+        from app.platform.brain_tools import (
+            BRAIN_TOOL_SPECS,
+            GLOBAL_BRAIN_TOOL_NAMES,
+            GLOBAL_BRAIN_TOOL_SPECS,
+            fetch_brain_tool_metadata,
+            run_brain_tool_io,
+        )
 
-            space_id_val = payload["space_id"]
+        space_id_val = payload["space_id"]
+        active_tools = BRAIN_TOOL_SPECS if focus_op else GLOBAL_BRAIN_TOOL_SPECS
 
-            def _tool_exec(fn_name: str, fn_args: str) -> str:
-                try:
-                    parsed_args = json.loads(fn_args) if (fn_args or "").strip() else {}
-                except json.JSONDecodeError:
-                    return json.dumps(
-                        {"error": "工具参数不是合法 JSON"}, ensure_ascii=False
-                    )
-                if not isinstance(parsed_args, dict):
-                    return json.dumps(
-                        {"error": "工具参数必须是 JSON 对象"}, ensure_ascii=False
-                    )
-                with Session(engine) as tool_sess:
-                    tool_sess.execute(
-                        _sa_text("SELECT set_config('apex.space_id', :sid, true)"),
-                        {"sid": str(space_id_val)},
-                    )
-                    meta = fetch_brain_tool_metadata(
-                        tool_sess, space_id_val, focus_op, fn_name, parsed_args
-                    )
-                return run_brain_tool_io(
-                    meta, space_id_val, focus_op, fn_name, parsed_args
+        def _tool_exec(fn_name: str, fn_args: str) -> str:
+            if not focus_op and fn_name not in GLOBAL_BRAIN_TOOL_NAMES:
+                return json.dumps(
+                    {"error": f"全局会话不可调用单题工具: {fn_name}"},
+                    ensure_ascii=False,
                 )
+            try:
+                parsed_args = json.loads(fn_args) if (fn_args or "").strip() else {}
+            except json.JSONDecodeError:
+                return json.dumps(
+                    {"error": "工具参数不是合法 JSON"}, ensure_ascii=False
+                )
+            if not isinstance(parsed_args, dict):
+                return json.dumps(
+                    {"error": "工具参数必须是 JSON 对象"}, ensure_ascii=False
+                )
+            with Session(engine) as tool_sess:
+                tool_sess.execute(
+                    _sa_text("SELECT set_config('apex.space_id', :sid, true)"),
+                    {"sid": str(space_id_val)},
+                )
+                meta = fetch_brain_tool_metadata(
+                    tool_sess, space_id_val, focus_op, fn_name, parsed_args
+                )
+            return run_brain_tool_io(meta, space_id_val, focus_op, fn_name, parsed_args)
 
-            raw, _reasoning, usage, tool_trace, error = commander._run_brain_tool_loop(
-                endpoints=endpoints,
-                headers=headers,
-                base_req_body=payload["body"],
-                timeout_s=payload["timeout_sec"],
-                tool_executor=_tool_exec,
-                tools=BRAIN_TOOL_SPECS,
-                max_rounds=4,
-            )
-        else:
-            raw, _reasoning, usage, error = commander._call_chat_completions(
-                endpoints=endpoints,
-                headers=headers,
-                req_body=payload["body"],
-                timeout_s=payload["timeout_sec"],
-            )
+        raw, _reasoning, usage, tool_trace, error = commander._run_brain_tool_loop(
+            endpoints=endpoints,
+            headers=headers,
+            base_req_body=payload["body"],
+            timeout_s=payload["timeout_sec"],
+            tool_executor=_tool_exec,
+            tools=active_tools,
+            max_rounds=4,
+        )
         if error:
             raise ApiError(502, "COMMANDER_LLM_FAILED", error)
         parsed = commander._extract_json_object(raw)
