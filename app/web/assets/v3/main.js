@@ -11,9 +11,9 @@ import {
   state,
 } from './api.js';
 import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js';
-import { initCompute, loadComputeView } from './compute.js';
+import { initCompute, loadComputeView } from './compute.js?v=6';
 import { initHome, loadHomeView } from './home.js';
-import { initKb, loadKbView } from './kb.js?v=5';
+import { initKb, loadKbView } from './kb.js?v=6';
 import { initModals } from './modals.js';
 import { initSettings, loadSettingsView } from './settings.js';
 

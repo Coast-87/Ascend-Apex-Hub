@@ -144,6 +144,7 @@ def _serialize_record(rec: ProbeRecord) -> dict[str, Any]:
         "is_noise_only": bool(rec.is_noise_only),
         "raw_metrics": dict(meta),
         "conclusion": rec.conclusion,
+        "reported_at": rec.reported_at.isoformat() if rec.reported_at else None,
         "created_at": rec.created_at.isoformat() if rec.created_at else None,
         "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
     }
@@ -185,9 +186,10 @@ def query_probes(
 
     records = list(
         session.scalars(
-            rec_stmt.order_by(ProbeRecord.created_at.desc()).limit(
-                max(1, min(limit, 200))
-            )
+            rec_stmt.order_by(
+                func.coalesce(ProbeRecord.reported_at, ProbeRecord.created_at).desc(),
+                ProbeRecord.created_at.desc(),
+            ).limit(max(1, min(limit, 200)))
         ).all()
     )
     facts = list(
@@ -742,7 +744,12 @@ def complete_probe(
         rec.raw_metrics_json = merged
     if conclusion:
         rec.conclusion = conclusion.strip()[:600]
-    rec.updated_at = _utcnow()
+    completed_at = _utcnow()
+    if st == "completed" and (
+        rec.reported_at is None or previous_status in {"reserved", "running"}
+    ):
+        rec.reported_at = completed_at
+    rec.updated_at = completed_at
     session.flush()
 
     if previous_status == "completed" and st in {"completed", "failed", "cancelled"}:

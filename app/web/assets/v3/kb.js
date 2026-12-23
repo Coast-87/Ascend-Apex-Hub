@@ -8,6 +8,8 @@ import {
   clear,
   el,
   fmtNum,
+  fmtRelativeAge,
+  opOrder,
   showToast,
   state,
   tagEl,
@@ -15,6 +17,7 @@ import {
 import { renderMarkdown } from '../markdown.js';
 
 let stageUserPicked = false;
+const collapsedProbeOps = new Set();
 
 const PENDING_CURATION_STATUSES = new Set([
   'pending_curate',
@@ -26,8 +29,48 @@ const STAGE_LABELS = {
   pending: '待审',
   canary: '灰度',
   active: '生效',
+  probes: '探针池',
   audit: '审计',
 };
+
+const PROBE_KIND_LABELS = {
+  shape_bisect: '二分探形状',
+  cold_scalar: '冷热标量差',
+  hidden_score: '隐藏分摸底',
+  node_noise: '节点噪声校准',
+  ab_verify: '平台 A/B 对照',
+  custom: '自定义探针',
+  xray_summary: 'X-Ray 自动归纳',
+  analyst_summary: '分析师归纳',
+  pre_main_review: '探针自动总结',
+  general: '共享事实',
+};
+
+function isXrayProbe(probeKind, targetSignature) {
+  const kind = String(probeKind || '').trim().toLowerCase();
+  if (kind === 'shape_bisect' || kind === 'node_noise') return true;
+  const sig = String(targetSignature || '').trim().toLowerCase();
+  return sig.startsWith('xray_') || sig.startsWith('xray:') || sig.includes('_100ms');
+}
+
+function probeStatusMeta(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'completed') return { label: '已完成', cls: 'c-green' };
+  if (s === 'running') return { label: '运行中', cls: 'c-blue' };
+  if (s === 'reserved') return { label: '已预约', cls: 'c-orange' };
+  if (s === 'failed') return { label: '失败', cls: 'c-red' };
+  if (s === 'cancelled') return { label: '已取消', cls: 'c-muted' };
+  return { label: status || '未知', cls: 'c-muted' };
+}
+
+function factCategoryMeta(fact) {
+  if (fact?.status === 'pinned') return { label: '置顶事实', cls: 'c-purple' };
+  const cat = String(fact?.category || '').trim().toLowerCase();
+  if (cat === 'xray_summary') return { label: 'X-Ray 自动归纳', cls: 'c-blue' };
+  if (cat === 'analyst_summary') return { label: '分析师归纳', cls: 'c-purple' };
+  if (PROBE_KIND_LABELS[cat]) return { label: PROBE_KIND_LABELS[cat], cls: 'c-green' };
+  return { label: '共享事实', cls: 'c-green' };
+}
 
 function kindLabel(kind) {
   const map = {
@@ -159,6 +202,29 @@ function formatRuleScope(scope) {
   return collected.length ? collected.join('、') : '全空间通用';
 }
 
+function currentProbesData() {
+  if (
+    state.kbProbeOp &&
+    state.kbCache.probesByOp &&
+    state.kbCache.probesByOp[state.kbProbeOp]
+  ) {
+    return state.kbCache.probesByOp[state.kbProbeOp];
+  }
+  return state.kbCache.probes || {};
+}
+
+async function ensureOpProbesLoaded(opSlug) {
+  if (!opSlug) return;
+  if (!state.kbCache.probesByOp) state.kbCache.probesByOp = {};
+  const res = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(opSlug)}`);
+  if (res) {
+    state.kbCache.probesByOp[opSlug] = res;
+    if (state.kbStage === 'probes' && state.kbProbeOp === opSlug) {
+      renderKbList();
+    }
+  }
+}
+
 function collectStageRows(stage) {
   const skills = state.kbCache.skills || {};
   const rules = Array.isArray(skills.rules) ? skills.rules : [];
@@ -245,6 +311,62 @@ function collectStageRows(stage) {
         raw: e,
       });
     }
+  } else if (stage === 'probes') {
+    const probesData = currentProbesData();
+    const facts = Array.isArray(probesData.facts) ? probesData.facts : [];
+    const records = Array.isArray(probesData.records) ? probesData.records : [];
+    const activeFacts = facts
+      .filter((f) => f && f.status !== 'deprecated')
+      .slice()
+      .sort((a, b) => {
+        const pinA = a.status === 'pinned' ? 0 : a.category === 'xray_summary' ? 1 : 2;
+        const pinB = b.status === 'pinned' ? 0 : b.category === 'xray_summary' ? 1 : 2;
+        if (pinA !== pinB) return pinA - pinB;
+        return (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0);
+      });
+    for (const f of activeFacts) {
+      const fm = factCategoryMeta(f);
+      const isXray = f.category === 'xray_summary' || isXrayProbe('', f.target_signature);
+      rows.push({
+        key: `pf:${f.id}`,
+        source: 'probe_fact',
+        id: f.id,
+        opSlug: f.op_slug || '未归类',
+        isXray,
+        kind: fm.label,
+        tagCls: fm.cls,
+        title: f.fact_text || f.target_signature || '探针事实',
+        op: f.target_signature ? `${f.target_signature}` : fmtRelativeAge(f.created_at),
+        status: f.status,
+        raw: f,
+      });
+    }
+    for (const r of records) {
+      if (!r) continue;
+      const isXray = isXrayProbe(r.probe_kind, r.target_signature);
+      const stMeta = probeStatusMeta(r.status);
+      const kindText = isXray
+        ? 'X-Ray'
+        : PROBE_KIND_LABELS[r.probe_kind] || r.probe_kind || '探针';
+      const metricBits = [];
+      if (r.score !== null && r.score !== undefined) metricBits.push(`分 ${fmtNum(r.score, 2)}`);
+      if (r.est_hid !== null && r.est_hid !== undefined) metricBits.push(`隐 ${fmtNum(r.est_hid, 2)}`);
+      if (r.is_noise_only) metricBits.push('纯噪声');
+      if (!metricBits.length) metricBits.push(stMeta.label);
+      rows.push({
+        key: `pr:${r.id}`,
+        source: 'probe_record',
+        id: r.id,
+        opSlug: r.op_slug || '未归类',
+        isXray,
+        kind: kindText,
+        tagCls: r.is_noise_only ? 'c-muted' : isXray ? 'c-blue' : stMeta.cls,
+        title: r.target_signature || r.conclusion || '探针记录',
+        op: metricBits.join(' · '),
+        status: r.status,
+        raw: r,
+      });
+    }
   } else {
     for (const r of rules) {
       if (!['DEMOTED', 'AUTO_REJECTED', 'REVOKED'].includes(String(r.state || '').toUpperCase())) {
@@ -289,12 +411,69 @@ function syncStageCounts() {
   });
 }
 
+function syncProbeOpFilter() {
+  const sel = byId('kb-probe-op-filter');
+  if (!sel) return;
+  const isProbes = state.kbStage === 'probes';
+  sel.hidden = !isProbes;
+  if (!isProbes) return;
+
+  const globalProbes = state.kbCache.probes || {};
+  const counts = new Map();
+  for (const f of Array.isArray(globalProbes.facts) ? globalProbes.facts : []) {
+    if (!f || f.status === 'deprecated') continue;
+    const slug = f.op_slug || '未归类';
+    const cur = counts.get(slug) || { records: 0, facts: 0 };
+    cur.facts += 1;
+    counts.set(slug, cur);
+  }
+  for (const r of Array.isArray(globalProbes.records) ? globalProbes.records : []) {
+    if (!r) continue;
+    const slug = r.op_slug || '未归类';
+    const cur = counts.get(slug) || { records: 0, facts: 0 };
+    cur.records += 1;
+    counts.set(slug, cur);
+  }
+  if (state.kbProbeOp && !counts.has(state.kbProbeOp)) {
+    counts.set(state.kbProbeOp, { records: 0, facts: 0 });
+  }
+  const allRowsCount =
+    (Array.isArray(globalProbes.facts)
+      ? globalProbes.facts.filter((f) => f && f.status !== 'deprecated').length
+      : 0) + (Array.isArray(globalProbes.records) ? globalProbes.records.length : 0);
+  const slugs = Array.from(counts.keys()).sort((a, b) => {
+    const oa = opOrder(a);
+    const ob = opOrder(b);
+    return oa !== ob ? oa - ob : a.localeCompare(b);
+  });
+
+  clear(sel);
+  const allOpt = el('option', '', `全部题目（${slugs.length} 题 · ${allRowsCount}）`);
+  allOpt.value = '';
+  sel.appendChild(allOpt);
+  for (const slug of slugs) {
+    const c = counts.get(slug);
+    const meta = [c.records ? `${c.records}探针` : '', c.facts ? `${c.facts}事实` : '']
+      .filter(Boolean)
+      .join('/');
+    const opt = el('option', '', `${slug}（${meta}）`);
+    opt.value = slug;
+    sel.appendChild(opt);
+  }
+  sel.value = state.kbProbeOp || '';
+}
+
 function collectItems() {
   const q = (state.kbQuery || '').trim().toLowerCase();
   let rows = collectStageRows(state.kbStage);
+  if (state.kbStage === 'probes' && state.kbProbeOp) {
+    rows = rows.filter((item) => (item.opSlug || '未归类') === state.kbProbeOp);
+  }
   if (q) {
     rows = rows.filter((item) =>
-      `${item.title} ${item.op} ${item.kind} ${JSON.stringify(item.raw)}`.toLowerCase().includes(q),
+      `${item.title} ${item.op} ${item.opSlug || ''} ${item.kind} ${JSON.stringify(item.raw)}`
+        .toLowerCase()
+        .includes(q),
     );
   }
   return rows;
@@ -490,6 +669,142 @@ function renderDetail(item) {
     return;
   }
 
+  if (item.source === 'probe_fact') {
+    const fm = factCategoryMeta(raw);
+    const grid = el('div', 'two-col');
+    const m1 = el('div', 'soft-box');
+    m1.appendChild(el('span', 'lbl', '所属算子'));
+    m1.appendChild(el('b', 'mono', raw.op_slug || '—'));
+    const m2 = el('div', 'soft-box');
+    m2.appendChild(el('span', 'lbl', '分类与状态'));
+    m2.appendChild(el('b', '', `${fm.label} · ${raw.confidence || 'medium'}`));
+    grid.appendChild(m1);
+    grid.appendChild(m2);
+    body.appendChild(grid);
+
+    body.appendChild(buildSection('共享事实正文', raw.fact_text || '—'));
+    if (raw.target_signature) {
+      body.appendChild(buildSection('关联探针签名', raw.target_signature, 'code'));
+    }
+    body.appendChild(
+      el(
+        'div',
+        'kb-id-line mono',
+        `来源：${raw.created_by || '—'} · 更新：${fmtRelativeAge(raw.updated_at || raw.created_at)} · ID：${raw.id || '—'}`,
+      ),
+    );
+    if (state.isCaptain && raw.id) {
+      const foot = el('div', 'form-end');
+      const isPinned = raw.status === 'pinned';
+      const pinBtn = el('button', 'btn-soft', isPinned ? '取消置顶' : '置顶事实');
+      pinBtn.type = 'button';
+      pinBtn.addEventListener('click', async () => {
+        pinBtn.disabled = true;
+        try {
+          await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(raw.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: isPinned ? 'verified' : 'pinned' }),
+          });
+          showToast(isPinned ? '已取消置顶' : '已置顶该探针事实');
+          await loadKbView();
+        } catch (err) {
+          showToast(err.message);
+          pinBtn.disabled = false;
+        }
+      });
+      const depBtn = el('button', 'btn-danger', '作废');
+      depBtn.type = 'button';
+      depBtn.addEventListener('click', () => {
+        askConfirm('作废探针事实', '确认将这条探针事实标记为作废？作废后将不再注入全队上下文。', async () => {
+          await apiFetch(`/api/v1/probes/facts/${encodeURIComponent(raw.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status: 'deprecated' }),
+          });
+          showToast('已作废该探针事实');
+          state.kbSelectedKey = null;
+          await loadKbView();
+        });
+      });
+      foot.appendChild(pinBtn);
+      foot.appendChild(depBtn);
+      body.appendChild(foot);
+    }
+    return;
+  }
+
+  if (item.source === 'probe_record') {
+    const stMeta = probeStatusMeta(raw.status);
+    const grid = el('div', 'two-col');
+    const m1 = el('div', 'soft-box');
+    m1.appendChild(el('span', 'lbl', '所属算子'));
+    m1.appendChild(el('b', 'mono', raw.op_slug || '—'));
+    const m2 = el('div', 'soft-box');
+    m2.appendChild(el('span', 'lbl', '状态与类型'));
+    m2.appendChild(
+      el(
+        'b',
+        '',
+        `${stMeta.label} · ${item.isXray ? 'X-Ray 权重探针' : PROBE_KIND_LABELS[raw.probe_kind] || raw.probe_kind || '探针'}${raw.is_noise_only ? '（纯噪声）' : ''}`,
+      ),
+    );
+    grid.appendChild(m1);
+    grid.appendChild(m2);
+    body.appendChild(grid);
+
+    const stats = el('div', 'kb-stat-row');
+    const s1 = el('div', 'soft-box');
+    s1.appendChild(el('span', 'lbl', '探针得分'));
+    s1.appendChild(el('b', 'mono', raw.score !== null && raw.score !== undefined ? fmtNum(raw.score, 2) : '—'));
+    const s2 = el('div', 'soft-box');
+    s2.appendChild(el('span', 'lbl', '隐藏估算 (est_hid)'));
+    s2.appendChild(el('b', 'mono', raw.est_hid !== null && raw.est_hid !== undefined ? fmtNum(raw.est_hid, 2) : '—'));
+    const s3 = el('div', 'soft-box');
+    s3.appendChild(el('span', 'lbl', 'h/v · 节点噪声'));
+    const hvTxt = raw.hv !== null && raw.hv !== undefined ? fmtNum(raw.hv, 3) : '—';
+    const noiseTxt = raw.node_noise_tag || raw.node_speed_band || '';
+    s3.appendChild(el('b', 'mono', noiseTxt ? `${hvTxt} · ${noiseTxt}` : hvTxt));
+    stats.appendChild(s1);
+    stats.appendChild(s2);
+    stats.appendChild(s3);
+    body.appendChild(stats);
+
+    body.appendChild(buildSection('目标防重签名', raw.target_signature || '—', 'code'));
+    if (raw.conclusion) {
+      body.appendChild(buildSection('结论摘要', raw.conclusion));
+    }
+    if (raw.hypothesis) {
+      body.appendChild(buildSection('实验假设', raw.hypothesis));
+    }
+    const relatedFacts = (currentProbesData().facts || []).filter(
+      (f) =>
+        f &&
+        f.status !== 'deprecated' &&
+        f.op_slug === raw.op_slug &&
+        ((raw.id && f.probe_record_id === raw.id) ||
+          (raw.target_signature && f.target_signature === raw.target_signature)),
+    );
+    if (relatedFacts.length) {
+      body.appendChild(
+        buildSection(
+          `关联共享事实 (${relatedFacts.length})`,
+          relatedFacts.map((f) => `• ${f.fact_text}`).join('\n'),
+        ),
+      );
+    }
+    if (raw.vis_times) {
+      body.appendChild(buildSection('可见点耗时 (vis_times)', textOrJson(raw.vis_times), 'code'));
+    }
+    const displayTime = raw.reported_at || raw.created_at;
+    body.appendChild(
+      el(
+        'div',
+        'kb-id-line mono',
+        `回流：${fmtRelativeAge(displayTime)} · 提交人：${raw.author_name || '—'}${raw.submission_id ? ` · Sub ${raw.submission_id}` : ''} · ID：${raw.id || '—'}`,
+      ),
+    );
+    return;
+  }
+
   if (item.source === 'ab_job') {
     const grid = el('div', 'two-col');
     const m1 = el('div', 'soft-box');
@@ -547,32 +862,96 @@ function renderDetail(item) {
   );
 }
 
+function buildKbItemButton(item, selectedKey, isGrouped = false) {
+  const b = el(
+    'button',
+    `kb-item${isGrouped ? ' is-grouped' : ''}${item.key === selectedKey ? ' selected' : ''}`,
+  );
+  b.type = 'button';
+  const top = el('div', 'kb-item-top');
+  top.appendChild(tagEl(item.kind, item.tagCls || 'c-purple'));
+  if (item.op) top.appendChild(el('span', 'kb-item-meta', item.op));
+  b.appendChild(top);
+  b.appendChild(el('span', 'kb-item-title', item.title));
+  b.addEventListener('click', () => {
+    state.kbSelectedKey = item.key;
+    renderKbList();
+  });
+  return b;
+}
+
 function renderKbList() {
   syncStageCounts();
+  syncProbeOpFilter();
   const list = byId('kb-list');
   clear(list);
   const items = collectItems();
   if (!items.length) {
-    list.appendChild(el('div', 'empty', '暂无匹配条目'));
+    list.appendChild(el('div', 'empty', state.kbStage === 'probes' ? '暂无探针记录或共享事实' : '暂无匹配条目'));
     renderDetail(null);
     return;
   }
-  let selected = items.find((x) => x.key === state.kbSelectedKey) || items[0];
+  if (
+    state.kbStage === 'probes' &&
+    !state.kbProbeOp &&
+    (state.kbCache.probes?.records?.length || 0) >= 80
+  ) {
+    list.appendChild(el('div', 'kb-id-line', '当前仅展示最近 80 条记录，选择单题可查看该题完整历史'));
+  }
+  const selected = items.find((x) => x.key === state.kbSelectedKey) || items[0];
   state.kbSelectedKey = selected.key;
 
-  for (const item of items) {
-    const b = el('button', `kb-item${item.key === selected.key ? ' selected' : ''}`);
-    b.type = 'button';
-    const top = el('div', 'kb-item-top');
-    top.appendChild(tagEl(item.kind, item.tagCls || 'c-purple'));
-    if (item.op) top.appendChild(el('span', 'kb-item-meta', item.op));
-    b.appendChild(top);
-    b.appendChild(el('span', 'kb-item-title', item.title));
-    b.addEventListener('click', () => {
-      state.kbSelectedKey = item.key;
-      renderKbList();
+  if (state.kbStage === 'probes' && !state.kbProbeOp) {
+    const groups = new Map();
+    for (const item of items) {
+      const slug = item.opSlug || '未归类';
+      if (!groups.has(slug)) groups.set(slug, []);
+      groups.get(slug).push(item);
+    }
+    const sortedSlugs = Array.from(groups.keys()).sort((a, b) => {
+      const oa = opOrder(a);
+      const ob = opOrder(b);
+      return oa !== ob ? oa - ob : a.localeCompare(b);
     });
-    list.appendChild(b);
+    const hasQuery = Boolean((state.kbQuery || '').trim());
+    for (const slug of sortedSlugs) {
+      const gItems = groups.get(slug);
+      const factCount = gItems.filter((x) => x.source === 'probe_fact').length;
+      const recCount = gItems.length - factCount;
+      const xrayCount = gItems.filter((x) => x.source === 'probe_record' && x.isXray).length;
+      const isCollapsed = !hasQuery && collapsedProbeOps.has(slug);
+
+      const groupEl = el('div', 'kb-group');
+      const headBtn = el('button', 'kb-group-head');
+      headBtn.type = 'button';
+      const titleWrap = el('span', 'kb-group-title mono');
+      titleWrap.textContent = `${isCollapsed ? '▸' : '▾'} ${slug}`;
+      const metaWrap = el('span', 'kb-group-meta');
+      if (xrayCount > 0) metaWrap.appendChild(tagEl(`X-Ray ${xrayCount}`, 'c-blue'));
+      if (recCount > 0) metaWrap.appendChild(el('span', 'mono', `${recCount} 探针`));
+      if (factCount > 0) metaWrap.appendChild(el('span', 'mono', `${factCount} 事实`));
+      headBtn.appendChild(titleWrap);
+      headBtn.appendChild(metaWrap);
+      headBtn.addEventListener('click', () => {
+        if (collapsedProbeOps.has(slug)) collapsedProbeOps.delete(slug);
+        else collapsedProbeOps.add(slug);
+        renderKbList();
+      });
+      groupEl.appendChild(headBtn);
+
+      if (!isCollapsed) {
+        const bodyEl = el('div', 'kb-group-body');
+        for (const item of gItems) {
+          bodyEl.appendChild(buildKbItemButton(item, selected.key, true));
+        }
+        groupEl.appendChild(bodyEl);
+      }
+      list.appendChild(groupEl);
+    }
+  } else {
+    for (const item of items) {
+      list.appendChild(buildKbItemButton(item, selected.key, false));
+    }
   }
   renderDetail(selected);
 }
@@ -600,16 +979,23 @@ export async function loadKbView() {
   byId('btn-kb-evolve').hidden = !state.isCaptain;
   byId('btn-kb-rollback').hidden = !state.isCaptain;
 
-  const [cur, skills, kbRes] = await Promise.all([
+  const [cur, skills, kbRes, probesRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
     fetchAllPublishedKbEntries(),
+    apiGetOptional('/api/v1/probes'),
   ]);
   state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
   state.kbCache.skills = skills || {};
   state.kbCache.entries = kbRes.items;
   state.kbCache.entriesTotal = kbRes.total;
   state.kbCache.releaseSeq = kbRes.releaseSeq;
+  state.kbCache.probes = probesRes || { records: [], facts: [], stats_by_op: {} };
+  state.kbCache.probesByOp = {};
+  if (state.kbProbeOp) {
+    const opRes = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(state.kbProbeOp)}`);
+    if (opRes) state.kbCache.probesByOp[state.kbProbeOp] = opRes;
+  }
 
   const pendingCur = state.kbCache.curation.filter((c) => PENDING_CURATION_STATUSES.has(c.status)).length;
   const pendingSkill = (Array.isArray(skills?.rules) ? skills.rules : []).filter((r) =>
@@ -639,6 +1025,13 @@ export function initKb() {
       document.querySelectorAll('#kb-stage-seg button').forEach((x) => x.classList.toggle('active', x === b));
       renderKbList();
     });
+  });
+
+  byId('kb-probe-op-filter')?.addEventListener('change', (e) => {
+    state.kbProbeOp = e.target.value || '';
+    state.kbSelectedKey = null;
+    renderKbList();
+    if (state.kbProbeOp) ensureOpProbesLoaded(state.kbProbeOp);
   });
 
   byId('kb-search').addEventListener('input', (e) => {

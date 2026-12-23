@@ -861,6 +861,151 @@ def test_single_xray_probe_auto_opens_probe_summary_without_being_blocked(hub):
         )
 
 
+def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monkeypatch):
+    import json
+
+    from app.platform import commander, probes
+    from app.platform.command_center.supervisor import op_has_active_work
+    from app.platform.models import (
+        CommandCenterReport,
+        CommanderProfile,
+        LlmProvider,
+        OpState,
+        ProbeFact,
+        ProbeRecord,
+        SupervisorTicket,
+    )
+
+    _, engine, [(space, _, _), _] = hub
+    now = datetime.now(UTC)
+    op = "synthetic-delayed-xray-op"
+    fact_text = "m2_100ms 隐藏分占比约 62%，优先攻克该大桶"
+
+    with Session(engine) as db, db.begin():
+        db.add(OpState(space_id=space, op_slug=op))
+        provider = LlmProvider(
+            space_id=space,
+            name="synthetic-provider",
+            base_url="https://api.openai.com/v1",
+            api_key_enc=commander._encrypt_secret("sk-synthetic-test-key"),
+            default_model="gpt-synthetic",
+            is_active=True,
+        )
+        db.add(provider)
+        db.flush()
+        db.add(
+            CommanderProfile(
+                space_id=space,
+                name="probe-analyst-test",
+                role_kind="probe_analyst",
+                scope_type="global",
+                scope_value="*",
+                provider_id=provider.id,
+                model_name="gpt-synthetic",
+                is_enabled=True,
+            )
+        )
+        reserved = ProbeRecord(
+            space_id=space,
+            op_slug=op,
+            probe_kind="shape_bisect",
+            target_signature="xray_delayed_m2_100ms",
+            status="reserved",
+            created_at=now - timedelta(hours=3),
+            updated_at=now - timedelta(hours=3),
+        )
+        db.add(reserved)
+        db.flush()
+        probe_id = reserved.id
+
+        # Prior resolved ticket before completion must not suppress a newly completed old reservation.
+        db.add(
+            SupervisorTicket(
+                space_id=space,
+                op_slug=op,
+                trigger_kind="PRE_MAIN_REVIEW",
+                status="resolved",
+                summary="older summary",
+                created_at=now - timedelta(hours=2),
+                updated_at=now - timedelta(hours=1),
+            )
+        )
+
+    # Complete the old reservation right now; reported_at must be stamped and trigger summary.
+    with Session(engine) as db, db.begin():
+        done = probes.complete_probe(
+            db,
+            space,
+            probe_id=probe_id,
+            status="completed",
+            score=61.5,
+            est_hid=59.2,
+            conclusion="delayed probe completed",
+        )
+        assert done["probe"]["reported_at"] is not None
+        assert op_has_active_work(db, space, op, now=datetime.now(UTC)) is True
+        opened = commander.scan_supervisor_tickets(db, space)
+        xray_tickets = [
+            t
+            for t in opened
+            if t["op_slug"] == op and t["trigger_kind"] == "PRE_MAIN_REVIEW"
+        ]
+        assert len(xray_tickets) == 1
+        ticket_id = UUID(xray_tickets[0]["id"])
+
+    monkeypatch.setattr(
+        commander,
+        "_run_brain_tool_loop",
+        lambda **_: (
+            json.dumps(
+                {
+                    "bottleneck": "m2_100ms",
+                    "diagnosis": "m2_100ms 占比最高",
+                    "new_dead_ends": [],
+                    "new_probe_facts": [fact_text, fact_text],
+                    "headroom_updates": [],
+                    "hypothesis_updates": [],
+                    "directives": [],
+                },
+                ensure_ascii=False,
+            ),
+            "",
+            {"total_tokens": 100},
+            [],
+            None,
+        ),
+    )
+
+    with Session(engine) as db:
+        result = commander.run_commander_for_ticket(db, space, ticket_id)
+        assert result["ticket"]["status"] == "resolved"
+
+    with Session(engine) as db:
+        facts = list(
+            db.scalars(
+                select(ProbeFact).where(
+                    ProbeFact.space_id == space,
+                    ProbeFact.op_slug == op,
+                    ProbeFact.category == "xray_summary",
+                )
+            ).all()
+        )
+        assert len(facts) == 1
+        assert facts[0].fact_text == fact_text
+        assert facts[0].probe_record_id == probe_id
+
+        reports = list(
+            db.scalars(
+                select(CommandCenterReport).where(
+                    CommandCenterReport.space_id == space,
+                    CommandCenterReport.op_slug == op,
+                    CommandCenterReport.report_kind == "probe_summary",
+                )
+            ).all()
+        )
+        assert len(reports) == 1
+
+
 def test_configured_probe_runner_claims_runs_and_reports(hub, tmp_path):
     from app.platform import command_center as cc
     from app.platform.command_center.dispatcher import dispatch_one_command_center_task

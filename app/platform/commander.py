@@ -19,7 +19,7 @@ from uuid import UUID
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import case, or_, select, text
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -2273,7 +2273,10 @@ def _compute_op_stall_metrics(
         session.scalars(
             select(ProbeRecord)
             .where(ProbeRecord.space_id == space_id, ProbeRecord.op_slug == op_slug)
-            .order_by(ProbeRecord.created_at.desc())
+            .order_by(
+                func.coalesce(ProbeRecord.reported_at, ProbeRecord.created_at).desc(),
+                ProbeRecord.created_at.desc(),
+            )
             .limit(40)
         ).all()
     )
@@ -2344,7 +2347,18 @@ def _compute_op_stall_metrics(
                 max(0.0, (cur_now - best_dt).total_seconds() / 60.0), 1
             )
 
-    latest_probe_ts = _as_utc(rows[0].created_at) if rows else None
+    latest_non_cancelled = next(
+        (r for r in rows if getattr(r, "status", None) != "cancelled"),
+        None,
+    )
+    latest_probe_ts = (
+        _as_utc(
+            getattr(latest_non_cancelled, "reported_at", None)
+            or latest_non_cancelled.created_at
+        )
+        if latest_non_cancelled is not None
+        else None
+    )
     latest_xray_ts: datetime | None = None
     latest_completed_probe_ts: datetime | None = None
     latest_completed_probe_id: UUID | None = None
@@ -2354,7 +2368,7 @@ def _compute_op_stall_metrics(
     for r in completed:
         if getattr(r, "is_noise_only", False):
             continue
-        r_dt = _as_utc(r.created_at)
+        r_dt = _as_utc(getattr(r, "reported_at", None) or r.created_at)
         if r_dt is not None:
             if latest_completed_probe_ts is None or r_dt > latest_completed_probe_ts:
                 latest_completed_probe_ts = r_dt
@@ -2387,7 +2401,9 @@ def _compute_op_stall_metrics(
             "est_hid": round(float(r.est_hid), 2) if r.est_hid is not None else None,
             "noise": r.node_noise_tag,
             "conclusion": (r.conclusion or "")[:180],
-            "at": r.created_at.isoformat() if r.created_at else None,
+            "at": (getattr(r, "reported_at", None) or r.created_at).isoformat()
+            if (getattr(r, "reported_at", None) or r.created_at)
+            else None,
         }
         for r in rows[:12]
     ]
@@ -4267,7 +4283,10 @@ def run_commander_for_ticket(
                 ProbeRecord.status == "completed",
                 ProbeRecord.is_noise_only.is_(False),
             )
-            .order_by(ProbeRecord.created_at.desc())
+            .order_by(
+                func.coalesce(ProbeRecord.reported_at, ProbeRecord.created_at).desc(),
+                ProbeRecord.created_at.desc(),
+            )
             .limit(1)
         )
         analyst_actor = (
