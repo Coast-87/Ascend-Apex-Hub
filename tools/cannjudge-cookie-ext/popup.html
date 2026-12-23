@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CANNJudge Cookie 同步助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="9" rx="2"/>
+            <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+          </svg>
+        </div>
+        <div>
+          <h1>CANNJudge 同步助手</h1>
+          <p class="subtitle">仅本机 127.0.0.1 · 零上云</p>
+        </div>
+      </div>
+      <span id="receiver-pill" class="pill pill-muted">
+        <span class="pill-dot"></span>
+        <span id="receiver-pill-text">检测中</span>
+      </span>
+    </header>
+
+    <div id="autostart-bar" class="autostart-bar hidden">
+      <span id="autostart-label">本地接收器未启动</span>
+      <button id="btn-start-receiver" type="button" class="btn-chip">启动接收器</button>
+    </div>
+
+    <section class="hero-card" aria-label="当前登录态">
+      <div class="hero-top">
+        <div class="hero-status">
+          <span id="hero-dot" class="status-dot"></span>
+          <div>
+            <div id="hero-title" class="hero-title">正在读取登录态…</div>
+            <div id="hero-subtitle" class="hero-subtitle">检查 cannjudge.cn Cookie 与页面状态</div>
+          </div>
+        </div>
+        <button id="btn-refresh" type="button" class="icon-btn" title="刷新抓取" aria-label="刷新抓取">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="uid-row">
+        <label for="input-uid" class="uid-label">User ID</label>
+        <input id="input-uid" class="uid-input" type="text" placeholder="自动读取，也可手动填写" spellcheck="false" autocomplete="off">
+      </div>
+
+      <details class="diag-details">
+        <summary>
+          <span id="diag-summary">查看抓包明细</span>
+          <button id="btn-copy-diag" type="button" class="mini-link">复制无明文诊断</button>
+        </summary>
+        <pre id="diag-pre" class="diag-pre">暂无数据</pre>
+      </details>
+    </section>
+
+    <section class="slot-section" aria-label="目标槽位">
+      <div class="segmented" role="radiogroup" aria-label="账号槽位">
+        <label class="seg-item">
+          <input type="radio" name="slot" value="main" checked>
+          <span class="seg-label">主号 <small>main</small></span>
+        </label>
+        <label class="seg-item">
+          <input type="radio" name="slot" value="probe">
+          <span class="seg-label">探针号 <small>probe</small></span>
+        </label>
+      </div>
+      <p id="slot-hint" class="slot-hint">选择要写入的本地会话槽位</p>
+    </section>
+
+    <button id="btn-push" type="button" class="btn-primary" disabled>
+      推送到主号（main）
+    </button>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <div class="footer-actions">
+      <button id="btn-login" type="button" class="ghost-btn">打开登录页</button>
+      <span class="sep" aria-hidden="true">·</span>
+      <button id="btn-export" type="button" class="ghost-btn" disabled>下载 JSON</button>
+      <span class="sep" aria-hidden="true">·</span>
+      <button id="btn-toggle-settings" type="button" class="ghost-btn" aria-expanded="false" aria-controls="settings-panel">连接设置</button>
+    </div>
+
+    <section id="settings-panel" class="settings-panel hidden" aria-label="连接与自动启动设置">
+      <div class="settings-grid">
+        <label class="field field-port">
+          <span>端口</span>
+          <input id="input-port" type="number" min="1" max="65535" value="18765">
+        </label>
+        <div class="field field-token">
+          <span>配对口令（Bearer Token）</span>
+          <div class="token-wrap">
+            <input id="input-token" type="password" placeholder="粘贴口令或用自动启动获取" spellcheck="false" autocomplete="off">
+            <button id="btn-eye" type="button" class="icon-btn icon-btn-sm" title="显示或隐藏口令" aria-label="显示或隐藏口令">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+                <circle cx="12" cy="12" r="3"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="native-box">
+        <div class="native-head">
+          <span>一键自动启动（Native Host）</span>
+          <button id="btn-copy-install" type="button" class="mini-link">复制安装命令</button>
+        </div>
+        <p class="native-desc">
+          扩展 ID：<code id="ext-id-text">-</code>。终端执行一次安装命令并重载扩展后，即可直接点「启动接收器」免填口令。
+        </p>
+      </div>
+    </section>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
