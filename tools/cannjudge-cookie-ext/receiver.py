@@ -15,6 +15,7 @@ import argparse
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -31,6 +32,19 @@ DEFAULT_PROBE_PATH = Path.home() / ".cannjudge" / "probe_session.json"
 DEFAULT_TOKEN_FILE = Path.home() / ".cannjudge" / ".ext-receiver.token"
 MAX_BODY_BYTES = 256 * 1024
 ALLOWED_ORIGIN_PREFIXES = ("chrome-extension://", "moz-extension://", "extension://")
+_SAFE_EXTENSION_ORIGIN_RE = re.compile(
+    r"^(?:chrome-extension|moz-extension|extension)://[A-Za-z0-9._-]{1,128}$"
+)
+
+
+def sanitize_allowed_origin(origin: str | None) -> str | None:
+    """Validate and sanitize a browser-extension Origin header value."""
+    if not origin or "\r" in origin or "\n" in origin:
+        return None
+    match = _SAFE_EXTENSION_ORIGIN_RE.fullmatch(origin)
+    if not match:
+        return None
+    return match.group(0).replace("\r", "").replace("\n", "")
 
 
 def mask_user_id(raw: str) -> str:
@@ -195,17 +209,20 @@ def make_handler(state: ReceiverState):
         def _is_allowed_origin(self, origin: str | None) -> bool:
             if not origin:
                 return True
-            return origin.startswith(ALLOWED_ORIGIN_PREFIXES)
+            return sanitize_allowed_origin(origin) is not None
 
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
-            origin = self.headers.get("Origin")
+            safe_origin = sanitize_allowed_origin(self.headers.get("Origin"))
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Cache-Control", "no-store")
-            if origin and self._is_allowed_origin(origin):
-                self.send_header("Access-Control-Allow-Origin", origin)
+            if safe_origin:
+                self.send_header(
+                    "Access-Control-Allow-Origin",
+                    safe_origin.replace("\r", "").replace("\n", ""),
+                )
                 self.send_header("Vary", "Origin")
                 self.send_header(
                     "Access-Control-Allow-Headers", "Authorization, Content-Type"
