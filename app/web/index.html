@@ -12,8 +12,8 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
-  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=5">
-  <script type="module" src="/manage/assets/v3/main.js?v=5"></script>
+  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=6">
+  <script type="module" src="/manage/assets/v3/main.js?v=6"></script>
 </head>
 <body>
   <div id="wall" aria-hidden="true"></div>
@@ -276,9 +276,11 @@
               <button type="button" class="active" data-stage="pending">待审</button>
               <button type="button" data-stage="canary">灰度</button>
               <button type="button" data-stage="active">生效</button>
+              <button type="button" data-stage="probes">探针池</button>
               <button type="button" data-stage="audit">审计</button>
             </div>
             <div class="toolbar-group">
+              <select class="pill-select" id="kb-probe-op-filter" aria-label="按算子筛选探针" hidden></select>
               <input class="inp search-pill" id="kb-search" type="search" placeholder="搜索规则或算子...">
               <a class="btn-soft" id="link-kb-download-kit" href="/api/v1/skills/contest-kit.zip" download="ascendc-op-contest-kit.zip">下载技能包</a>
               <button class="btn-soft" type="button" id="btn-kb-scan" hidden>扫描策划</button>

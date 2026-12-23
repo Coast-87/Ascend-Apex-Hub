@@ -45,15 +45,41 @@ function renderNpuRack(nodesData) {
   } else {
     for (const n of nodes) {
       const card = el('div', 'npu-card');
-      card.appendChild(el('b', 'mono', n.name || `dev-${n.device_id}`));
+      const health = n.health && typeof n.health === 'object' ? n.health : {};
+      const paused = Boolean(n.paused);
       const online = n.status !== 'offline';
-      const cls = !online ? 'c-muted' : n.status === 'busy' ? 'c-green' : 'c-blue';
-      const label = !online ? '离线' : n.status === 'busy' ? `${Math.round(n.ai_core_util || 80)}%` : '空闲';
+      const externalBusy = Boolean(n.external_busy);
+      const aicoreUtil = Number(n.ai_core_util ?? health.aicore_pct ?? 0);
+
+      card.appendChild(el('b', 'mono', n.name || `dev-${n.device_id}`));
+      const cls = !online
+        ? 'c-muted'
+        : paused
+          ? 'c-orange'
+          : n.status === 'busy'
+            ? 'c-green'
+            : externalBusy
+              ? 'c-orange'
+              : 'c-blue';
+      const utilLabel = `${Math.round(aicoreUtil || 80)}%`;
+      const label = !online
+        ? paused
+          ? '离线 · 暂停'
+          : '离线'
+        : paused
+          ? n.status === 'busy'
+            ? `暂停 · ${utilLabel}`
+            : '暂停接单'
+          : n.status === 'busy'
+            ? utilLabel
+            : externalBusy
+              ? '外部占用'
+              : '空闲';
       card.appendChild(tagEl(label, cls));
 
       const meter = el('div', 'meter');
       const fill = el('i', 'meter-fill');
-      const pct = !online ? 0 : n.status === 'busy' ? Math.max(20, Math.min(100, Number(n.ai_core_util || 75))) : 8;
+      const pct = !online ? 0 : n.status === 'busy' ? Math.max(20, Math.min(100, aicoreUtil || 75)) : 8;
       fill.style.width = `${pct}%`;
       meter.appendChild(fill);
       card.appendChild(meter);
@@ -61,6 +87,24 @@ function renderNpuRack(nodesData) {
       const isMine = Boolean(myUid && n.owner_user_id && String(n.owner_user_id) === myUid);
       const acts = el('div', 'npu-card-actions');
       if (state.isCaptain || isMine) {
+        const pauseBtn = el('button', `btn-link${paused ? ' c-green' : ''}`, paused ? '恢复接单' : '暂停接单');
+        pauseBtn.type = 'button';
+        pauseBtn.addEventListener('click', async () => {
+          pauseBtn.disabled = true;
+          try {
+            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ paused: !paused }),
+            });
+            showToast(paused ? `节点 ${n.name} 已恢复接单` : `节点 ${n.name} 已暂停接单`);
+            await loadComputeView();
+          } catch (err) {
+            showToast(err.message);
+            pauseBtn.disabled = false;
+          }
+        });
+        acts.appendChild(pauseBtn);
+
         const isPersonal = n.visibility === 'personal_only';
         const visBtn = el('button', 'btn-link', isPersonal ? '仅自己' : '共享');
         visBtn.type = 'button';
@@ -78,20 +122,54 @@ function renderNpuRack(nodesData) {
           }
         });
         acts.appendChild(visBtn);
-      }
-      if (state.isCaptain && n.status === 'busy') {
-        const relBtn = el('button', 'btn-link', '释放');
-        relBtn.type = 'button';
-        relBtn.addEventListener('click', async () => {
+
+        const cleanPending = Boolean(health.cleanup_pending || n.cleanup_requested);
+        const isSshMode = String(n.mode || '').toLowerCase() === 'ssh';
+        const cleanBtn = el('button', 'btn-link', isSshMode ? 'SSH不可清' : cleanPending ? '清理中' : '清理垃圾');
+        cleanBtn.type = 'button';
+        cleanBtn.disabled = isSshMode || cleanPending || !online;
+        cleanBtn.addEventListener('click', async () => {
+          cleanBtn.disabled = true;
           try {
-            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}/release`, { method: 'POST' });
-            showToast('已强制释放节点占用');
+            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}/cleanup`, {
+              method: 'POST',
+            });
+            showToast(`已通知 ${n.name} 清理临时垃圾`);
             await loadComputeView();
           } catch (err) {
             showToast(err.message);
+            cleanBtn.disabled = false;
           }
         });
-        acts.appendChild(relBtn);
+        acts.appendChild(cleanBtn);
+
+        if (state.isCaptain && n.status === 'busy') {
+          const relBtn = el('button', 'btn-link', '释放');
+          relBtn.type = 'button';
+          relBtn.addEventListener('click', async () => {
+            try {
+              await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}/release`, { method: 'POST' });
+              showToast('已强制释放节点占用');
+              await loadComputeView();
+            } catch (err) {
+              showToast(err.message);
+            }
+          });
+          acts.appendChild(relBtn);
+        } else if (n.status !== 'busy') {
+          const delBtn = el('button', 'btn-link c-red', '移除');
+          delBtn.type = 'button';
+          delBtn.addEventListener('click', () => {
+            askConfirm('移除 NPU 节点', `确认从算力池移除节点「${n.name}」？`, async () => {
+              await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}`, {
+                method: 'DELETE',
+              });
+              showToast(`已移除节点 ${n.name}`);
+              await loadComputeView();
+            });
+          });
+          acts.appendChild(delBtn);
+        }
       }
       if (acts.childNodes.length) card.appendChild(acts);
       rack.appendChild(card);

@@ -879,6 +879,49 @@ def test_stall_metrics_and_ops_health() -> None:
     assert metrics["recent_xray_60m"] == 1
     assert metrics["latest_xray_ts"] is not None
 
+    # Old reservation that completed recently must count via reported_at.
+    delayed_probe = SimpleNamespace(
+        target_signature="xray_delayed_m2_100ms",
+        probe_kind="shape_bisect",
+        status="completed",
+        score=59.1,
+        est_hid=56.8,
+        node_noise_tag=None,
+        conclusion="delayed",
+        created_at=now - timedelta(hours=3),
+        reported_at=now - timedelta(minutes=2),
+    )
+    delayed_metrics = commander._compute_op_stall_metrics(
+        _FakeSess([[delayed_probe], [], []]), uuid4(), "03-ctclossv2", now=now
+    )
+    assert delayed_metrics["recent_xray_60m"] == 1
+    assert delayed_metrics["recent_completed_60m"] == 1
+    assert delayed_metrics["latest_xray_ts"] == now - timedelta(minutes=2)
+    assert (
+        delayed_metrics["recent_probes"][0]["at"]
+        == (now - timedelta(minutes=2)).isoformat()
+    )
+
+    # Cancelled old reservation must not push latest_probe_ts forward.
+    cancelled_probe = SimpleNamespace(
+        target_signature="xray_cancelled_old",
+        probe_kind="shape_bisect",
+        status="cancelled",
+        score=None,
+        est_hid=None,
+        node_noise_tag=None,
+        conclusion="cancelled",
+        created_at=now - timedelta(hours=3),
+        reported_at=now - timedelta(minutes=1),
+    )
+    cancel_metrics = commander._compute_op_stall_metrics(
+        _FakeSess([[cancelled_probe, delayed_probe], [], []]),
+        uuid4(),
+        "03-ctclossv2",
+        now=now,
+    )
+    assert cancel_metrics["latest_probe_ts"] == now - timedelta(minutes=2)
+
     # >40 X-Rays must not evict older candidate probes, and 1 missing est_hid must not flip metric to score
     many_xrays = [
         SimpleNamespace(

@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import exists, func, or_, select, text
+from sqlalchemy import and_, exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.platform import command_center as cc
@@ -107,7 +107,11 @@ def active_op_exists_clause(
             ProbeRecord.op_slug == op_slug_expr,
             or_(
                 ProbeRecord.status == "running",
-                ProbeRecord.created_at >= cutoff,
+                and_(
+                    ProbeRecord.status != "cancelled",
+                    func.coalesce(ProbeRecord.reported_at, ProbeRecord.created_at)
+                    >= cutoff,
+                ),
             ),
         )
     )
