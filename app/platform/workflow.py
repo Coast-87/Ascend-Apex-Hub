@@ -1400,11 +1400,23 @@ def sync_board_for_space(
                     and cur_item.get("leader_score") is not None
                 ):
                     continue
+                cannjudge_uid = str(prof.get("cannjudge_user_id") or "").strip() or None
                 rk_res = fetch_cannjudge_problem_ranking(
                     oid,
-                    team_name=configured_team,
-                    user_id=str(prof.get("cannjudge_user_id") or "").strip() or None,
+                    team_name=configured_team if cannjudge_uid else None,
+                    user_id=cannjudge_uid,
+                    max_pages=3 if cannjudge_uid else 1,
                 )
+                if rk_res.status_code == 429:
+                    errors.append(
+                        f"cannjudge_ranking({cfg.op_slug}): HTTP 429 (stopping batch)"
+                    )
+                    if isinstance(rk_res.data, dict):
+                        merged = ops_payload.setdefault(cfg.op_slug, {})
+                        for k, v in rk_res.data.items():
+                            if v is not None and merged.get(k) is None:
+                                merged[k] = v
+                    break
                 if rk_res.ok and isinstance(rk_res.data, dict):
                     merged = ops_payload.setdefault(cfg.op_slug, {})
                     for k, v in rk_res.data.items():

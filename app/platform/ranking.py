@@ -685,6 +685,33 @@ def fetch_cannjudge_problem_ranking(
             for page in range(1, max(1, int(max_pages)) + 1):
                 url = f"{origin}/api/problems/{oid}/ranking?page={page}&size=100"
                 resp = client.get(url, headers={"Accept": "application/json"})
+                if resp.status_code == 429:
+                    return BoardSyncResult(
+                        ok=bool(scores),
+                        tool="cannjudge_ranking",
+                        status_code=429,
+                        data=(
+                            {
+                                "problem_object_id": oid,
+                                "scores": scores,
+                                "leader_score": max(scores) if scores else None,
+                                "target_cutoff": top10_cutoff,
+                                **(
+                                    {"main_best_score": matched_score}
+                                    if matched_score is not None
+                                    else {}
+                                ),
+                                **(
+                                    {"online_rank": matched_rank}
+                                    if matched_rank is not None
+                                    else {}
+                                ),
+                            }
+                            if scores
+                            else None
+                        ),
+                        error="HTTP 429 rate limited",
+                    )
                 if resp.status_code != 200:
                     if page == 1:
                         return BoardSyncResult(
@@ -744,6 +771,9 @@ def fetch_cannjudge_problem_ranking(
                     pages_total = int((payload or {}).get("pages") or 1)
                 except (TypeError, ValueError):
                     pages_total = 1
+                # Avoid hammering public ranking pages when no explicit user_id/team_name can match
+                if not uid_clean and not team_low and top10_cutoff is not None:
+                    break
                 if page >= pages_total or (
                     matched_score is not None and top10_cutoff is not None
                 ):
