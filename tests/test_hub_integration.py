@@ -880,6 +880,7 @@ def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monke
     now = datetime.now(UTC)
     op = "synthetic-delayed-xray-op"
     fact_text = "m2_100ms 隐藏分占比约 62%，优先攻克该大桶"
+    monkeypatch.setenv("APEX_CREDENTIAL_KEY", "synthetic-test-credential-key-for-ci")
 
     with Session(engine) as db, db.begin():
         db.add(OpState(space_id=space, op_slug=op))
