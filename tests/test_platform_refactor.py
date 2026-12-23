@@ -1583,7 +1583,28 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
             "est_hid": 73.5,
         },
     ).json()
-    assert rep_p3["run_decision"] == "queued_main"
+    assert rep_p3["run_decision"] == "queued_probe"
+    assert rep_p3["grey_zone_retest_queued"] is True
+
+    _reset_submitter_cooldown(administrator, probe_id)
+    probe_job_3b = client.post(
+        f"/api/v1/judge/submitters/{probe_id}/poll", headers=headers_a
+    ).json()["job"]
+    assert probe_job_3b is not None
+    assert probe_job_3b["attempt_no"] == 2
+    assert probe_job_3b["total_attempts"] == 2
+    rep_p3b = client.post(
+        f"/api/v1/judge/submissions/{probe_job_3b['submission_row_id']}/report",
+        headers=headers_a,
+        json={
+            "submission_id": "probe-1003b",
+            "status": "Pass",
+            "score": 75.0,
+            "hv": 0.90,
+            "est_hid": 73.5,
+        },
+    ).json()
+    assert rep_p3b["run_decision"] == "queued_main"
 
     _reset_submitter_cooldown(administrator, main_id)
     main_job_2 = client.post(
