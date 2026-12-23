@@ -887,7 +887,7 @@ def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monke
             space_id=space,
             name="synthetic-provider",
             base_url="https://api.openai.com/v1",
-            api_key_enc=commander._encrypt_secret("sk-synthetic-test-key"),
+            api_key_enc=commander.encrypt_api_key("sk-synthetic-test-key"),
             default_model="gpt-synthetic",
             is_active=True,
         )
@@ -899,7 +899,7 @@ def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monke
                 name="probe-analyst-test",
                 role_kind="probe_analyst",
                 scope_type="global",
-                scope_value="*",
+                scope_target="",
                 provider_id=provider.id,
                 model_name="gpt-synthetic",
                 is_enabled=True,
@@ -953,6 +953,11 @@ def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monke
         assert len(xray_tickets) == 1
         ticket_id = UUID(xray_tickets[0]["id"])
 
+    monkeypatch.setattr(
+        commander,
+        "validate_provider_base_url",
+        lambda url, resolve_dns=True: url,
+    )
     monkeypatch.setattr(
         commander,
         "_run_brain_tool_loop",
