@@ -14,6 +14,7 @@ import {
   tagEl,
   taskStatusMeta,
 } from './api.js';
+import { renderMarkdown } from '../markdown.js';
 import { openNewTaskModal } from './modals.js';
 
 let aiPollTimer = null;
@@ -181,8 +182,12 @@ function renderTeamMessages(messages) {
     const traceNode = buildToolTraceNode(trace);
     if (traceNode) body.appendChild(traceNode);
 
-    const text = m.content || resp.answer || m.error_message || '';
-    if (text) body.appendChild(el('div', 'ai-text', text));
+    const answerText = String(m.content || resp.answer || '');
+    if (answerText.trim()) {
+      body.appendChild(renderMarkdown(answerText, { className: 'ai-text md-rich' }));
+    } else if (m.error_message && String(m.error_message).trim()) {
+      body.appendChild(el('div', 'ai-text', String(m.error_message)));
+    }
 
     const cards = Array.isArray(resp.action_cards) && resp.action_cards.length
       ? resp.action_cards
@@ -249,7 +254,9 @@ function renderPrivateRounds(data) {
 
       const traceNode = buildToolTraceNode(ans.tool_trace || []);
       if (traceNode) body.appendChild(traceNode);
-      if (ans.text) body.appendChild(el('div', 'ai-text', ans.text));
+      if (ans.text && String(ans.text).trim()) {
+        body.appendChild(renderMarkdown(ans.text, { className: 'ai-text md-rich' }));
+      }
       row.appendChild(body);
       stream.appendChild(row);
     }
