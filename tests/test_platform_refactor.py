@@ -1811,6 +1811,7 @@ def test_remote_streamable_http_mcp_tools_and_resources(platform_hub) -> None:
         "wf_get_op_overview",
         "wf_claim_task",
         "wf_heartbeat",
+        "wf_sync_frontier",
         "wf_query_kb",
         "wf_query_probes",
         "wf_reserve_probe",

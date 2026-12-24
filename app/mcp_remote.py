@@ -635,8 +635,9 @@ def wf_heartbeat(
     task_id: str,
     progress_note: str = "",
     fulfilled_directive_ids: list[str] | None = None,
+    frontier: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Extend an active bucket lease and check base_rev/commander_block. Keep progress_note a distilled <=80-token summary (no raw logs). Pass fulfilled_directive_ids to auto-mark completed commander directives."""
+    """Extend an active bucket lease, optionally sync structured local frontier state (opt_tag, active_direction, local_metrics, momentum, recent_wins, recent_dead_ends, need_help), and check base_rev/commander_block. Keep progress_note a distilled <=80-token summary (no raw logs)."""
     bucket_uuid = _parse_uuid(task_id, "task_id")
     clean_note = _compact_report_text(progress_note, max_chars=280)
     fulfill_uuids = [
@@ -652,6 +653,7 @@ def wf_heartbeat(
             task_id=bucket_uuid,
             agent_id=str(principal.agent_id),
             progress_note=clean_note,
+            frontier=frontier if isinstance(frontier, dict) else None,
         )
         target_op = res.get("op_slug")
         auto_fulfilled: list[str] = []
@@ -682,6 +684,66 @@ def wf_heartbeat(
                     else {}
                 ),
                 **({"commander_block": cmd_block} if cmd_block else {}),
+            }
+        )
+
+
+@mcp_server.tool()
+def wf_sync_frontier(
+    op_slug: str,
+    opt_tag: str = "",
+    active_direction: str | None = None,
+    active_hypothesis: str | None = None,
+    msprof_bottleneck: str | None = None,
+    local_metrics: dict[str, Any] | None = None,
+    momentum: str = "",
+    recent_wins: list[Any] | None = None,
+    recent_dead_ends: list[str] | None = None,
+    need_help: str | None = None,
+    summary: str | None = None,
+    file_overrides: dict[str, str] | None = None,
+    diff_patch: str = "",
+    parent_rev: int | None = None,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """Sync live local AI optimization frontier and optional lightweight working_rev code checkpoint (is_golden=False) so Hub & AI Commander stay aligned with local progress without touching golden base_rev."""
+    task_uuid = _parse_uuid(task_id, "task_id") if task_id else None
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            workflow.sync_local_frontier,
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+            agent_id=str(principal.agent_id),
+            actor_name=_actor_label(principal),
+            user_id=principal.user_id,
+            opt_tag=opt_tag,
+            active_direction=active_direction,
+            active_hypothesis=active_hypothesis,
+            msprof_bottleneck=msprof_bottleneck,
+            local_metrics=local_metrics if isinstance(local_metrics, dict) else None,
+            momentum=momentum,
+            recent_wins=recent_wins if isinstance(recent_wins, list) else None,
+            recent_dead_ends=(
+                recent_dead_ends if isinstance(recent_dead_ends, list) else None
+            ),
+            need_help=need_help,
+            summary=_compact_report_text(summary, max_chars=280)
+            if summary is not None
+            else None,
+            file_overrides=file_overrides if isinstance(file_overrides, dict) else None,
+            diff_patch=diff_patch or "",
+            parent_rev=parent_rev,
+            task_id=task_uuid,
+        )
+        cmd_block = commander.get_commander_block(
+            session, principal.space_id, str(res["op_slug"]), compact=True
+        )
+        return _normalize_wf_response(
+            {
+                "ok": True,
+                **res,
+                "commander_block": cmd_block,
             }
         )
 

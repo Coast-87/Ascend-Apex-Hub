@@ -758,6 +758,31 @@ export async function loadAiRail() {
 
   if (state.aiOpSlug && dosRes) {
     const dos = dosRes?.dossier || {};
+    const lf = dos.local_frontier || null;
+    if (lf && (lf.opt_tag || lf.working_rev != null || lf.active_direction)) {
+      const fCard = el('div', 'rail-list-item');
+      fCard.appendChild(
+        el(
+          'b',
+          '',
+          `本地工作前沿 · ${lf.opt_tag || 'wip'}（${lf.momentum || 'exploring'}）`,
+        ),
+      );
+      fCard.appendChild(
+        el(
+          'span',
+          'mono',
+          `working_rev=${lf.working_rev ?? '—'} · base_rev=${lf.hub_base_rev ?? 0} · seq #${lf.frontier_seq ?? 0}`,
+        ),
+      );
+      if (lf.active_direction) {
+        fCard.appendChild(el('span', '', `方向：${lf.active_direction}`));
+      }
+      if (lf.need_help) {
+        fCard.appendChild(el('span', '', `求助：${lf.need_help}`));
+      }
+      mBox.appendChild(fCard);
+    }
     const hmap = Array.isArray(dos.headroom_map) ? dos.headroom_map : [];
     const hyps = Array.isArray(dos.hypotheses) ? dos.hypotheses : [];
     if (hmap.length) {

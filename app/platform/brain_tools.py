@@ -13,8 +13,14 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.platform.models import ExperimentRun, OpSnapshot, ProbeRecord
+from app.platform.models import ExperimentRun, OpSnapshot, OpState, ProbeRecord
 from app.platform.snapshots import SnapshotStore
+from app.platform.source_materialize import (
+    _normalize_member_path,
+    _strip_diff_prefix,
+    apply_unified_diff_to_files,
+    fetch_materialization_meta,
+)
 
 MAX_TOOL_OUTPUT_CHARS = 10_000
 MAX_SLICE_LINES = 220
@@ -29,7 +35,7 @@ BRAIN_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_snapshot_files",
-            "description": "列出当前算子快照内的文件清单与行/字节大小（rev 留空取最新可用代码快照，如黄金基线）。",
+            "description": "列出当前算子快照内的文件清单与行/字节大小（rev 留空优先取本地最新工作前沿 working_rev，否则取最新可用源码快照）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -55,7 +61,7 @@ BRAIN_TOOL_SPECS: list[dict[str, Any]] = [
                     },
                     "rev": {
                         "type": "integer",
-                        "description": "可选快照版本号（留空取最新 tar.gz 快照）。",
+                        "description": "可选快照版本号（留空优先读取本地工作前沿 working_rev 或最新源码快照，自动展开补丁链）。",
                     },
                     "pattern": {
                         "type": "string",
@@ -330,10 +336,33 @@ def _select_tar_snapshot_meta(
     all_snaps = list(
         session.scalars(stmt.order_by(OpSnapshot.rev.desc()).limit(20)).all()
     )
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == op_slug)
+    )
+    lf = (
+        (op_state.dossier_json or {}).get("local_frontier")
+        if op_state is not None and isinstance(op_state.dossier_json, dict)
+        else None
+    )
+    working_rev = (
+        int(lf["working_rev"])
+        if isinstance(lf, dict)
+        and isinstance(lf.get("working_rev"), int)
+        and not isinstance(lf.get("working_rev"), bool)
+        else None
+    )
+    working_opt_tag = (
+        str(lf.get("opt_tag") or "").strip()[:64] if isinstance(lf, dict) else ""
+    )
+    op_base_rev = (
+        int(getattr(op_state, "base_rev", 0) or 0) if op_state is not None else 0
+    )
+    working_rev_fresh = working_rev is not None and working_rev >= op_base_rev
     snap_list = [
         {
             "rev": s.rev,
             "is_golden": bool(s.is_golden),
+            "is_working_frontier": working_rev_fresh and s.rev == working_rev,
             "kind": "tar" if (s.archive_path or "").endswith(".tar.gz") else "patch",
             "summary": (s.summary or "")[:80],
         }
@@ -343,32 +372,83 @@ def _select_tar_snapshot_meta(
     if rev is not None:
         target = session.scalar(stmt.where(OpSnapshot.rev == int(rev)))
     else:
-        for sn in all_snaps:
-            if (sn.archive_path or "").endswith(".tar.gz"):
-                target = sn
-                break
+        if working_rev_fresh and working_rev is not None:
+            target = session.scalar(stmt.where(OpSnapshot.rev == working_rev))
+        if target is None:
+            for sn in all_snaps:
+                if (sn.archive_path or "").endswith(".tar.gz"):
+                    target = sn
+                    break
         if target is None and all_snaps:
             target = all_snaps[0]
     if target is None:
         return None, snap_list
+    is_tar = (target.archive_path or "").endswith(".tar.gz")
+    mat_meta: dict[str, Any] = {}
+    if not is_tar:
+        mat_meta = fetch_materialization_meta(session, space_id, op_slug, target)
     return (
         {
             "rev": target.rev,
             "parent_rev": target.parent_rev,
             "is_golden": bool(target.is_golden),
+            "is_working_frontier": working_rev_fresh and target.rev == working_rev,
+            "opt_tag": (
+                working_opt_tag
+                if working_rev_fresh and target.rev == working_rev
+                else ""
+            ),
             "archive_path": target.archive_path or "",
             "patch_text": target.patch_text or "",
             "summary": target.summary or "",
+            "base_archive_path": str(mat_meta.get("base_archive_path") or ""),
+            "patch_chain": list(mat_meta.get("patch_chain") or []),
         },
         snap_list,
     )
 
 
+def _extract_patch_path_states(
+    patch_chain: list[str],
+) -> tuple[list[str], set[str], set[str]]:
+    """Return (active_patched_paths, added_paths, deleted_paths) across the ordered patch chain."""
+    states: dict[str, str] = {}
+    order: list[str] = []
+    for patch_text in patch_chain:
+        if not isinstance(patch_text, str) or not patch_text.strip():
+            continue
+        lines = patch_text.splitlines()
+        for idx, line in enumerate(lines):
+            if (
+                line.startswith("--- ")
+                and idx + 1 < len(lines)
+                and lines[idx + 1].startswith("+++ ")
+            ):
+                raw_old = line[4:].strip().split("\t", 1)[0].strip()
+                raw_new = lines[idx + 1][4:].strip().split("\t", 1)[0].strip()
+                old_p = _strip_diff_prefix(line[4:])
+                new_p = _strip_diff_prefix(lines[idx + 1][4:])
+                if raw_new == "/dev/null" and old_p:
+                    states[old_p] = "deleted"
+                elif raw_old == "/dev/null" and new_p:
+                    states[new_p] = "added"
+                    if new_p not in order:
+                        order.append(new_p)
+                else:
+                    target = new_p or old_p
+                    if target:
+                        if states.get(target) != "added":
+                            states[target] = "modified"
+                        if target not in order:
+                            order.append(target)
+    active = [p for p in order if states.get(p) in {"added", "modified"}]
+    added = {p for p, st in states.items() if st == "added"}
+    deleted = {p for p, st in states.items() if st == "deleted"}
+    return active, added, deleted
+
+
 def _normalize_member_name(name: str) -> str:
-    clean = name.replace("\\", "/").strip()
-    while clean.startswith("./"):
-        clean = clean[2:]
-    return clean.lstrip("/")
+    return _normalize_member_path(name)
 
 
 def _open_tar_members(
@@ -506,19 +586,29 @@ def _handle_list_snapshot_files(
 ) -> dict[str, Any]:
     if snap_meta is None:
         return {"snapshots": snap_list, "files": [], "error": "未找到可用快照"}
-    if not snap_meta["archive_path"].endswith(".tar.gz"):
+    is_tar = str(snap_meta.get("archive_path") or "").endswith(".tar.gz")
+    effective_tar_rel = (
+        str(snap_meta["archive_path"])
+        if is_tar
+        else str(snap_meta.get("base_archive_path") or "")
+    )
+    patch_chain = list(snap_meta.get("patch_chain") or [])
+    if not effective_tar_rel.endswith(".tar.gz"):
         return {
             "snapshots": snap_list,
             "selected_rev": snap_meta["rev"],
-            "note": "该版本是 patch 快照，可调用 diff_snapshots 查看改动。",
+            "note": "该版本是 patch 快照且缺少基线 tar.gz，可调用 diff_snapshots 查看改动。",
             "files": [],
         }
-    tar_path, err = _open_tar_members(
-        store, space_id, op_slug, snap_meta["archive_path"]
-    )
+    tar_path, err = _open_tar_members(store, space_id, op_slug, effective_tar_rel)
     if err or tar_path is None:
         return {"snapshots": snap_list, "error": err}
+    patched_paths, added_paths, deleted_paths = (
+        _extract_patch_path_states(patch_chain) if not is_tar else ([], set(), set())
+    )
+    patched_set = set(patched_paths)
     files: list[dict[str, Any]] = []
+    present_paths: set[str] = set()
     seen = 0
     with tarfile.open(tar_path, "r:gz") as tf:
         for m in tf:
@@ -529,12 +619,29 @@ def _handle_list_snapshot_files(
                 continue
             norm = _normalize_member_name(m.name)
             if norm and ".." not in Path(norm).parts:
-                files.append({"path": norm, "bytes": m.size})
-    files.sort(key=lambda x: x["path"])
+                if norm in deleted_paths:
+                    continue
+                present_paths.add(norm)
+                item: dict[str, Any] = {"path": norm, "bytes": m.size}
+                if norm in patched_set:
+                    item["patched"] = True
+                files.append(item)
+    for added in patched_paths:
+        if (
+            added in added_paths
+            and added not in present_paths
+            and added not in deleted_paths
+        ):
+            files.append({"path": added, "bytes": None, "patched": True, "added": True})
+    files.sort(key=lambda x: (0 if x.get("patched") else 1, x["path"]))
     return {
         "snapshots": snap_list,
         "selected_rev": snap_meta["rev"],
         "is_golden": bool(snap_meta["is_golden"]),
+        "is_working_frontier": bool(snap_meta.get("is_working_frontier")),
+        **({"opt_tag": snap_meta["opt_tag"]} if snap_meta.get("opt_tag") else {}),
+        **({"patched_files": patched_paths[:20]} if patched_paths else {}),
+        **({"deleted_files": sorted(deleted_paths)[:20]} if deleted_paths else {}),
         "file_count": len(files),
         "files": files[:80],
     }
@@ -552,13 +659,77 @@ def _handle_read_code_slice(
         return {"error": "缺少 file_path"}
     if snap_meta is None:
         return {"error": "未找到可用源码快照"}
-    tar_path, err = _open_tar_members(
-        store, space_id, op_slug, snap_meta["archive_path"]
+    is_tar = str(snap_meta.get("archive_path") or "").endswith(".tar.gz")
+    effective_tar_rel = (
+        str(snap_meta["archive_path"])
+        if is_tar
+        else str(snap_meta.get("base_archive_path") or "")
     )
+    patch_chain = list(snap_meta.get("patch_chain") or [])
+    tar_path, err = _open_tar_members(store, space_id, op_slug, effective_tar_rel)
     if err or tar_path is None:
-        return {"error": err or "请选择 tar.gz 快照版本号"}
+        return {"error": err or "请选择可用源码快照版本号"}
 
     norm_name, lines, r_err = _find_matching_member_and_read(tar_path, file_path)
+    if not is_tar and patch_chain:
+        patched_paths, added_paths, deleted_paths = _extract_patch_path_states(
+            patch_chain
+        )
+        q_low = _normalize_member_name(file_path).lower()
+        # Reject deleted files explicitly
+        if norm_name is not None and norm_name in deleted_paths:
+            return {
+                "error": f"文件 '{norm_name}' 已在快照 rev={snap_meta['rev']} 中被删除"
+            }
+        # Only fall back to patch-added files when base tar returned not-found (never swallow binary/oversize errors!)
+        is_not_found_err = bool(r_err) and "未找到文件" in r_err
+        if norm_name is None and is_not_found_err:
+            for cand in deleted_paths:
+                c_low = cand.lower()
+                if c_low == q_low or c_low.endswith("/" + q_low):
+                    return {
+                        "error": f"文件 '{cand}' 已在快照 rev={snap_meta['rev']} 中被删除"
+                    }
+            exact_cand = next(
+                (c for c in patched_paths if c in added_paths and c.lower() == q_low),
+                None,
+            )
+            suffix_cand = next(
+                (
+                    c
+                    for c in patched_paths
+                    if c in added_paths and c.lower().endswith("/" + q_low)
+                ),
+                None,
+            )
+            matched_added = exact_cand or suffix_cand
+            if matched_added is not None:
+                norm_name = matched_added
+                lines = []
+                r_err = ""
+        if norm_name is not None and not r_err:
+            base_map = {norm_name: "\n".join(lines or [])}
+            for patch_txt in patch_chain:
+                if isinstance(patch_txt, str) and patch_txt.strip():
+                    if "\x00" in patch_txt:
+                        return {"error": "补丁包含非法空字节，拒绝展开"}
+                    base_map = apply_unified_diff_to_files(
+                        base_map,
+                        patch_txt,
+                        allowed_paths={norm_name},
+                        max_file_bytes=MAX_TAR_TOTAL_BYTES,
+                    )
+                    cur_val = base_map.get(norm_name, "")
+                    if "\x00" in cur_val:
+                        return {"error": "目标文件补丁展开后包含二进制空字节"}
+                    if (
+                        len(cur_val.encode("utf-8", errors="ignore"))
+                        > MAX_TAR_SINGLE_FILE_BYTES
+                    ):
+                        return {
+                            "error": f"文件补丁展开后过大 (>{MAX_TAR_SINGLE_FILE_BYTES} B)，超出只读限制"
+                        }
+            lines = base_map.get(norm_name, "").splitlines()
     if r_err or norm_name is None or lines is None:
         return {
             "error": r_err or f"快照 rev={snap_meta['rev']} 中未找到文件 '{file_path}'"

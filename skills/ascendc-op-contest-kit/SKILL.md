@@ -13,9 +13,10 @@ version: "2.5.1"
 接入 Ascend Apex 工作台 MCP 后，每轮开工与收工必须遵守：
 0. **主战技能首次自动安装与后续自动更新**：开工前检查 `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json`，并在 `wf_claim_task` 传入本地 `client_contest_kit_version` / `client_contest_kit_sha256`（未装传 `"none"`）。若返回 `INSTALL_REQUIRED` / `UPGRADE_REQUIRED`，或与 `commander_block.contest_kit.sha256` 不一致，立即执行 `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed`（未装自动安装，已装一致静默跳过，云端发版自动热更新）并重新加载本技能。
 1. **开工领桶与查共享**：先调 `wf_get_op_overview` → `wf_claim_task` 领取独占桶租约，并调用 `wf_query_kb` 与 `wf_query_probes(op_slug)` 读取全队知识与已探明探针事实，严禁重踩 `tried_strategies` 与 `commander_block.dead_ends`。
-2. **遵循 `commander_block` 与 `skill_overlay`**：每次 `wf_claim_task` / `wf_heartbeat` / `wf_submit_candidate` 返回的 `commander_block` 为最高优先级约束：
-   - 出现 `active_directives`（切方向 / 拉黑死胡同 / 精准探针建议）必须优先执行；
-   - 当 `commander_block.force_handoff == true` 时，**立即停止新改动**，整理 `<=10` 行精简交接单通过 `wf_release_task` 交棒并开启新会话，防止长上下文幻觉。
+2. **遵循 `commander_block` 与 `skill_overlay`，并实时同步本地前沿**：每次 `wf_claim_task` / `wf_heartbeat` / `wf_sync_frontier` / `wf_submit_candidate` 返回的 `commander_block` 均为实时约束：
+   - 硬禁令（`BAN_HYPOTHESIS` / `HARD_BAN`）与队长人工指令必须严格执行；若本地前沿已领先且 AI `REDIRECT` 带 `advisory: true`，视为参谋建议，结合本地实测择优采纳而不盲目回退已赢方向；
+   - 当 `commander_block.force_handoff == true` 时，**立即停止新改动**，整理 `<=10` 行精简交接单通过 `wf_release_task` 交棒并开启新会话，防止长上下文幻觉；
+   - **本地前沿跟跑同步（Local-First）**：常规心跳调用 `wf_heartbeat(task_id, progress_note, frontier={opt_tag, active_direction, local_metrics, momentum, recent_wins, recent_dead_ends, need_help})`；每当本地验证出新局部最优（如 `opt50b`）或大改核函数时，调一次 `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, ...)` 写入非金基线工作快照 `working_rev`，自动核销滞后指令并让 Hub 总指挥看到你的真实最新代码。
 3. **下游先总结再上报（严禁灌原始日志，必须走 MCP 闭环）**：
    - 单变量改动通过门禁后必须调用 `wf_submit_candidate(...)` 交给 Hub 算力池与自动提测队列（不要仅在服务器本地跑完不入库）；若已完成某条总指挥指令，顺手传入 `fulfilled_directive_ids` 自动核销。
    - 调用任何 MCP 上报字段前，先在本地把编译 stderr、sanitizer 堆栈、`msprof` 表格提炼为 `<=120 tokens` 的高密度短报告：

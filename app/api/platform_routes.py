@@ -154,6 +154,27 @@ class HeartbeatTaskBody(BaseModel):
     task_id: UUID
     progress_note: str = Field(default="", max_length=500)
     agent_id: str | None = Field(default=None, max_length=120)
+    frontier: dict[str, Any] | None = None
+
+
+class SyncFrontierBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opt_tag: str = Field(default="", max_length=64)
+    active_direction: str | None = Field(default=None, max_length=240)
+    active_hypothesis: str | None = Field(default=None, max_length=240)
+    msprof_bottleneck: str | None = Field(default=None, max_length=240)
+    local_metrics: dict[str, Any] | None = None
+    momentum: str = Field(default="", max_length=24)
+    recent_wins: list[Any] | None = None
+    recent_dead_ends: list[str] | None = None
+    need_help: str | None = Field(default=None, max_length=240)
+    summary: str | None = Field(default=None, max_length=500)
+    file_overrides: dict[str, str] | None = None
+    diff_patch: str = Field(default="", max_length=500_000)
+    parent_rev: int | None = Field(default=None, ge=0)
+    task_id: UUID | None = None
+    agent_id: str | None = Field(default=None, max_length=120)
 
 
 class ReleaseTaskBody(BaseModel):
@@ -634,11 +655,59 @@ def workflow_heartbeat_task(
             task_id=body.task_id,
             agent_id=agent_id,
             progress_note=body.progress_note,
+            frontier=body.frontier,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
                 session, principal.space_id, str(res["op_slug"])
             )
+        return res
+
+    return _call_service(session, _op, commit=True)
+
+
+@router.post("/workflow/ops/{op_slug}/frontier")
+def workflow_sync_local_frontier(
+    op_slug: str,
+    body: SyncFrontierBody,
+    session: Database,
+    principal: Contributor,
+):
+    from app.platform import commander, workflow
+
+    agent_id = (
+        body.agent_id
+        if ("maintainer:write" in principal.scopes and body.agent_id)
+        else str(principal.agent_id)
+    )
+    actor = _actor_name(session, principal)
+
+    def _op():
+        res = workflow.sync_local_frontier(
+            session,
+            principal.space_id,
+            op_slug=op_slug,
+            agent_id=agent_id,
+            actor_name=actor,
+            user_id=principal.user_id,
+            opt_tag=body.opt_tag,
+            active_direction=body.active_direction,
+            active_hypothesis=body.active_hypothesis,
+            msprof_bottleneck=body.msprof_bottleneck,
+            local_metrics=body.local_metrics,
+            momentum=body.momentum,
+            recent_wins=body.recent_wins,
+            recent_dead_ends=body.recent_dead_ends,
+            need_help=body.need_help,
+            summary=body.summary,
+            file_overrides=body.file_overrides,
+            diff_patch=body.diff_patch,
+            parent_rev=body.parent_rev,
+            task_id=body.task_id,
+        )
+        res["commander_block"] = commander.get_commander_block(
+            session, principal.space_id, str(res["op_slug"]), compact=True
+        )
         return res
 
     return _call_service(session, _op, commit=True)

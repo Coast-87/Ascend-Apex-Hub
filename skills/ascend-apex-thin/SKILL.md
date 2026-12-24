@@ -8,21 +8,21 @@ version: "1.0.0"
 
 Ascend Apex Hub is the single source of truth for workflow state, commander directives, probe facts, and blacklists. Never maintain parallel state or bypass remote governance.
 
-## 1. Remote MCP Loop (14 Tools)
+## 1. Remote MCP Loop (15 Tools)
 
-1. **Inspect**: `wf_get_op_overview(op_slug?)` — read ROI rank, `base_rev`, `bench_mode`, buckets, active leases.
+1. **Inspect**: `wf_get_op_overview(op_slug?)` — read ROI rank, `base_rev`, `working_rev`, `local_frontier`, `bench_mode`, buckets, active leases.
 2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.0.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `kb_audit` (source-inspected single-variable queue), `tried_strategies`, `commander_block` (with Top-3 `active_orders`), and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
 3. **Handshake & Auto Skill Sync**:
    - If `upgrade_action == "SKILL_UPGRADE_REQUIRED"`, stop editing, run `apex-edge sync-skill`, reload thin `SKILL.md`, and re-claim.
    - If `~/.gemini/config/skills/ascendc-op-contest-kit/SKILL.md` is missing (`INSTALL_REQUIRED`) or `contest_kit.action == "UPGRADE_REQUIRED"` (Hub sha256/version changed), immediately run `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed` (auto-installs on first run, auto-updates only on release change, skips if up-to-date) and reload `ascendc-op-contest-kit/SKILL.md`.
 4. **KB, Orders & Probes**: Call `wf_query_kb(...)` and `wf_query_probes(op_slug)` before coding or probing. If `commander_block.active_orders` is non-empty, call `wf_ack_order(order_id)` before executing it. Before any new probe, call `wf_reserve_probe(...)` to reuse existing facts or join in-flight probes; afterward call `wf_record_probe_result(...)`.
-5. **Heartbeat**: Call `wf_heartbeat(task_id, progress_note)` before long compiles/sanitizers/profiling to renew lease and read `needs_rebase` / `commander_block`.
+5. **Heartbeat & Local Frontier Sync**: Call `wf_heartbeat(task_id, progress_note, frontier?)` before long compiles/profiling to renew lease and mirror structured `frontier` (`opt_tag`, `active_direction`, `local_metrics`, `momentum`, `recent_wins`, `recent_dead_ends`, `need_help`). On every verified local milestone (new local best or major kernel change), call `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, active_direction, local_metrics, recent_wins)` so Hub records a non-golden `working_rev` checkpoint and AI Commander follows your live code.
 6. **Submit & Poll**: Apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?, order_id?, mechanism_tags?)`, then `wf_poll_run(run_id)` until `terminal == true`.
 7. **Distill / Calibrate / Release**: After a promoted win or verified regression, call `wf_propose_kb(...)` linked to `run_id`/`probe_id` so KB Curator structures it. On `CALIBRATE_BENCH`, follow Section 5 and call `wf_report_calibration(...)`. On block, saturation, or `FORCE_HANDOFF`, call `wf_release_task(task_id, reason)`.
 
 ## 2. Dynamic Governance & Commander Compliance
 
-- **`commander_block` & `skill_overlay` Are Law**: Obey `active_directives`, `hard_constraints`, `dead_ends`, and `AVOID`/`HARD_BAN` rules. Never repeat a blacklisted `strategy_tag` or dead-end hypothesis.
+- **`commander_block` & `skill_overlay` Are Law**: Always obey `hard_constraints`, `dead_ends`, `AVOID`/`HARD_BAN` rules, and `human_captain` directives. AI `REDIRECT` directives tagged `advisory: true` when local frontier is ahead are parallel strategist suggestions—evaluate against local evidence rather than blindly reverting a winning direction.
 - **`FORCE_HANDOFF` Discipline**: When `commander_block.force_handoff == true`, stop new code edits immediately, write a <=10-line summary handoff in `wf_release_task`, and end session to clear context bloat.
 - **Rebase & Zero-Cookie Boundary**: Always diff on `base_rev`; never push to main Judge outside Hub jobs (cookies stay local to `apex-edge`).
 

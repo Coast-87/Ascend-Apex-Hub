@@ -35,6 +35,8 @@ from app.platform.models import (
     ActivityEvent,
     BucketLease,
     CommandCenterReport,
+    CommandCenterTask,
+    CommandCenterTaskEvent,
     CommanderDirective,
     CommanderProfile,
     ExperimentRun,
@@ -78,6 +80,10 @@ VALID_TICKET_TRIGGERS = frozenset(
 LOW_RISK_AUTO_KINDS = frozenset(
     {"REDIRECT", "BAN_HYPOTHESIS", "FORCE_HANDOFF", "REQUEST_PROBE"}
 )
+HUMAN_ONLY_APPROVAL_KINDS = frozenset({"ESCALATE_HUMAN"})
+VALID_FRONTIER_MOMENTUMS = frozenset({"advancing", "exploring", "stuck", "need_help"})
+FRONTIER_MOMENTUM_FRESH_MINUTES = 360.0
+FRONTIER_BRIEF_FRESH_MINUTES = 720.0
 
 DEFAULT_CONTEXT_CONFIG: dict[str, Any] = {
     "max_context_tokens": 8192,
@@ -1303,6 +1309,11 @@ def get_op_dossier(session: Session, space_id: UUID, op_slug: str) -> dict[str, 
         "notes": raw_dos.get("notes") or "",
         "headroom_map": list(raw_dos.get("headroom_map") or []),
         "hypotheses": list(raw_dos.get("hypotheses") or []),
+        "local_frontier": _build_live_local_frontier(
+            raw_dos,
+            base_rev=int(getattr(st, "base_rev", 0) or 0) if st else 0,
+            now=_utcnow(),
+        ),
     }
     probe_ctx = get_op_probe_context(session, space_id, op_slug)
     directives = list_directives(session, space_id, op_slug=op_slug, status="active")
@@ -2504,6 +2515,693 @@ def _merge_structured_memory(
     st.updated_at = _utcnow()
 
 
+def _safe_int_opt(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if s and (s.isdigit() or (s.startswith("-") and s[1:].isdigit())):
+            return int(s)
+    return None
+
+
+def _safe_int_val(value: Any, default: int = 0) -> int:
+    parsed = _safe_int_opt(value)
+    return default if parsed is None else parsed
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def _build_live_local_frontier(
+    raw_dos: dict[str, Any] | None,
+    *,
+    base_rev: int = 0,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Return normalized local_frontier snapshot with freshness and ahead-of-Hub flags."""
+    if not isinstance(raw_dos, dict):
+        return None
+    lf = raw_dos.get("local_frontier")
+    if not isinstance(lf, dict) or not lf:
+        return None
+    ref_now = now or _utcnow()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=UTC)
+    else:
+        ref_now = ref_now.astimezone(UTC)
+    upd = _parse_iso_dt(lf.get("updated_at"))
+    age_min = (
+        round(max(0.0, (ref_now - upd).total_seconds() / 60.0), 1)
+        if upd is not None
+        else None
+    )
+    is_fresh = age_min is not None and age_min <= FRONTIER_MOMENTUM_FRESH_MINUTES
+    working_rev = _safe_int_opt(lf.get("working_rev"))
+    base_rev_int = _safe_int_val(base_rev, 0)
+    parsed_base_at_sync = _safe_int_opt(lf.get("base_rev_at_sync"))
+    base_rev_at_sync = (
+        base_rev_int if parsed_base_at_sync is None else parsed_base_at_sync
+    )
+    opt_tag = str(lf.get("opt_tag") or "").strip()[:64]
+    active_direction = str(lf.get("active_direction") or "")[:240]
+    raw_wins = lf.get("recent_wins")
+    recent_wins = list(raw_wins)[:6] if isinstance(raw_wins, list) else []
+    raw_de = lf.get("recent_dead_ends")
+    recent_dead_ends = list(raw_de)[:8] if isinstance(raw_de, list) else []
+    raw_changed = lf.get("changed_files")
+    changed_files = list(raw_changed)[:12] if isinstance(raw_changed, list) else []
+
+    local_ahead = bool(
+        is_fresh
+        and (
+            (working_rev is not None and working_rev > base_rev_int)
+            or (
+                working_rev is None
+                and bool(opt_tag)
+                and base_rev_at_sync >= base_rev_int
+                and (bool(recent_wins) or bool(active_direction))
+            )
+        )
+    )
+    frontier_seq = _safe_int_val(lf.get("frontier_seq"), 0)
+    milestone_seq = _safe_int_val(lf.get("milestone_seq"), 0)
+    return {
+        "frontier_seq": frontier_seq,
+        "milestone_seq": milestone_seq,
+        "opt_tag": opt_tag,
+        "working_rev": working_rev,
+        "base_rev_at_sync": base_rev_at_sync,
+        "hub_base_rev": base_rev_int,
+        "local_ahead_of_hub": local_ahead,
+        "momentum": str(lf.get("momentum") or "exploring"),
+        "active_direction": active_direction,
+        "active_hypothesis": str(lf.get("active_hypothesis") or "")[:240],
+        "msprof_bottleneck": str(lf.get("msprof_bottleneck") or "")[:240],
+        "local_metrics": (
+            dict(lf["local_metrics"])
+            if isinstance(lf.get("local_metrics"), dict)
+            else {}
+        ),
+        "recent_wins": recent_wins,
+        "recent_dead_ends": recent_dead_ends,
+        "changed_files": changed_files,
+        "need_help": str(lf.get("need_help") or "")[:240],
+        "summary": str(lf.get("summary") or "")[:280],
+        "agent_id": str(lf.get("agent_id") or "")[:120],
+        "actor_name": str(lf.get("actor_name") or "")[:80],
+        "updated_at": lf.get("updated_at"),
+        "age_minutes": age_min,
+        "is_fresh": is_fresh,
+    }
+
+
+def _sanitize_local_metrics(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in list(raw.items())[:16]:
+        key = str(k).strip()[:40]
+        if not key:
+            continue
+        if isinstance(v, bool):
+            out[key] = v
+        elif isinstance(v, (int, float)) and math.isfinite(float(v)):
+            out[key] = round(float(v), 4)
+        elif isinstance(v, str) and v.strip():
+            out[key] = v.strip()[:160]
+    return out
+
+
+def _normalize_frontier_wins(
+    raw: Any, *, opt_tag: str, now_iso: str
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    wins: list[dict[str, Any]] = []
+    for item in raw[:6]:
+        if isinstance(item, str) and item.strip():
+            wins.append(
+                {
+                    "opt_tag": opt_tag,
+                    "summary": item.strip()[:200],
+                    "recorded_at": now_iso,
+                }
+            )
+        elif isinstance(item, dict):
+            summary = str(
+                item.get("summary") or item.get("mechanism") or item.get("title") or ""
+            ).strip()[:200]
+            if not summary:
+                continue
+            entry: dict[str, Any] = {
+                "opt_tag": str(item.get("opt_tag") or opt_tag).strip()[:64],
+                "summary": summary,
+                "recorded_at": str(item.get("recorded_at") or now_iso)[:40],
+            }
+            if item.get("target_path"):
+                entry["target_path"] = str(item["target_path"]).strip()[:120]
+            for fld in ("delta_pct", "delta_hv", "geomean", "vis_score"):
+                val = item.get(fld)
+                if (
+                    isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(float(val))
+                ):
+                    entry[fld] = round(float(val), 4)
+            wins.append(entry)
+    return wins
+
+
+_FRONTIER_GENERIC_TOKENS = frozenset(
+    {
+        "kernel",
+        "scalar",
+        "mte2",
+        "mte3",
+        "vector",
+        "cube",
+        "fp16",
+        "fp32",
+        "bf16",
+        "fast",
+        "loop",
+        "tile",
+        "tiling",
+        "block",
+        "pipe",
+        "sync",
+        "cold",
+        "warm",
+        "mode",
+        "path",
+        "cliff",
+        "local",
+        "bench",
+        "probe",
+    }
+)
+_REVERT_INTENT_RE = re.compile(
+    r"(?:revert|rollback|abandon|stop|pause|disable|avoid|ban|forbid|drop|"
+    r"回退|撤回|放弃|停止|暂停|禁用|禁止|切离|不要碰|别碰|转向其他)",
+    re.IGNORECASE,
+)
+
+
+def _text_conflicts_with_frontier_wins(
+    text_val: str,
+    live_frontier: dict[str, Any],
+    *,
+    directive_kind: str = "BAN_HYPOTHESIS",
+) -> str | None:
+    """Return matching win/direction text if a directive conflicts with an actively winning local frontier."""
+    if directive_kind == "REDIRECT" and not _REVERT_INTENT_RE.search(text_val or ""):
+        return None
+    cand_toks = _dead_end_tokens(text_val)
+    if not cand_toks:
+        return None
+    cand_anchors = {
+        t
+        for t in cand_toks
+        if t.isascii() and len(t) >= 5 and t not in _FRONTIER_GENERIC_TOKENS
+    }
+    protected: list[str] = []
+    active_dir = str(live_frontier.get("active_direction") or "").strip()
+    if active_dir:
+        protected.append(active_dir)
+    raw_wins = live_frontier.get("recent_wins")
+    for w in (raw_wins if isinstance(raw_wins, list) else [])[:6]:
+        if isinstance(w, dict):
+            parts = [
+                str(w.get("opt_tag") or ""),
+                str(w.get("target_path") or ""),
+                str(w.get("summary") or ""),
+            ]
+            joined = " ".join(p for p in parts if p).strip()
+            if joined:
+                protected.append(joined)
+        elif isinstance(w, str) and w.strip():
+            protected.append(w.strip())
+    for ref in protected:
+        ref_toks = _dead_end_tokens(ref)
+        if not ref_toks:
+            continue
+        ref_anchors = {
+            t
+            for t in ref_toks
+            if t.isascii() and len(t) >= 5 and t not in _FRONTIER_GENERIC_TOKENS
+        }
+        if cand_anchors and ref_anchors and (cand_anchors & ref_anchors):
+            return ref[:160]
+        overlap = len(cand_toks & ref_toks)
+        denom = max(1, min(len(cand_toks), len(ref_toks)))
+        if overlap >= 2 and (overlap / denom) >= 0.45:
+            return ref[:160]
+    return None
+
+
+def reconcile_local_frontier(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    frontier: dict[str, Any],
+    working_rev: int | None = None,
+    changed_files: list[str] | None = None,
+    actor_name: str = "Agent",
+    agent_id: str = "",
+) -> dict[str, Any]:
+    """Merge live local AI frontier state into OpState dossier and auto-reconcile stale Hub backlog.
+
+    Lock order strictly follows: OpState -> CommanderDirective -> SupervisorTicket -> CommandCenterTask.
+    """
+    clean_op = (op_slug or "").strip()
+    if not clean_op:
+        raise ApiError(422, "INVALID_OP_SLUG", "op_slug 不能为空")
+    st = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == clean_op)
+        .with_for_update()
+    )
+    if st is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"题目 '{clean_op}' 不存在")
+
+    now = _utcnow()
+    now_iso = now.isoformat()
+    dos = dict(st.dossier_json or {})
+    prev = (
+        dict(dos.get("local_frontier") or {})
+        if isinstance(dos.get("local_frontier"), dict)
+        else {}
+    )
+    prev_seq = _safe_int_val(prev.get("frontier_seq"), 0)
+    prev_milestone_seq = _safe_int_val(prev.get("milestone_seq"), 0)
+    prev_working_rev = _safe_int_opt(prev.get("working_rev"))
+    prev_opt_tag = str(prev.get("opt_tag") or "")
+
+    opt_tag = str(frontier.get("opt_tag") or prev_opt_tag).strip()[:64]
+    active_direction = str(
+        frontier.get("active_direction")
+        if frontier.get("active_direction") is not None
+        else prev.get("active_direction") or ""
+    ).strip()[:240]
+    active_hypothesis = str(
+        frontier.get("active_hypothesis")
+        if frontier.get("active_hypothesis") is not None
+        else prev.get("active_hypothesis") or ""
+    ).strip()[:240]
+    msprof_bottleneck = str(
+        frontier.get("msprof_bottleneck")
+        if frontier.get("msprof_bottleneck") is not None
+        else prev.get("msprof_bottleneck") or ""
+    ).strip()[:240]
+    need_help = str(
+        frontier.get("need_help") if frontier.get("need_help") is not None else ""
+    ).strip()[:240]
+    summary = str(
+        frontier.get("summary")
+        if frontier.get("summary") is not None
+        else prev.get("summary") or ""
+    ).strip()[:280]
+
+    merged_metrics = (
+        dict(prev.get("local_metrics") or {})
+        if isinstance(prev.get("local_metrics"), dict)
+        else {}
+    )
+    incoming_metrics = _sanitize_local_metrics(frontier.get("local_metrics"))
+    if incoming_metrics:
+        merged_metrics.update(incoming_metrics)
+
+    new_wins = _normalize_frontier_wins(
+        frontier.get("recent_wins"), opt_tag=opt_tag, now_iso=now_iso
+    )
+    prev_wins_raw = prev.get("recent_wins")
+    prev_wins = (
+        [dict(w) for w in prev_wins_raw if isinstance(w, dict)]
+        if isinstance(prev_wins_raw, list)
+        else []
+    )
+    if new_wins:
+        seen_win_keys: set[str] = set()
+        merged_wins: list[dict[str, Any]] = []
+        for w in [*new_wins, *prev_wins]:
+            wk = f"{str(w.get('opt_tag') or '').lower()}::{str(w.get('summary') or '').lower()}"
+            if wk in seen_win_keys:
+                continue
+            seen_win_keys.add(wk)
+            merged_wins.append(w)
+            if len(merged_wins) >= 8:
+                break
+    else:
+        merged_wins = prev_wins[:8]
+
+    raw_de = frontier.get("recent_dead_ends")
+    new_dead_ends = (
+        [str(x).strip()[:220] for x in raw_de if str(x).strip()][:8]
+        if isinstance(raw_de, list)
+        else []
+    )
+    prev_de_raw = prev.get("recent_dead_ends")
+    merged_recent_de = _dedupe_dead_ends(
+        [
+            *new_dead_ends,
+            *([str(x) for x in prev_de_raw] if isinstance(prev_de_raw, list) else []),
+        ],
+        limit=8,
+    )
+
+    raw_momentum = str(frontier.get("momentum") or "").strip().lower()
+    if raw_momentum in VALID_FRONTIER_MOMENTUMS:
+        momentum = raw_momentum
+    elif need_help:
+        momentum = "need_help"
+    elif new_wins or (
+        isinstance(incoming_metrics.get("delta_pct"), (int, float))
+        and float(incoming_metrics["delta_pct"]) > 0.0
+    ):
+        momentum = "advancing"
+    else:
+        momentum = str(prev.get("momentum") or "exploring")
+        if momentum not in VALID_FRONTIER_MOMENTUMS:
+            momentum = "exploring"
+
+    eff_working_rev = (
+        _safe_int_opt(working_rev) if working_rev is not None else prev_working_rev
+    )
+    prev_changed_raw = prev.get("changed_files")
+    eff_changed = (
+        [str(p).strip()[:160] for p in changed_files if str(p).strip()][:12]
+        if isinstance(changed_files, list) and changed_files
+        else (
+            [str(p).strip()[:160] for p in prev_changed_raw if str(p).strip()][:12]
+            if isinstance(prev_changed_raw, list)
+            else []
+        )
+    )
+
+    working_rev_advanced = eff_working_rev is not None and (
+        prev_working_rev is None or eff_working_rev > prev_working_rev
+    )
+    milestone_advanced = bool(
+        working_rev_advanced
+        or new_wins
+        or (momentum == "advancing" and opt_tag and opt_tag != prev_opt_tag)
+    )
+    new_seq = prev_seq + 1
+    new_milestone_seq = prev_milestone_seq + (1 if milestone_advanced else 0)
+    lf_record: dict[str, Any] = {
+        "frontier_seq": new_seq,
+        "milestone_seq": new_milestone_seq,
+        "opt_tag": opt_tag,
+        "working_rev": eff_working_rev,
+        "base_rev_at_sync": int(st.base_rev),
+        "momentum": momentum,
+        "active_direction": active_direction,
+        "active_hypothesis": active_hypothesis,
+        "msprof_bottleneck": msprof_bottleneck,
+        "local_metrics": merged_metrics,
+        "recent_wins": merged_wins,
+        "recent_dead_ends": merged_recent_de,
+        "changed_files": eff_changed,
+        "need_help": need_help,
+        "summary": summary,
+        "agent_id": (agent_id or str(prev.get("agent_id") or ""))[:120],
+        "actor_name": (actor_name or str(prev.get("actor_name") or "Agent"))[:80],
+        "updated_at": now_iso,
+    }
+    dos["local_frontier"] = lf_record
+
+    if (
+        opt_tag != prev_opt_tag
+        or eff_working_rev != prev_working_rev
+        or bool(new_wins)
+        or (
+            active_direction
+            and active_direction != str(prev.get("active_direction") or "")
+        )
+    ):
+        hist = [
+            dict(h)
+            for h in (dos.get("local_frontier_history") or [])
+            if isinstance(h, dict)
+        ]
+        hist.insert(
+            0,
+            {
+                "frontier_seq": new_seq,
+                "opt_tag": opt_tag,
+                "working_rev": eff_working_rev,
+                "momentum": momentum,
+                "active_direction": active_direction[:140],
+                "summary": (summary or (new_wins[0]["summary"] if new_wins else ""))[
+                    :180
+                ],
+                "updated_at": now_iso,
+            },
+        )
+        dos["local_frontier_history"] = hist[:8]
+
+    if new_dead_ends:
+        dos["dead_ends"] = _dedupe_dead_ends(
+            [*[str(x) for x in (dos.get("dead_ends") or [])], *new_dead_ends],
+            limit=15,
+        )
+
+    hyp_updates: list[dict[str, Any]] = []
+    for w in new_wins[:4]:
+        hyp_updates.append(
+            {
+                "key": f"{w.get('opt_tag') or opt_tag or 'local'}: {w['summary'][:50]}",
+                "target_path": str(w.get("target_path") or active_direction)[:120],
+                "mechanism": w["summary"][:200],
+                "status": "proven",
+                "delta_hv": w.get("delta_hv"),
+                "evidence_ref": f"local_frontier:{w.get('opt_tag') or opt_tag or new_seq}",
+            }
+        )
+    if active_hypothesis:
+        hyp_updates.append(
+            {
+                "key": f"{opt_tag or 'local'}: {active_hypothesis[:50]}",
+                "target_path": active_direction[:120],
+                "mechanism": active_hypothesis[:200],
+                "status": "testing",
+                "evidence_ref": f"local_frontier:{opt_tag or new_seq}",
+            }
+        )
+    if hyp_updates:
+        yledger: dict[str, dict[str, Any]] = {
+            str(x.get("key")).lower(): dict(x)
+            for x in (dos.get("hypotheses") or [])
+            if isinstance(x, dict) and x.get("key")
+        }
+        for item in hyp_updates:
+            low_k = str(item["key"]).lower()
+            entry = dict(yledger.get(low_k) or {"key": item["key"]})
+            entry["target_path"] = item["target_path"]
+            entry["mechanism"] = item["mechanism"]
+            entry["status"] = item["status"]
+            if item.get("delta_hv") is not None:
+                entry["delta_hv"] = round(float(item["delta_hv"]), 4)
+            entry["evidence_ref"] = item["evidence_ref"]
+            entry["updated_at"] = now_iso
+            yledger[low_k] = entry
+        dos["hypotheses"] = sorted(
+            yledger.values(),
+            key=lambda e: str(e.get("updated_at") or ""),
+            reverse=True,
+        )[:20]
+
+    st.dossier_json = dos
+    st.last_new_signal_at = now
+    st.updated_at = now
+    session.flush()
+
+    superseded_directive_ids: list[str] = []
+    cancelled_task_ids: list[str] = []
+    if milestone_advanced:
+        milestone_label = opt_tag or (
+            f"working_rev={eff_working_rev}"
+            if eff_working_rev is not None
+            else f"seq={new_seq}"
+        )
+        sup_reason = f"本地前沿已推进至 {milestone_label}，自动核销滞后 AI 指令"
+        stale_dirs = list(
+            session.scalars(
+                select(CommanderDirective)
+                .where(
+                    CommanderDirective.space_id == space_id,
+                    CommanderDirective.op_slug == clean_op,
+                    CommanderDirective.source == "ai_commander",
+                    CommanderDirective.approved_by.is_(None),
+                    CommanderDirective.status.in_(("pending_approval", "active")),
+                    CommanderDirective.directive_kind.in_(
+                        ("REDIRECT", "REQUEST_PROBE", "ESCALATE_HUMAN")
+                    ),
+                    CommanderDirective.created_at <= now,
+                )
+                .order_by(CommanderDirective.id.asc())
+                .with_for_update(skip_locked=True)
+            ).all()
+        )
+        affected_ticket_ids: set[UUID] = set()
+        for d in stale_dirs:
+            crit = dict(d.criteria_json or {})
+            issued_mseq = _safe_int_opt(crit.get("milestone_seq_at_issue"))
+            if issued_mseq is not None and issued_mseq >= new_milestone_seq:
+                continue
+            d.status = "revoked"
+            crit["auto_superseded_reason"] = sup_reason
+            crit["superseded_by_frontier_seq"] = new_seq
+            crit["superseded_by_milestone_seq"] = new_milestone_seq
+            crit["auto_superseded_at"] = now_iso
+            d.criteria_json = crit
+            d.updated_at = now
+            superseded_directive_ids.append(str(d.id))
+            if d.ticket_id is not None:
+                affected_ticket_ids.add(d.ticket_id)
+
+        if superseded_directive_ids:
+            session.flush()
+
+        if affected_ticket_ids:
+            for tid in sorted(affected_ticket_ids, key=str):
+                rem = session.scalar(
+                    select(CommanderDirective.id)
+                    .where(
+                        CommanderDirective.space_id == space_id,
+                        CommanderDirective.ticket_id == tid,
+                        CommanderDirective.status == "pending_approval",
+                    )
+                    .limit(1)
+                )
+                if rem is None:
+                    tk = session.scalar(
+                        select(SupervisorTicket)
+                        .where(
+                            SupervisorTicket.space_id == space_id,
+                            SupervisorTicket.id == tid,
+                            SupervisorTicket.status == "pending_approval",
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    if tk is not None:
+                        tk.status = "dismissed"
+                        tk.resolution_summary = sup_reason[:600]
+                        tk.updated_at = now
+
+        superseded_dir_set = set(superseded_directive_ids)
+        protected_task_kinds = {"BAN_HYPOTHESIS", "FORCE_HANDOFF"}
+        stale_tasks = list(
+            session.scalars(
+                select(CommandCenterTask)
+                .where(
+                    CommandCenterTask.space_id == space_id,
+                    CommandCenterTask.op_slug == clean_op,
+                    CommandCenterTask.status == "proposed",
+                    CommandCenterTask.approval_status == "pending",
+                    CommandCenterTask.created_at <= now,
+                )
+                .order_by(CommandCenterTask.id.asc())
+                .with_for_update(skip_locked=True)
+            ).all()
+        )
+        clean_actor = (actor_name or "系统自动")[:80]
+        for task_row in stale_tasks:
+            tk_kind = str(getattr(task_row, "task_kind", "") or "").strip().upper()
+            if tk_kind in protected_task_kinds:
+                continue
+            res_json = (
+                dict(task_row.result_json)
+                if isinstance(getattr(task_row, "result_json", None), dict)
+                else {}
+            )
+            mirrored_dir_id = str(
+                res_json.get("legacy_directive_id")
+                or res_json.get("directive_id")
+                or ""
+            ).strip()
+            # Never cancel a task mirroring a directive that was protected (human/approved/BAN/FORCE_HANDOFF)
+            if mirrored_dir_id and mirrored_dir_id not in superseded_dir_set:
+                continue
+            # Only cancel AI-originated tasks (not manual captain tasks)
+            if (
+                not mirrored_dir_id
+                and getattr(task_row, "source_report_id", None) is None
+                and getattr(task_row, "source_council_round_id", None) is None
+            ):
+                continue
+            task_row.status = "cancelled"
+            task_row.approval_status = "rejected"
+            res_json["auto_superseded_reason"] = sup_reason[:300]
+            res_json["superseded_by_frontier_seq"] = new_seq
+            res_json["superseded_by_milestone_seq"] = new_milestone_seq
+            res_json["auto_superseded_at"] = now_iso
+            task_row.result_json = res_json
+            task_row.completed_at = now
+            task_row.updated_at = now
+            session.add(
+                CommandCenterTaskEvent(
+                    space_id=space_id,
+                    task_id=task_row.id,
+                    from_status="proposed",
+                    to_status="cancelled",
+                    actor_id=clean_actor[:120],
+                    reason=sup_reason[:600],
+                    payload_json={
+                        "frontier_seq": new_seq,
+                        "milestone_seq": new_milestone_seq,
+                        "opt_tag": opt_tag,
+                        "working_rev": eff_working_rev,
+                    },
+                )
+            )
+            cancelled_task_ids.append(str(task_row.id))
+
+        if superseded_directive_ids or cancelled_task_ids:
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=clean_op,
+                actor_name=(actor_name or "系统自动")[:80],
+                kind="commander.frontier_reconciled",
+                severity="info",
+                summary=(
+                    f"本地前沿推进至 {milestone_label}：自动收敛 "
+                    f"{len(superseded_directive_ids)} 条滞后指令、"
+                    f"{len(cancelled_task_ids)} 条待审任务"
+                ),
+                payload={
+                    "frontier_seq": new_seq,
+                    "opt_tag": opt_tag,
+                    "working_rev": eff_working_rev,
+                    "superseded_directive_ids": superseded_directive_ids[:20],
+                    "cancelled_task_ids": cancelled_task_ids[:20],
+                },
+            )
+
+    session.flush()
+    return {
+        "local_frontier": _build_live_local_frontier(
+            dos, base_rev=int(st.base_rev), now=now
+        ),
+        "superseded_directive_ids": superseded_directive_ids,
+        "cancelled_task_ids": cancelled_task_ids,
+    }
+
+
 def _tag_matches_text(tag: str, text_low: str) -> bool:
     if not tag or not text_low:
         return False
@@ -2789,6 +3487,26 @@ def get_commander_block(
         if isinstance(raw_dos.get("score_tracking"), dict)
         else None
     )
+    local_frontier = (
+        raw_dos.get("local_frontier")
+        if isinstance(raw_dos.get("local_frontier"), dict)
+        else None
+    )
+    compact_frontier = (
+        {
+            "opt_tag": local_frontier.get("opt_tag"),
+            "working_rev": local_frontier.get("working_rev"),
+            "frontier_seq": local_frontier.get("frontier_seq"),
+            "momentum": local_frontier.get("momentum"),
+            "local_ahead_of_hub": bool(local_frontier.get("local_ahead_of_hub")),
+            "active_direction": _compact_dead_end(
+                str(local_frontier.get("active_direction") or ""), max_len=120
+            ),
+            "updated_at": local_frontier.get("updated_at"),
+        }
+        if local_frontier
+        else None
+    )
 
     if compact:
         compact_directives: list[dict[str, Any]] = []
@@ -2812,6 +3530,8 @@ def get_commander_block(
                     "target_path": wo.get("target_path"),
                     "verification_status": wo.get("verification_status"),
                 }
+            if isinstance(d.get("criteria"), dict) and d["criteria"].get("advisory"):
+                item["advisory"] = True
             compact_directives.append(item)
         compact_facts = [
             {
@@ -2835,6 +3555,7 @@ def get_commander_block(
             "dead_ends_total": len(list(raw_dos.get("dead_ends") or [])),
             "headroom_map": list(raw_dos.get("headroom_map") or [])[:5],
             "hypotheses": list(raw_dos.get("hypotheses") or [])[:6],
+            **({"local_frontier": compact_frontier} if compact_frontier else {}),
             **({"score_tracking": score_tracking} if score_tracking else {}),
             **({"infra_alerts": active_infra_alerts} if active_infra_alerts else {}),
             "active_orders": _hot_active_orders(session, space_id, op_slug, limit=3),
@@ -2855,6 +3576,7 @@ def get_commander_block(
         "dead_ends_total": len(list(raw_dos.get("dead_ends") or [])),
         "headroom_map": list(raw_dos.get("headroom_map") or [])[:8],
         "hypotheses": list(raw_dos.get("hypotheses") or [])[:10],
+        **({"local_frontier": local_frontier} if local_frontier else {}),
         **({"score_tracking": score_tracking} if score_tracking else {}),
         **({"infra_alerts": active_infra_alerts} if active_infra_alerts else {}),
         "active_orders": _hot_active_orders(session, space_id, op_slug, limit=3),
@@ -3198,11 +3920,27 @@ def build_supervisor_brief(
         or (st is not None and st.no_gain_streak >= 3)
     )
 
+    live_local_frontier = _build_live_local_frontier(
+        st.dossier_json if st else None,
+        base_rev=int(getattr(st, "base_rev", 0) or 0) if st else 0,
+        now=now,
+    )
     brief: dict[str, Any] = {
         "op_slug": op_slug,
         "display_name": op_cfg.display_name if op_cfg else op_slug,
         "archetype": dos_info["archetype"],
+        **(
+            {"live_local_frontier": live_local_frontier}
+            if live_local_frontier is not None
+            else {}
+        ),
         "score_state": {
+            "base_rev": st.base_rev if st else 0,
+            "working_rev": (
+                live_local_frontier.get("working_rev")
+                if live_local_frontier is not None
+                else None
+            ),
             "main_best_score": st.main_best_score if st else 0.0,
             "leader_score_clean": st.leader_score_clean if st else None,
             "target_cutoff": st.target_cutoff if st else None,
@@ -4720,7 +5458,38 @@ def run_commander_for_ticket(
         ticket.trigger_kind == "SKILL_PLATEAU" or plateau_info.get("is_breakthrough")
     )
     ops_alerts = (brief.get("ops_health") or {}).get("alerts") or []
+    live_frontier_brief = brief.get("live_local_frontier")
+    brief_milestone_seq = (
+        _safe_int_val(live_frontier_brief.get("milestone_seq"), 0)
+        if isinstance(live_frontier_brief, dict)
+        else 0
+    )
     addendum_lines: list[str] = []
+    if (
+        isinstance(live_frontier_brief, dict)
+        and live_frontier_brief.get("age_minutes") is not None
+        and float(live_frontier_brief["age_minutes"]) <= FRONTIER_BRIEF_FRESH_MINUTES
+    ):
+        lf_tag = live_frontier_brief.get("opt_tag") or "wip"
+        lf_wrev = live_frontier_brief.get("working_rev")
+        lf_mom = str(live_frontier_brief.get("momentum") or "exploring")
+        lf_need = str(live_frontier_brief.get("need_help") or "").strip()
+        addendum_lines.append(
+            f"【本地前沿跟跑模式（Local-First）】本地 AI 当前已推进至 {lf_tag}"
+            + (
+                f"（working_rev={lf_wrev}，Hub base_rev={live_frontier_brief.get('hub_base_rev', 0)}）"
+                if lf_wrev is not None
+                else ""
+            )
+            + f"，状态 momentum={lf_mom}。`live_local_frontier` 是最高优先级事实源，调 `read_op_code_slice` 留空 rev 已默认读取最新本地工作快照。\n"
+            + (
+                "- 本地 AI 正在正收益推进中：严禁基于旧快照/旧分数发 `REDIRECT` 或 `BAN_HYPOTHESIS` 否决本地当前赢面方向；请顺着本地前沿做并行深度参谋（评估下一跳上限、扫反盲区未覆盖项、提示潜在 UB/bank/对齐风险、规划配对探针验证）。\n"
+                if lf_mom == "advancing" and not lf_need
+                else "- 请紧扣本地当前代码与瓶颈给出最小单变量破局方案，不要重复本地 `recent_wins` 或 `recent_dead_ends` 里已试过的路径。\n"
+            )
+            + (f"- 本地明确求助：{lf_need}\n" if lf_need else "")
+            + "- 指令风险分级规范：常规跟跑建议、方向微调（REDIRECT）和探针建议（REQUEST_PROBE）请设 risk='low'；仅需队长人工拍板（ESCALATE_HUMAN）或高危硬禁令才设 risk='high'。"
+        )
     if ops_alerts:
         addendum_lines.append(
             "【运维告警优先】发现阻塞："
@@ -4831,11 +5600,18 @@ def run_commander_for_ticket(
     )
 
     # Phase 3: fresh short transaction to persist outcome (never rolled back on 502)
+    # Lock OpState FIRST to strictly obey global lock order (OpState -> ... -> CommanderDirective -> SupervisorTicket)
+    # and prevent TOCTOU races with concurrent reconcile_local_frontier.
     if manage_tx:
         session.execute(
             text("SELECT set_config('apex.space_id', :sid, true)"),
             {"sid": str(space_id)},
         )
+    locked_op_state = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == ticket_op_slug)
+        .with_for_update()
+    )
     ticket_row = session.scalar(
         select(SupervisorTicket)
         .where(SupervisorTicket.space_id == space_id, SupervisorTicket.id == ticket_id)
@@ -4980,16 +5756,41 @@ def run_commander_for_ticket(
         if isinstance(parsed.get("hypotheses"), list)
         else None
     )
-    current_op_state_for_guard = session.scalar(
-        select(OpState).where(
-            OpState.space_id == space_id,
-            OpState.op_slug == ticket_op_slug,
-        )
-    )
+    current_op_state_for_guard = locked_op_state
     current_dead_ends = (
         list((current_op_state_for_guard.dossier_json or {}).get("dead_ends") or [])
         if current_op_state_for_guard is not None
         else []
+    )
+    current_live_frontier = _build_live_local_frontier(
+        current_op_state_for_guard.dossier_json
+        if current_op_state_for_guard is not None
+        else None,
+        base_rev=int(getattr(current_op_state_for_guard, "base_rev", 0) or 0)
+        if current_op_state_for_guard is not None
+        else 0,
+        now=_utcnow(),
+    )
+    current_frontier_seq = (
+        _safe_int_val(current_live_frontier.get("frontier_seq"), 0)
+        if isinstance(current_live_frontier, dict)
+        else 0
+    )
+    current_milestone_seq = (
+        _safe_int_val(current_live_frontier.get("milestone_seq"), 0)
+        if isinstance(current_live_frontier, dict)
+        else 0
+    )
+    frontier_advanced_in_flight = current_milestone_seq > brief_milestone_seq
+    local_is_advancing = bool(
+        isinstance(current_live_frontier, dict)
+        and current_live_frontier.get("is_fresh")
+        and current_live_frontier.get("momentum") == "advancing"
+        and not str(current_live_frontier.get("need_help") or "").strip()
+    )
+    local_ahead_of_hub = bool(
+        isinstance(current_live_frontier, dict)
+        and current_live_frontier.get("local_ahead_of_hub")
     )
     skipped_conflicting_directives: list[dict[str, str]] = []
     filtered_directive_items: list[tuple[int, dict[str, Any]]] = []
@@ -5007,11 +5808,43 @@ def run_commander_for_ticket(
             for t in (raw_tags_chk if isinstance(raw_tags_chk, list) else [])
             if str(t).strip()
         ][:6]
-        if kind_check in {"REDIRECT", "REQUEST_PROBE"} and current_dead_ends:
-            check_text = (
-                f"{title_check} {str(item.get('target_path') or '')} "
-                f"{' '.join(mech_tags_chk)}"
+        check_text = (
+            f"{title_check} {str(item.get('target_path') or '')} "
+            f"{' '.join(mech_tags_chk)}"
+        )
+        if (
+            frontier_advanced_in_flight
+            and kind_check in {"REDIRECT", "REQUEST_PROBE"}
+            and ticket_trigger_kind != "MANUAL_CALL"
+        ):
+            skipped_conflicting_directives.append(
+                {
+                    "kind": kind_check,
+                    "title": title_check,
+                    "reason": f"LLM 推理期间本地前沿里程碑已从 mseq={brief_milestone_seq} 推进至 mseq={current_milestone_seq}，丢弃滞后建议",
+                }
             )
+            continue
+        if (
+            local_is_advancing
+            and isinstance(current_live_frontier, dict)
+            and kind_check in {"REDIRECT", "BAN_HYPOTHESIS"}
+        ):
+            win_conflict = _text_conflicts_with_frontier_wins(
+                check_text,
+                current_live_frontier,
+                directive_kind=kind_check,
+            )
+            if win_conflict is not None:
+                skipped_conflicting_directives.append(
+                    {
+                        "kind": kind_check,
+                        "title": title_check,
+                        "reason": f"与本地正收益前沿冲突：{win_conflict}",
+                    }
+                )
+                continue
+        if kind_check in {"REDIRECT", "REQUEST_PROBE"} and current_dead_ends:
             conflicting_de = next(
                 (
                     de
@@ -5071,24 +5904,38 @@ def run_commander_for_ticket(
             if handoff_emitted_in_ticket:
                 continue
             handoff_emitted_in_ticket = True
-        risk = str(item.get("risk") or "high").strip().lower()
+        raw_tags = item.get("mechanism_tags") or []
+        mech_tags = [
+            str(t).strip().lower()[:40]
+            for t in (raw_tags if isinstance(raw_tags, list) else [])
+            if str(t).strip()
+        ][:6]
+        raw_risk = str(item.get("risk") or "").strip().lower()
+        if raw_risk in VALID_RISK_LEVELS:
+            risk = raw_risk
+        elif kind in {"REDIRECT", "REQUEST_PROBE"} and not unknown_kind:
+            risk = "low"
+        else:
+            risk = "high"
         if (
-            risk not in VALID_RISK_LEVELS
-            or kind in {"ESCALATE_HUMAN", "FORCE_HANDOFF", "BAN_HYPOTHESIS"}
+            kind in {"ESCALATE_HUMAN", "FORCE_HANDOFF", "BAN_HYPOTHESIS"}
             or unknown_kind
         ):
             risk = "high"
 
-        if risk == "high":
+        if prof_auto_mode == "manual_approval":
             d_status = "pending_approval"
         elif prof_auto_mode == "full_auto":
-            d_status = "active"
-        elif prof_auto_mode == "manual_approval":
-            d_status = "pending_approval"
+            if kind in HUMAN_ONLY_APPROVAL_KINDS or unknown_kind:
+                d_status = "pending_approval"
+            elif kind == "BAN_HYPOTHESIS" and not mech_tags:
+                d_status = "pending_approval"
+            else:
+                d_status = "active"
         else:
             d_status = (
                 "active"
-                if (risk == "low" and kind in LOW_RISK_AUTO_KINDS)
+                if (risk == "low" and kind in LOW_RISK_AUTO_KINDS and not unknown_kind)
                 else "pending_approval"
             )
 
@@ -5100,12 +5947,16 @@ def run_commander_for_ticket(
             if isinstance(raw_crit, dict)
             else ({"summary": str(raw_crit)[:300]} if raw_crit else {})
         )
-        raw_tags = item.get("mechanism_tags") or []
-        mech_tags = [
-            str(t).strip().lower()[:40]
-            for t in (raw_tags if isinstance(raw_tags, list) else [])
-            if str(t).strip()
-        ][:6]
+        if current_frontier_seq > 0:
+            criteria["frontier_seq_at_issue"] = current_frontier_seq
+            criteria["milestone_seq_at_issue"] = current_milestone_seq
+            if (
+                isinstance(current_live_frontier, dict)
+                and current_live_frontier.get("working_rev") is not None
+            ):
+                criteria["working_rev_at_issue"] = current_live_frontier["working_rev"]
+        if local_ahead_of_hub and kind == "REDIRECT":
+            criteria["advisory"] = True
         if d_status == "pending_approval":
             any_pending = True
         criteria["work_order"] = {

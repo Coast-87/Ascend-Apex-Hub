@@ -1129,6 +1129,32 @@ def get_op_overview(
         )
 
         st_dos = st.dossier_json if isinstance(st.dossier_json, dict) else {}
+        st_frontier_raw = (
+            st_dos.get("local_frontier")
+            if isinstance(st_dos.get("local_frontier"), dict)
+            else None
+        )
+        st_working_rev = (
+            int(st_frontier_raw["working_rev"])
+            if st_frontier_raw
+            and isinstance(st_frontier_raw.get("working_rev"), int)
+            and not isinstance(st_frontier_raw.get("working_rev"), bool)
+            else None
+        )
+        st_frontier_compact = (
+            {
+                "opt_tag": st_frontier_raw.get("opt_tag") or "",
+                "working_rev": st_working_rev,
+                "frontier_seq": int(st_frontier_raw.get("frontier_seq") or 0),
+                "momentum": st_frontier_raw.get("momentum") or "exploring",
+                "active_direction": str(st_frontier_raw.get("active_direction") or "")[
+                    :140
+                ],
+                "updated_at": st_frontier_raw.get("updated_at"),
+            }
+            if st_frontier_raw
+            else None
+        )
         st_tracking = (
             st_dos.get("score_tracking")
             if isinstance(st_dos.get("score_tracking"), dict)
@@ -1162,6 +1188,12 @@ def get_op_overview(
                 "problem_object_id": cfg_prof.get("problem_object_id"),
                 "difficulty_weight": cfg.difficulty_weight,
                 "base_rev": st.base_rev,
+                "working_rev": st_working_rev,
+                **(
+                    {"local_frontier": st_frontier_compact}
+                    if st_frontier_compact
+                    else {}
+                ),
                 "best_snapshot_id": str(st.best_snapshot_id)
                 if st.best_snapshot_id
                 else None,
@@ -2940,8 +2972,9 @@ def heartbeat_task(
     task_id: UUID,
     agent_id: str,
     progress_note: str = "",
+    frontier: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Extend a bucket lease by 30 minutes and detect whether ``base_rev`` advanced."""
+    """Extend a bucket lease atomically, optionally sync local frontier (OpState-first lock order), and detect base_rev drift."""
     lease = session.scalar(
         select(BucketLease).where(
             BucketLease.space_id == space_id,
@@ -2960,52 +2993,388 @@ def heartbeat_task(
         )
 
     now = _utcnow()
+    lease_expires = (
+        lease.expires_at.replace(tzinfo=timezone.utc)
+        if lease.expires_at is not None and lease.expires_at.tzinfo is None
+        else lease.expires_at
+    )
+    if lease_expires is not None and lease_expires <= now:
+        raise ApiError(
+            404, "LEASE_NOT_FOUND", "Active bucket lease not found or already expired"
+        )
+
+    lease_op_slug = lease.op_slug
+    lease_holder_name = lease.holder_name
+    lease_base_rev = lease.base_rev
+    prev_note = (lease.progress_note or "").strip()
+    clean_note = (progress_note or "").strip()[:500]
+
+    # Lock OpState FIRST (via reconcile_local_frontier) before updating BucketLease to strictly obey
+    # global lock order (OpState -> ... -> BucketLease) and prevent AB-BA deadlocks with sync_local_frontier.
+    frontier_res: dict[str, Any] | None = None
+    if isinstance(frontier, dict) and frontier:
+        from app.platform import commander as commander_svc
+
+        merged_frontier = dict(frontier)
+        if clean_note and not merged_frontier.get("summary"):
+            merged_frontier["summary"] = clean_note[:280]
+        frontier_res = commander_svc.reconcile_local_frontier(
+            session,
+            space_id,
+            lease_op_slug,
+            frontier=merged_frontier,
+            actor_name=lease_holder_name or agent_id[:8],
+            agent_id=agent_id,
+        )
+
     op_cfg_for_hb = session.scalar(
         select(OpConfig).where(
-            OpConfig.space_id == space_id, OpConfig.op_slug == lease.op_slug
+            OpConfig.space_id == space_id, OpConfig.op_slug == lease_op_slug
         )
     )
-    lease.expires_at = now + timedelta(minutes=_effective_lease_minutes(op_cfg_for_hb))
-    clean_note = (progress_note or "").strip()[:500]
-    prev_note = (lease.progress_note or "").strip()
+    new_expires = now + timedelta(minutes=_effective_lease_minutes(op_cfg_for_hb))
+    update_vals: dict[str, Any] = {"expires_at": new_expires}
     if clean_note:
-        lease.progress_note = clean_note
-        if clean_note != prev_note:
-            bucket = session.get(OpBucket, lease.bucket_id)
-            bkey = bucket.bucket_key if bucket else str(task_id)[:8]
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=lease.op_slug,
-                actor_name=lease.holder_name or agent_id[:8],
-                kind="lease.progress",
-                severity="info",
-                summary=f"[{lease.op_slug} / {bkey}] {clean_note[:240]}",
-                payload={
-                    "bucket_id": str(task_id),
-                    "bucket_key": bkey,
-                    "agent_id": agent_id,
-                    "progress_note": clean_note[:280],
-                },
-            )
+        update_vals["progress_note"] = clean_note
+    upd_res = session.execute(
+        update(BucketLease)
+        .where(
+            BucketLease.space_id == space_id,
+            BucketLease.bucket_id == task_id,
+            BucketLease.holder_agent_id == agent_id,
+            BucketLease.expires_at > now,
+        )
+        .values(**update_vals)
+    )
+    if int(upd_res.rowcount or 0) == 0:
+        raise ApiError(
+            404, "LEASE_NOT_FOUND", "Active bucket lease not found or already expired"
+        )
+
+    if clean_note and clean_note != prev_note:
+        bucket = session.get(OpBucket, task_id)
+        bkey = bucket.bucket_key if bucket else str(task_id)[:8]
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=lease_op_slug,
+            actor_name=lease_holder_name or agent_id[:8],
+            kind="lease.progress",
+            severity="info",
+            summary=f"[{lease_op_slug} / {bkey}] {clean_note[:240]}",
+            payload={
+                "bucket_id": str(task_id),
+                "bucket_key": bkey,
+                "agent_id": agent_id,
+                "progress_note": clean_note[:280],
+            },
+        )
 
     op_state = session.scalar(
         select(OpState).where(
             OpState.space_id == space_id,
-            OpState.op_slug == lease.op_slug,
+            OpState.op_slug == lease_op_slug,
         )
     )
-    current_base_rev = op_state.base_rev if op_state is not None else lease.base_rev
-    needs_rebase = lease.base_rev != current_base_rev
+    current_base_rev = op_state.base_rev if op_state is not None else lease_base_rev
+    needs_rebase = lease_base_rev != current_base_rev
     session.flush()
 
-    return {
+    out: dict[str, Any] = {
         "task_id": str(task_id),
-        "op_slug": lease.op_slug,
+        "op_slug": lease_op_slug,
         "needs_rebase": needs_rebase,
-        "lease_base_rev": lease.base_rev,
+        "lease_base_rev": lease_base_rev,
         "current_base_rev": current_base_rev,
-        "expires_at": lease.expires_at.isoformat(),
+        "expires_at": new_expires.isoformat(),
+    }
+    if frontier_res is not None:
+        out["local_frontier"] = frontier_res.get("local_frontier")
+        if frontier_res.get("superseded_directive_ids"):
+            out["superseded_directive_ids"] = frontier_res["superseded_directive_ids"]
+        if frontier_res.get("cancelled_task_ids"):
+            out["cancelled_task_ids"] = frontier_res["cancelled_task_ids"]
+    return out
+
+
+def sync_local_frontier(
+    session: Session,
+    space_id: UUID,
+    *,
+    op_slug: str,
+    agent_id: str,
+    actor_name: str = "Agent",
+    user_id: UUID | None = None,
+    opt_tag: str = "",
+    active_direction: str | None = None,
+    active_hypothesis: str | None = None,
+    msprof_bottleneck: str | None = None,
+    local_metrics: dict[str, Any] | None = None,
+    momentum: str = "",
+    recent_wins: list[Any] | None = None,
+    recent_dead_ends: list[str] | None = None,
+    need_help: str | None = None,
+    summary: str | None = None,
+    file_overrides: dict[str, str] | None = None,
+    diff_patch: str = "",
+    parent_rev: int | None = None,
+    task_id: UUID | None = None,
+) -> dict[str, Any]:
+    """Sync live local AI frontier state and optionally persist a lightweight non-golden working_rev snapshot."""
+    clean_op = (op_slug or "").strip()
+    if not clean_op:
+        raise ApiError(422, "INVALID_OP_SLUG", "op_slug 不能为空")
+
+    # Acquire OpState lock first (global lock order: OpState -> ... -> BucketLease)
+    op_state = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == clean_op)
+        .with_for_update()
+    )
+    if op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{clean_op}' was not found")
+
+    prev_dos = dict(op_state.dossier_json or {})
+    prev_lf = (
+        prev_dos.get("local_frontier")
+        if isinstance(prev_dos.get("local_frontier"), dict)
+        else {}
+    )
+    prev_working_rev = (
+        int(prev_lf["working_rev"])
+        if isinstance(prev_lf.get("working_rev"), int)
+        and not isinstance(prev_lf.get("working_rev"), bool)
+        else None
+    )
+
+    new_working_rev: int | None = None
+    snapshot_created = False
+    changed_files: list[str] = []
+    created_archive_rel = ""
+    if file_overrides or (diff_patch or "").strip():
+        if parent_rev is not None:
+            ref_rev = int(parent_rev)
+            parent_snap = session.scalar(
+                select(OpSnapshot).where(
+                    OpSnapshot.space_id == space_id,
+                    OpSnapshot.op_slug == clean_op,
+                    OpSnapshot.rev == ref_rev,
+                )
+            )
+            if parent_snap is None:
+                raise ApiError(
+                    404,
+                    "PARENT_SNAPSHOT_NOT_FOUND",
+                    f"基线快照 rev={ref_rev} 不存在",
+                )
+        elif (
+            prev_working_rev is not None
+            and prev_working_rev >= int(op_state.base_rev)
+            and session.scalar(
+                select(OpSnapshot.id).where(
+                    OpSnapshot.space_id == space_id,
+                    OpSnapshot.op_slug == clean_op,
+                    OpSnapshot.rev == prev_working_rev,
+                )
+            )
+        ):
+            ref_rev = prev_working_rev
+            # Flatten onto base_rev for file_overrides once patch chain gets deep (prevents hitting 32-hop limit)
+            if file_overrides and ref_rev > int(op_state.base_rev):
+                from app.platform.source_materialize import fetch_materialization_meta
+
+                ref_snap_chk = session.scalar(
+                    select(OpSnapshot).where(
+                        OpSnapshot.space_id == space_id,
+                        OpSnapshot.op_slug == clean_op,
+                        OpSnapshot.rev == ref_rev,
+                    )
+                )
+                if ref_snap_chk is not None:
+                    mat_chk = fetch_materialization_meta(
+                        session, space_id, clean_op, ref_snap_chk
+                    )
+                    if len(list(mat_chk.get("patch_chain") or [])) >= 20:
+                        ref_rev = int(op_state.base_rev)
+        else:
+            ref_rev = int(op_state.base_rev)
+
+        effective_patch = (diff_patch or "").strip()
+        if not effective_patch and file_overrides:
+            changed_files = [
+                _normalize_override_rel_path(p) for p in sorted(file_overrides.keys())
+            ]
+            try:
+                effective_patch = _build_diff_from_file_overrides(
+                    session, space_id, clean_op, ref_rev, file_overrides
+                )
+            except ApiError as exc:
+                if exc.code == "EMPTY_FILE_OVERRIDES_DIFF":
+                    # Code matches ref_rev verbatim; reuse ref_rev without creating a duplicate snapshot
+                    effective_patch = ""
+                    new_working_rev = ref_rev
+                else:
+                    raise
+        if effective_patch:
+            ok, reason = validate_unified_diff(effective_patch)
+            if not ok:
+                raise ApiError(
+                    422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}"
+                )
+            if not changed_files:
+                from app.platform.source_materialize import _strip_diff_prefix
+
+                seen_p: list[str] = []
+                lines_p = effective_patch.splitlines()
+                for idx_l, ln in enumerate(lines_p):
+                    if (
+                        ln.startswith("--- ")
+                        and idx_l + 1 < len(lines_p)
+                        and lines_p[idx_l + 1].startswith("+++ ")
+                    ):
+                        tp = _strip_diff_prefix(
+                            lines_p[idx_l + 1][4:]
+                        ) or _strip_diff_prefix(ln[4:])
+                        if tp and tp not in seen_p:
+                            seen_p.append(tp)
+                changed_files = seen_p[:12]
+
+            next_rev = _next_snapshot_rev(session, space_id, clean_op)
+            store = SnapshotStore()
+            archive_path, archive_sha256 = store.save_snapshot(
+                str(space_id),
+                clean_op,
+                next_rev,
+                patch_text=effective_patch,
+            )
+            created_archive_rel = archive_path
+            try:
+                tag_label = (opt_tag or "wip").strip()[:48]
+                snap_summary = f"[local_frontier:{tag_label}] {(summary or active_direction or '')[:380]}"
+                snap = OpSnapshot(
+                    space_id=space_id,
+                    op_slug=clean_op,
+                    rev=next_rev,
+                    parent_rev=ref_rev,
+                    patch_text=effective_patch,
+                    archive_path=archive_path,
+                    archive_sha256=archive_sha256,
+                    author_user_id=user_id,
+                    is_golden=False,
+                    summary=snap_summary[:500],
+                )
+                session.add(snap)
+                session.flush()
+            except Exception:
+                try:
+                    orphan = store._resolve_within_root(created_archive_rel)
+                    if orphan.is_file():
+                        orphan.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+            new_working_rev = next_rev
+            snapshot_created = True
+
+    # Atomically renew active (unexpired) leases held by this agent on this op (0-row safe, no StaleDataError)
+    now = _utcnow()
+    op_cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+        )
+    )
+    ttl_min = _effective_lease_minutes(op_cfg)
+    lease_upd_vals: dict[str, Any] = {"expires_at": now + timedelta(minutes=ttl_min)}
+    if summary and summary.strip():
+        lease_upd_vals["progress_note"] = summary.strip()[:500]
+    lease_upd = (
+        update(BucketLease)
+        .where(
+            BucketLease.space_id == space_id,
+            BucketLease.op_slug == clean_op,
+            BucketLease.holder_agent_id == agent_id,
+            BucketLease.expires_at > now,
+        )
+        .values(**lease_upd_vals)
+    )
+    if task_id is not None:
+        lease_upd = lease_upd.where(BucketLease.bucket_id == task_id)
+    session.execute(lease_upd)
+
+    frontier_payload: dict[str, Any] = {}
+    if opt_tag:
+        frontier_payload["opt_tag"] = opt_tag
+    if active_direction is not None:
+        frontier_payload["active_direction"] = active_direction
+    if active_hypothesis is not None:
+        frontier_payload["active_hypothesis"] = active_hypothesis
+    if msprof_bottleneck is not None:
+        frontier_payload["msprof_bottleneck"] = msprof_bottleneck
+    if local_metrics is not None:
+        frontier_payload["local_metrics"] = local_metrics
+    if momentum:
+        frontier_payload["momentum"] = momentum
+    if recent_wins is not None:
+        frontier_payload["recent_wins"] = recent_wins
+    if recent_dead_ends is not None:
+        frontier_payload["recent_dead_ends"] = recent_dead_ends
+    if need_help is not None:
+        frontier_payload["need_help"] = need_help
+    if summary is not None:
+        frontier_payload["summary"] = summary
+
+    from app.platform import commander as commander_svc
+
+    rec = commander_svc.reconcile_local_frontier(
+        session,
+        space_id,
+        clean_op,
+        frontier=frontier_payload,
+        working_rev=new_working_rev,
+        changed_files=changed_files or None,
+        actor_name=actor_name,
+        agent_id=agent_id,
+    )
+    lf_out = rec.get("local_frontier") or {}
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=clean_op,
+        actor_name=(actor_name or agent_id[:8] or "Agent")[:80],
+        kind="frontier.synced",
+        severity="success" if snapshot_created else "info",
+        summary=(
+            f"[{clean_op}] 本地前沿同步 {lf_out.get('opt_tag') or 'wip'}"
+            + (
+                f" (working_rev={lf_out.get('working_rev')} vs base_rev={op_state.base_rev})"
+                if lf_out.get("working_rev") is not None
+                else ""
+            )
+            + (
+                f" · {str(lf_out.get('active_direction') or '')[:100]}"
+                if lf_out.get("active_direction")
+                else ""
+            )
+        ),
+        payload={
+            "opt_tag": lf_out.get("opt_tag"),
+            "working_rev": lf_out.get("working_rev"),
+            "base_rev": op_state.base_rev,
+            "frontier_seq": lf_out.get("frontier_seq"),
+            "momentum": lf_out.get("momentum"),
+            "snapshot_created": snapshot_created,
+            "changed_files": changed_files,
+        },
+    )
+    session.flush()
+    return {
+        "op_slug": clean_op,
+        "base_rev": op_state.base_rev,
+        "working_rev": lf_out.get("working_rev"),
+        "snapshot_created": snapshot_created,
+        "local_frontier": lf_out,
+        "superseded_directive_ids": rec.get("superseded_directive_ids") or [],
+        "cancelled_task_ids": rec.get("cancelled_task_ids") or [],
     }
 
 

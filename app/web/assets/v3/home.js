@@ -420,6 +420,64 @@ function renderDrawerBody() {
 
   if (drawerTab === 'buckets') {
     const st = drawerDetail.state || {};
+    const lf = drawerDossier?.dossier?.local_frontier || null;
+    if (lf && (lf.opt_tag || lf.working_rev != null || lf.active_direction)) {
+      const fBox = el('div', 'soft-box');
+      const head = el('div', 'row-between');
+      head.appendChild(
+        el(
+          'b',
+          'mono',
+          `本地前沿 ${lf.opt_tag || 'wip'} · working_rev=${lf.working_rev ?? '—'} (base_rev=${lf.hub_base_rev ?? st.base_rev ?? 0})`,
+        ),
+      );
+      const momMap = {
+        advancing: ['正收益推进', 'c-green'],
+        exploring: ['探索中', 'c-blue'],
+        stuck: ['本地受阻', 'c-orange'],
+        need_help: ['请求协助', 'c-red'],
+      };
+      const [mLbl, mCls] = momMap[lf.momentum] || [lf.momentum || '探索中', 'c-blue'];
+      head.appendChild(tagEl(mLbl, mCls));
+      fBox.appendChild(head);
+      if (lf.active_direction) {
+        fBox.appendChild(el('span', 'lbl', `主攻方向：${lf.active_direction}`));
+      }
+      if (lf.msprof_bottleneck) {
+        fBox.appendChild(el('span', 'lbl', `msprof 瓶颈：${lf.msprof_bottleneck}`));
+      }
+      const mEntries = Object.entries(lf.local_metrics || {});
+      if (mEntries.length) {
+        fBox.appendChild(
+          el(
+            'span',
+            'lbl mono',
+            mEntries.slice(0, 5).map(([k, v]) => `${k}=${v}`).join(' · '),
+          ),
+        );
+      }
+      if (Array.isArray(lf.recent_wins) && lf.recent_wins.length) {
+        const w = lf.recent_wins[0];
+        const wTxt =
+          typeof w === 'string'
+            ? w
+            : w && typeof w === 'object'
+              ? `${w.opt_tag || ''} ${w.summary || ''}`.trim()
+              : '';
+        if (wTxt) fBox.appendChild(el('span', 'lbl', `最近实测正收益：${wTxt}`));
+      }
+      if (lf.need_help) {
+        fBox.appendChild(el('span', 'lbl', `求助：${lf.need_help}`));
+      }
+      fBox.appendChild(
+        el(
+          'span',
+          'lbl mono',
+          `seq #${lf.frontier_seq ?? 0} · 更新 ${fmtRelativeAge(lf.updated_at)}`,
+        ),
+      );
+      body.appendChild(fBox);
+    }
     const anchors = el('div', 'two-col');
     const a1 = el('div', 'soft-box');
     a1.appendChild(el('span', 'lbl', '主线 h/v 锚点'));

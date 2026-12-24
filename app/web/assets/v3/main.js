@@ -10,9 +10,9 @@ import {
   showToast,
   state,
 } from './api.js';
-import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js';
+import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=9';
 import { initCompute, loadComputeView } from './compute.js?v=6';
-import { initHome, loadHomeView } from './home.js';
+import { initHome, loadHomeView } from './home.js?v=9';
 import { initKb, loadKbView } from './kb.js?v=6';
 import { initModals } from './modals.js';
 import { initSettings, loadSettingsView } from './settings.js';
