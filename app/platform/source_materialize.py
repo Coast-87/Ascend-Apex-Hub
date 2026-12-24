@@ -85,7 +85,11 @@ def _strip_diff_prefix(raw: str) -> str:
 
 
 def apply_unified_diff_to_files(
-    files: dict[str, str], patch_text: str
+    files: dict[str, str],
+    patch_text: str,
+    *,
+    allowed_paths: set[str] | None = None,
+    max_file_bytes: int = MAX_SINGLE_FILE_BYTES,
 ) -> dict[str, str]:
     """Apply a unified diff strictly in-memory with path-traversal protection."""
     if not patch_text or not patch_text.strip():
@@ -104,7 +108,12 @@ def apply_unified_diff_to_files(
             new_path = _strip_diff_prefix(lines[i][4:])
             i += 1
             target_path = new_path or old_path
-            if not target_path or not _is_relevant_source(target_path):
+            path_allowed = (
+                target_path in allowed_paths
+                if allowed_paths is not None
+                else _is_relevant_source(target_path)
+            )
+            if not target_path or not path_allowed:
                 while i < n and not lines[i].startswith(("--- ", "diff --git ")):
                     i += 1
                 continue
@@ -163,10 +172,7 @@ def apply_unified_diff_to_files(
             if applied_hunk:
                 out_lines.extend(orig_lines[cursor:])
                 joined = "\n".join(out_lines)
-                if (
-                    len(joined.encode("utf-8", errors="ignore"))
-                    <= MAX_SINGLE_FILE_BYTES
-                ):
+                if len(joined.encode("utf-8", errors="ignore")) <= max_file_bytes:
                     updated[target_path] = joined
             continue
         i += 1

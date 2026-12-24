@@ -36,10 +36,10 @@ function requestId() {
 }
 
 function syncAiOpSelectors() {
-  for (const id of ['ai-op-select', 'probe-rec-op']) {
+  for (const id of ['ai-op-select', 'probe-rec-op', 'dir-create-op', 'fact-rec-op']) {
     const sel = byId(id);
     if (!sel) continue;
-    const prev = id === 'ai-op-select' ? state.aiOpSlug : sel.value;
+    const prev = id === 'ai-op-select' ? state.aiOpSlug : sel.value || state.aiOpSlug;
     clear(sel);
     if (id === 'ai-op-select') {
       const g = el('option', '', '全局 10 题');
@@ -51,7 +51,7 @@ function syncAiOpSelectors() {
       opt.value = op.op_slug;
       sel.appendChild(opt);
     }
-    sel.value = prev || '';
+    sel.value = prev || (id === 'ai-op-select' ? '' : state.ops[0]?.op_slug || '');
   }
 }
 
@@ -369,18 +369,44 @@ async function loadAiConversation() {
 
 export async function loadAiRail() {
   const qsOp = state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&limit=25` : '?limit=25';
-  const [tasksRes, probesRes] = await Promise.all([
+  const dirPendingQs = state.aiOpSlug
+    ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=pending_approval`
+    : '?status=pending_approval';
+  const dirActiveQs = state.aiOpSlug
+    ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=active`
+    : '?status=active';
+  const [tasksRes, probesRes, pendingDirsRes, activeDirsRes, ticketsRes, dosRes] = await Promise.all([
     apiGetOptional(`/api/v1/command-center/tasks${qsOp}`),
     apiGetOptional(`/api/v1/probes${qsOp}`),
+    apiGetOptional(`/api/v1/commander/directives${dirPendingQs}`),
+    apiGetOptional(`/api/v1/commander/directives${dirActiveQs}`),
+    apiGetOptional('/api/v1/commander/tickets'),
+    state.aiOpSlug
+      ? apiGetOptional(`/api/v1/workflow/ops/${encodeURIComponent(state.aiOpSlug)}/dossier`)
+      : Promise.resolve(null),
   ]);
 
   // Orders pane
   byId('btn-open-new-task').hidden = !state.isCaptain;
+  if (byId('btn-ai-scan-tickets')) byId('btn-ai-scan-tickets').hidden = !state.isCaptain;
+  if (byId('btn-ai-manual-ticket')) byId('btn-ai-manual-ticket').hidden = !state.isCaptain;
+  if (byId('btn-toggle-fact-form')) byId('btn-toggle-fact-form').hidden = !state.isCaptain;
   const tasks = Array.isArray(tasksRes?.items) ? tasksRes.items : [];
   const activeTasks = tasks.filter((t) =>
     ['proposed', 'queued', 'acknowledged', 'running', 'waiting_evidence', 'blocked'].includes(t.status),
   );
-  byId('rail-order-meta').textContent = `${activeTasks.length} 进行中`;
+  const pendingDirs = Array.isArray(pendingDirsRes?.items) ? pendingDirsRes.items : [];
+  const activeDirs = Array.isArray(activeDirsRes?.items) ? activeDirsRes.items : [];
+  const allTickets = Array.isArray(ticketsRes?.items) ? ticketsRes.items : [];
+  const openTickets = allTickets.filter(
+    (tk) =>
+      ['open', 'running', 'pending_approval', 'failed'].includes(String(tk.status || '').toLowerCase()) &&
+      (!state.aiOpSlug || tk.op_slug === state.aiOpSlug),
+  );
+  const metaParts = [`${activeTasks.length} 工单`, `${activeDirs.length} 生效指令`];
+  if (pendingDirs.length) metaParts.push(`${pendingDirs.length} 待审`);
+  if (openTickets.length) metaParts.push(`${openTickets.length} 督察单`);
+  byId('rail-order-meta').textContent = metaParts.join(' · ');
   const oBox = byId('rail-orders-list');
   clear(oBox);
   if (!activeTasks.length) {
@@ -395,10 +421,12 @@ export async function loadAiRail() {
       row.appendChild(top);
       const foot = el('div', 'row-between');
       foot.appendChild(el('span', 'mono', t.target_agent_id || t.task_kind));
+      const actGroup = el('div', 'toolbar-group');
       if (t.approval_status === 'pending' && state.isCaptain) {
         const b = el('button', 'btn-link', '批准');
         b.type = 'button';
         b.addEventListener('click', async () => {
+          b.disabled = true;
           try {
             await apiFetch(`/api/v1/command-center/tasks/${encodeURIComponent(t.id)}/approval`, {
               method: 'POST',
@@ -408,12 +436,272 @@ export async function loadAiRail() {
             await loadAiRail();
           } catch (err) {
             showToast(err.message);
+            b.disabled = false;
           }
         });
-        foot.appendChild(b);
+        actGroup.appendChild(b);
       }
+      if (t.status === 'waiting_evidence' && state.isCaptain) {
+        const vOk = el('button', 'btn-link', '验收通过');
+        vOk.type = 'button';
+        const vFail = el('button', 'btn-link c-red', '退回');
+        vFail.type = 'button';
+        const runVerify = async (passed) => {
+          vOk.disabled = true;
+          vFail.disabled = true;
+          try {
+            await apiFetch(`/api/v1/command-center/tasks/${encodeURIComponent(t.id)}/verify`, {
+              method: 'POST',
+              body: JSON.stringify({
+                verified: passed,
+                summary: passed ? '队长人工验收通过' : '证据不足，退回重验',
+                evidence_refs: [],
+              }),
+            });
+            showToast(passed ? '工单已验收通过' : '工单已退回');
+            await loadAiRail();
+          } catch (err) {
+            showToast(err.message);
+            vOk.disabled = false;
+            vFail.disabled = false;
+          }
+        };
+        vOk.addEventListener('click', () => runVerify(true));
+        vFail.addEventListener('click', () => runVerify(false));
+        actGroup.appendChild(vOk);
+        actGroup.appendChild(vFail);
+      }
+      if (actGroup.childNodes.length) foot.appendChild(actGroup);
       row.appendChild(foot);
       oBox.appendChild(row);
+    }
+  }
+
+  // Pending approval AI directives (prevents backlog pileup)
+  const pdBox = byId('rail-pending-directives-box');
+  if (pdBox) {
+    clear(pdBox);
+    pdBox.hidden = !pendingDirs.length;
+    if (pendingDirs.length) {
+      const head = el('div', 'rail-subhead');
+      head.appendChild(el('span', '', `待审批 AI 指令（${pendingDirs.length}）`));
+      if (state.isCaptain) {
+        const clearBtn = el('button', 'btn-link c-red', '一键驳回全部');
+        clearBtn.type = 'button';
+        clearBtn.addEventListener('click', () => {
+          const scopeText = state.aiOpSlug ? `${state.aiOpSlug} 的` : '全空间';
+          const capNote = pendingDirs.length > 200 ? '（单次最多清理 200 条）' : '';
+          if (!window.confirm(`确定一键驳回${scopeText} ${pendingDirs.length} 条待审批 AI 指令吗？${capNote}`)) return;
+          clearBtn.disabled = true;
+          apiFetch('/api/v1/commander/directives/bulk-action', {
+            method: 'POST',
+            body: JSON.stringify({ action: 'reject', op_slug: state.aiOpSlug || null }),
+          })
+            .then((res) => {
+              showToast(`已清理 ${res?.updated_count ?? 0} 条待审批指令`);
+              return loadAiRail();
+            })
+            .catch((err) => {
+              showToast(err.message);
+              clearBtn.disabled = false;
+            });
+        });
+        head.appendChild(clearBtn);
+      }
+      pdBox.appendChild(head);
+      for (const d of pendingDirs.slice(0, 12)) {
+        const row = el('div', 'rail-list-item');
+        const top = el('div', 'row-between');
+        top.appendChild(el('b', '', `${d.op_slug} · ${d.title}`));
+        top.appendChild(tagEl(d.directive_kind || '指令', 'c-orange'));
+        row.appendChild(top);
+        if (d.body) row.appendChild(el('span', '', d.body.slice(0, 120)));
+        if (state.isCaptain) {
+          const acts = el('div', 'toolbar-group');
+          const okBtn = el('button', 'btn-link', '批准生效');
+          okBtn.type = 'button';
+          const rejBtn = el('button', 'btn-link c-red', '驳回');
+          rejBtn.type = 'button';
+          okBtn.addEventListener('click', async () => {
+            okBtn.disabled = true;
+            rejBtn.disabled = true;
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/approve`, {
+                method: 'POST',
+              });
+              showToast('指令已批准生效');
+              await loadAiRail();
+            } catch (err) {
+              showToast(err.message);
+              okBtn.disabled = false;
+              rejBtn.disabled = false;
+            }
+          });
+          rejBtn.addEventListener('click', async () => {
+            okBtn.disabled = true;
+            rejBtn.disabled = true;
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/reject`, {
+                method: 'POST',
+              });
+              showToast('指令已驳回');
+              await loadAiRail();
+            } catch (err) {
+              showToast(err.message);
+              okBtn.disabled = false;
+              rejBtn.disabled = false;
+            }
+          });
+          acts.appendChild(okBtn);
+          acts.appendChild(rejBtn);
+          row.appendChild(acts);
+        }
+        pdBox.appendChild(row);
+      }
+    }
+  }
+
+  // Active directives ledger + Captain manual issue / fulfill / revoke
+  const adBox = byId('rail-active-directives-box');
+  if (adBox) {
+    clear(adBox);
+    adBox.hidden = !activeDirs.length && !state.isCaptain;
+    const head = el('div', 'rail-subhead');
+    head.appendChild(el('span', '', `生效中指令（${activeDirs.length}）`));
+    if (state.isCaptain) {
+      const addDirBtn = el('button', 'btn-link', '+ 下发指令');
+      addDirBtn.type = 'button';
+      addDirBtn.addEventListener('click', () => {
+        const f = byId('directive-create-form');
+        if (f) f.hidden = !f.hidden;
+      });
+      head.appendChild(addDirBtn);
+    }
+    adBox.appendChild(head);
+    if (!activeDirs.length) {
+      adBox.appendChild(el('div', 'empty', '当前无生效中指令'));
+    } else {
+      for (const d of activeDirs.slice(0, 12)) {
+        const row = el('div', 'rail-list-item');
+        const top = el('div', 'row-between');
+        top.appendChild(el('b', '', `${d.op_slug} · ${d.title}`));
+        const kindCls = d.directive_kind === 'BAN_HYPOTHESIS' ? 'c-red' : d.source === 'human_captain' ? 'c-purple' : 'c-blue';
+        top.appendChild(tagEl(`${d.directive_kind || '指令'} P${d.priority ?? 60}`, kindCls));
+        row.appendChild(top);
+        const metaBits = [d.source === 'human_captain' ? '队长' : d.approved_by ? `已批(${d.approved_by})` : 'AI'];
+        const hits = Number(d.criteria?.dedupe_hits || 0);
+        if (hits > 1) metaBits.push(`合并×${hits}`);
+        if (d.expires_at) {
+          metaBits.push(`过期 ${new Date(d.expires_at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`);
+        } else {
+          metaBits.push('持久');
+        }
+        row.appendChild(el('span', 'mono', metaBits.join(' · ')));
+        if (d.body) row.appendChild(el('span', '', d.body.slice(0, 120)));
+        if (state.isCaptain) {
+          const acts = el('div', 'toolbar-group');
+          const fulBtn = el('button', 'btn-link', '核销完成');
+          fulBtn.type = 'button';
+          const revBtn = el('button', 'btn-link c-red', '撤销');
+          revBtn.type = 'button';
+          fulBtn.addEventListener('click', async () => {
+            fulBtn.disabled = true;
+            revBtn.disabled = true;
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/fulfill`, {
+                method: 'POST',
+              });
+              showToast('指令已核销归档');
+              await loadAiRail();
+            } catch (err) {
+              showToast(err.message);
+              fulBtn.disabled = false;
+              revBtn.disabled = false;
+            }
+          });
+          revBtn.addEventListener('click', async () => {
+            fulBtn.disabled = true;
+            revBtn.disabled = true;
+            try {
+              await apiFetch(`/api/v1/commander/directives/${encodeURIComponent(d.id)}/revoke`, {
+                method: 'POST',
+              });
+              showToast('指令已撤销');
+              await loadAiRail();
+            } catch (err) {
+              showToast(err.message);
+              fulBtn.disabled = false;
+              revBtn.disabled = false;
+            }
+          });
+          acts.appendChild(fulBtn);
+          acts.appendChild(revBtn);
+          row.appendChild(acts);
+        }
+        adBox.appendChild(row);
+      }
+    }
+  }
+
+  // Supervisor anomaly tickets
+  const tkBox = byId('rail-tickets-box');
+  if (tkBox) {
+    clear(tkBox);
+    tkBox.hidden = !openTickets.length;
+    if (openTickets.length) {
+      const head = el('div', 'rail-subhead');
+      head.appendChild(el('span', '', `异常督察工单（${openTickets.length}）`));
+      tkBox.appendChild(head);
+      for (const tk of openTickets.slice(0, 8)) {
+        const row = el('div', 'rail-list-item');
+        const top = el('div', 'row-between');
+        top.appendChild(el('b', '', `${tk.op_slug || '全局'} · ${tk.trigger_kind || '异常'}`));
+        top.appendChild(tagEl(tk.status || 'open', tk.status === 'failed' ? 'c-red' : 'c-blue'));
+        row.appendChild(top);
+        if (tk.summary) row.appendChild(el('span', '', tk.summary.slice(0, 140)));
+        if (state.isCaptain) {
+          const acts = el('div', 'toolbar-group');
+          const disBtn = el('button', 'btn-link c-muted', '忽略');
+          disBtn.type = 'button';
+          if (tk.status !== 'running') {
+            const runBtn = el('button', 'btn-link', '执行诊断');
+            runBtn.type = 'button';
+            runBtn.addEventListener('click', async () => {
+              runBtn.disabled = true;
+              disBtn.disabled = true;
+              try {
+                await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(tk.id)}/run`, {
+                  method: 'POST',
+                  body: JSON.stringify({}),
+                });
+                showToast('督察诊断已完成');
+                await loadAiRail();
+              } catch (err) {
+                showToast(err.message);
+                runBtn.disabled = false;
+                disBtn.disabled = false;
+              }
+            });
+            acts.appendChild(runBtn);
+          }
+          disBtn.addEventListener('click', async () => {
+            disBtn.disabled = true;
+            try {
+              await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(tk.id)}/dismiss`, {
+                method: 'POST',
+              });
+              showToast('已忽略督察工单');
+              await loadAiRail();
+            } catch (err) {
+              showToast(err.message);
+              disBtn.disabled = false;
+            }
+          });
+          acts.appendChild(disBtn);
+          row.appendChild(acts);
+        }
+        tkBox.appendChild(row);
+      }
     }
   }
 
@@ -430,8 +718,24 @@ export async function loadAiRail() {
   } else {
     for (const p of probes.slice(0, 15)) {
       const row = el('div', 'rail-list-item');
-      row.appendChild(el('b', 'mono', `${p.op_slug || ''} · ${p.target_signature || p.probe_kind}`));
-      row.appendChild(el('span', '', p.conclusion || `得分 ${fmtNum(p.score, 1)}`));
+      const top = el('div', 'row-between');
+      top.appendChild(el('b', 'mono', `${p.op_slug || ''} · ${p.target_signature || p.probe_kind}`));
+      if (p.is_noise_only) top.appendChild(tagEl('纯噪声', 'c-muted'));
+      row.appendChild(top);
+      const rm = p.raw_metrics || {};
+      const mParts = [];
+      if (p.score !== null && p.score !== undefined) mParts.push(`分 ${fmtNum(p.score, 2)}`);
+      if (p.hv !== null && p.hv !== undefined) mParts.push(`h/v ${fmtNum(p.hv, 3)}`);
+      if (rm.paired_delta_score !== null && rm.paired_delta_score !== undefined) {
+        const s = Number(rm.paired_delta_score);
+        mParts.push(`配对Δ分 ${s >= 0 ? '+' : ''}${fmtNum(s, 2)}`);
+      }
+      if (rm.paired_delta_hv !== null && rm.paired_delta_hv !== undefined) {
+        const h = Number(rm.paired_delta_hv);
+        mParts.push(`配对Δhv ${h >= 0 ? '+' : ''}${fmtNum(h, 4)}`);
+      }
+      if (mParts.length) row.appendChild(el('span', 'mono', mParts.join(' · ')));
+      if (p.conclusion) row.appendChild(el('span', '', p.conclusion));
       pBox.appendChild(row);
     }
   }
@@ -445,14 +749,38 @@ export async function loadAiRail() {
     row.appendChild(el('span', '', state.councilData.note));
     mBox.appendChild(row);
   }
-  const dirRes = await apiGetOptional(
-    `/api/v1/commander/directives${state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}` : ''}`,
-  );
-  const dirs = Array.isArray(dirRes?.items) ? dirRes.items : [];
   const info = el('div', 'rail-list-item');
   info.appendChild(el('b', '', 'MCP 实时注入上下文'));
-  info.appendChild(el('span', '', `生效指令 ${dirs.length} 条 · 探针 ${probes.length} 条`));
+  info.appendChild(
+    el('span', '', `生效指令 ${activeDirs.length} 条 · 待审 ${pendingDirs.length} 条 · 探针 ${probes.length} 条`),
+  );
   mBox.appendChild(info);
+
+  if (state.aiOpSlug && dosRes) {
+    const dos = dosRes?.dossier || {};
+    const hmap = Array.isArray(dos.headroom_map) ? dos.headroom_map : [];
+    const hyps = Array.isArray(dos.hypotheses) ? dos.hypotheses : [];
+    if (hmap.length) {
+      const hCard = el('div', 'rail-list-item');
+      hCard.appendChild(el('b', '', `Headroom 空间图（${hmap.length}）`));
+      for (const h of hmap.slice(0, 5)) {
+        hCard.appendChild(
+          el('span', 'mono', `${h.path || h.size_band || '—'} · 空间 ${h.headroom_pts ?? '—'} pts`),
+        );
+      }
+      mBox.appendChild(hCard);
+    }
+    if (hyps.length) {
+      const yCard = el('div', 'rail-list-item');
+      yCard.appendChild(el('b', '', `假设台账（${hyps.length}）`));
+      for (const y of hyps.slice(0, 5)) {
+        yCard.appendChild(
+          el('span', '', `[${y.status || 'proposed'}] ${y.key || y.mechanism || ''}`),
+        );
+      }
+      mBox.appendChild(yCard);
+    }
+  }
 }
 
 export async function loadAiView(opts = {}) {
@@ -601,6 +929,119 @@ export function initAi() {
     openNewTaskModal({ op_slug: state.aiOpSlug || state.ops[0]?.op_slug || '' });
   });
 
+  byId('btn-ai-manual-ticket')?.addEventListener('click', async () => {
+    const btn = byId('btn-ai-manual-ticket');
+    const targetOp = state.aiOpSlug || state.ops[0]?.op_slug;
+    if (!btn || !targetOp) {
+      showToast('请先选择目标算子');
+      return;
+    }
+    const note = window.prompt(`为 ${targetOp} 发起手动 AI 督察诊断（可选补充说明）：`, '');
+    if (note === null) return;
+    btn.disabled = true;
+    try {
+      await apiFetch('/api/v1/commander/tickets/manual', {
+        method: 'POST',
+        body: JSON.stringify({ op_slug: targetOp, note: note.trim().slice(0, 400) }),
+      });
+      showToast(`已为 ${targetOp} 发起督察诊断`);
+      await loadAiRail();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  byId('btn-ai-scan-tickets')?.addEventListener('click', async () => {
+    const btn = byId('btn-ai-scan-tickets');
+    if (!btn) return;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch('/api/v1/commander/tickets/scan', { method: 'POST' });
+      showToast(`异常巡检完成，新增 ${Number(res?.count ?? 0)} 条督察工单`);
+      await loadAiRail();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  byId('btn-cancel-dir-form')?.addEventListener('click', () => {
+    const f = byId('directive-create-form');
+    if (f) f.hidden = true;
+  });
+  byId('directive-create-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = byId('directive-create-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    const opSlug = byId('dir-create-op')?.value;
+    const title = byId('dir-create-title')?.value.trim();
+    if (!opSlug || !title) return;
+    if (subBtn) subBtn.disabled = true;
+    try {
+      const prioRaw = byId('dir-create-priority')?.value;
+      const prio = prioRaw ? Math.max(1, Math.min(200, Math.round(Number(prioRaw)))) : 100;
+      await apiFetch('/api/v1/commander/directives', {
+        method: 'POST',
+        body: JSON.stringify({
+          op_slug: opSlug,
+          directive_kind: byId('dir-create-kind')?.value || 'REDIRECT',
+          title,
+          body: byId('dir-create-body')?.value.trim() || '',
+          priority: Number.isFinite(prio) ? prio : 100,
+        }),
+      });
+      form.reset();
+      form.hidden = true;
+      showToast('队长指令已下发并立即生效');
+      await loadAiRail();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
+    }
+  });
+
+  byId('btn-toggle-fact-form')?.addEventListener('click', () => {
+    const f = byId('probe-fact-form');
+    if (f) f.hidden = !f.hidden;
+  });
+  byId('btn-cancel-fact-form')?.addEventListener('click', () => {
+    const f = byId('probe-fact-form');
+    if (f) f.hidden = true;
+  });
+  byId('probe-fact-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = byId('probe-fact-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    const opSlug = byId('fact-rec-op')?.value;
+    const factText = byId('fact-rec-text')?.value.trim();
+    if (!opSlug || !factText) return;
+    if (subBtn) subBtn.disabled = true;
+    try {
+      await apiFetch('/api/v1/probes/facts', {
+        method: 'POST',
+        body: JSON.stringify({
+          op_slug: opSlug,
+          target_signature: byId('fact-rec-sig')?.value.trim() || '',
+          fact_text: factText,
+          confidence: byId('fact-rec-conf')?.value || 'high',
+          status: 'verified',
+        }),
+      });
+      form.reset();
+      form.hidden = true;
+      showToast('共享探针事实已写入');
+      await loadAiRail();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
+    }
+  });
+
   byId('btn-toggle-probe-form').addEventListener('click', () => {
     const f = byId('probe-record-form');
     f.hidden = !f.hidden;
@@ -613,7 +1054,30 @@ export function initAi() {
     const opSlug = byId('probe-rec-op').value;
     const scoreRaw = byId('probe-rec-score').value;
     const estRaw = byId('probe-rec-est').value;
+    const hvRaw = byId('probe-rec-hv')?.value;
+    const visRaw = byId('probe-rec-vis')?.value;
+    const baseScoreRaw = byId('probe-rec-base-score')?.value;
+    const baseHvRaw = byId('probe-rec-base-hv')?.value;
+    const localProxyRaw = byId('probe-rec-local-proxy')?.value;
+    const wbiRaw = byId('probe-rec-wbi')?.value;
+    const nodeIdVal = byId('probe-rec-node')?.value.trim() || null;
+    const parseOptNum = (raw, label, { nonNegative = false } = {}) => {
+      if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+      const num = Number(raw);
+      if (!Number.isFinite(num) || (nonNegative && num < 0)) {
+        throw new Error(`${label}必须是${nonNegative ? '非负' : ''}有效数字`);
+      }
+      return num;
+    };
     try {
+      const scoreVal = parseOptNum(scoreRaw, '得分');
+      const estVal = parseOptNum(estRaw, '隐藏估算');
+      const hvVal = parseOptNum(hvRaw, 'h/v');
+      const visVal = parseOptNum(visRaw, '可见分', { nonNegative: true });
+      const baseScoreVal = parseOptNum(baseScoreRaw, '同节点基线分');
+      const baseHvVal = parseOptNum(baseHvRaw, '同节点基线 h/v');
+      const localProxyVal = parseOptNum(localProxyRaw, '本地代理', { nonNegative: true });
+      const wbiVal = parseOptNum(wbiRaw, '大桶带宽比', { nonNegative: true });
       const reserved = await apiFetch('/api/v1/probes/reserve', {
         method: 'POST',
         body: JSON.stringify({
@@ -629,8 +1093,15 @@ export function initAi() {
           body: JSON.stringify({
             probe_id: pid,
             status: 'completed',
-            score: scoreRaw ? Number(scoreRaw) : null,
-            est_hid: estRaw ? Number(estRaw) : null,
+            score: scoreVal,
+            est_hid: estVal,
+            hv: hvVal,
+            vis_score: visVal,
+            baseline_score: baseScoreVal,
+            baseline_hv: baseHvVal,
+            node_id: nodeIdVal,
+            local_proxy: localProxyVal,
+            w_bi_ratio: wbiVal,
             conclusion: byId('probe-rec-conclusion').value.trim(),
           }),
         });

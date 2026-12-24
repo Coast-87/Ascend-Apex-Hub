@@ -19,7 +19,7 @@ from uuid import UUID
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -134,7 +134,8 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
                 "2. 进入 70+ 深水区或连续 2 轮 h/v 无净增时，优先启用 Stage 3.5 七招破顶：空核剥洋葱、单 .o 合并、Zero-TPipe 裸抽象、2~3 load PACK64 打包、512B L2 对齐与 910B4 半核曲线、dav_c220 指令降维、4 组深度 PMU 联查。\n"
                 "3. 严禁重复提出「踩坑墓地」或「已有探针事实」已经证伪/测过的方案；探针不设次数上限，但必须带唯一 target_signature 防重。\n"
                 "4. 必须严格输出 JSON 对象，包含字段：bottleneck(string), diagnosis(string), "
-                "new_dead_ends(string[]), directives([{kind, risk, title, body, criteria}])。\n"
+                "new_dead_ends(string[]), new_probe_facts(string[]), headroom_updates(object[]), "
+                "hypothesis_updates(object[]), directives([{kind, risk, title, body, criteria, target_path, mechanism_tags, abort_rule}])。\n"
                 "   其中 kind 仅限 REDIRECT / BAN_HYPOTHESIS / FORCE_HANDOFF / REQUEST_PROBE / ESCALATE_HUMAN；"
                 "risk 仅限 low / high（涉及改主号策略或跨题大调整标 high，常规任务卡/换班/拉黑标 low）。"
             ),
@@ -150,7 +151,8 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
             "system_prompt": (
                 "你是昇腾算子战队督察官，核心职责是防止干活 Agent 上下文过长产生幻觉或原地打转。\n"
                 "如果发现连续无提升、反复同类报错、或本地加速但线上掉分，立即下发 FORCE_HANDOFF（强制写 10 行交接单并换新会话）"
-                "或 BAN_HYPOTHESIS（拉黑死胡同）。严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, directives}。"
+                "或 BAN_HYPOTHESIS（拉黑死胡同）。严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, "
+                "new_probe_facts, headroom_updates, hypothesis_updates, directives}。"
             ),
         },
     },
@@ -1299,6 +1301,8 @@ def get_op_dossier(session: Session, space_id: UUID, op_slug: str) -> dict[str, 
         ),
         "dead_ends": list(raw_dos.get("dead_ends") or []),
         "notes": raw_dos.get("notes") or "",
+        "headroom_map": list(raw_dos.get("headroom_map") or []),
+        "hypotheses": list(raw_dos.get("hypotheses") or []),
     }
     probe_ctx = get_op_probe_context(session, space_id, op_slug)
     directives = list_directives(session, space_id, op_slug=op_slug, status="active")
@@ -1517,6 +1521,274 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
+_TECH_GENERIC_TOKENS = frozenset(
+    {
+        "mode",
+        "kernel",
+        "probe",
+        "score",
+        "shape",
+        "bench",
+        "local",
+        "online",
+        "batch",
+        "block",
+        "cache",
+        "tiling",
+        "vector",
+        "scalar",
+        "buffer",
+        "memory",
+        "launch",
+        "float",
+        "float16",
+        "float32",
+        "bfloat16",
+        "fp16",
+        "fp32",
+        "bf16",
+        "int32",
+        "int64",
+        "cann",
+        "ascend",
+        "910b",
+        "910b4",
+        "redirect",
+        "request",
+        "active",
+        "status",
+    }
+)
+
+_RESTRICTION_CUES = (
+    "暂停",
+    "禁止",
+    "不要",
+    "切勿",
+    "停止",
+    "冻结",
+    "回避",
+    "禁碰",
+    "skip",
+    "avoid",
+    "ban",
+    "freeze",
+    "pause",
+    "do not",
+    "don't",
+)
+
+MAX_ACTIVE_AI_DIRECTIVES_PER_OP = 6
+AI_ACTIVE_DIRECTIVE_TTL_HOURS = 12
+AI_PENDING_DIRECTIVE_TTL_HOURS = 24
+
+
+def _specific_ascii_tokens(text_raw: str) -> set[str]:
+    return {
+        t
+        for t in _dead_end_tokens(text_raw)
+        if t.isascii() and len(t) >= 5 and t not in _TECH_GENERIC_TOKENS
+    }
+
+
+def _text_conflicts_with_dead_end(directive_text: str, dead_end: str) -> bool:
+    """Return True when a directive targets a mechanism already recorded in dead_ends."""
+    d_clean = (directive_text or "").strip()
+    e_clean = (dead_end or "").strip()
+    if not d_clean or not e_clean:
+        return False
+    d_nk = re.sub(
+        r"[\s，。、；：！？,.;:!?\"'“”‘’()（）\[\]【】]+", "", d_clean.lower()
+    )
+    e_nk = re.sub(
+        r"[\s，。、；：！？,.;:!?\"'“”‘’()（）\[\]【】]+", "", e_clean.lower()
+    )
+    if len(d_nk) >= 12 and len(e_nk) >= 12 and (d_nk in e_nk or e_nk in d_nk):
+        return True
+    d_spec = _specific_ascii_tokens(d_clean)
+    e_spec = _specific_ascii_tokens(e_clean)
+    if d_spec & e_spec:
+        shared = d_spec & e_spec
+        if len(shared) >= 2 or any(
+            len(tok) >= 7 or "_" in tok or any(ch.isdigit() for ch in tok)
+            for tok in shared
+        ):
+            return True
+    d_toks = _dead_end_tokens(d_clean)
+    e_toks = _dead_end_tokens(e_clean)
+    if len(d_toks) >= 3 and len(e_toks) >= 3:
+        inter = len(d_toks & e_toks)
+        union = len(d_toks | e_toks)
+        if inter >= 3 and union > 0 and (inter / union) >= 0.35:
+            return True
+    return False
+
+
+def _revoke_conflicting_ai_directives(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    dead_end_text: str,
+    *,
+    actor_name: str = "系统去重",
+) -> list[str]:
+    """Auto-revoke active/pending AI REDIRECT/REQUEST_PROBE directives that contradict a dead end."""
+    clean_op = (op_slug or "").strip()
+    clean_de = (dead_end_text or "").strip()
+    if not clean_op or not clean_de:
+        return []
+    candidates = list(
+        session.scalars(
+            select(CommanderDirective)
+            .where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.op_slug == clean_op,
+                CommanderDirective.source == "ai_commander",
+                CommanderDirective.approved_by.is_(None),
+                CommanderDirective.status.in_(("active", "pending_approval")),
+                CommanderDirective.directive_kind.in_(("REDIRECT", "REQUEST_PROBE")),
+            )
+            .order_by(CommanderDirective.id.asc())
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    now = _utcnow()
+    revoked_ids: list[str] = []
+    for row in candidates:
+        wo = (row.criteria_json or {}).get("work_order")
+        wo_text = ""
+        if isinstance(wo, dict):
+            tags = " ".join(str(t) for t in (wo.get("mechanism_tags") or []))
+            wo_text = f"{wo.get('target_path') or ''} {tags}"
+        probe_text = f"{row.title or ''} {wo_text}"
+        if _text_conflicts_with_dead_end(probe_text, clean_de):
+            row.status = "revoked"
+            crit = dict(row.criteria_json or {})
+            crit["auto_revoked_reason"] = f"与踩坑墓地冲突自动撤销：{clean_de[:140]}"
+            crit["auto_revoked_by"] = actor_name[:80]
+            crit["auto_revoked_at"] = now.isoformat()
+            row.criteria_json = crit
+            row.updated_at = now
+            revoked_ids.append(str(row.id))
+    if revoked_ids:
+        session.flush()
+    return revoked_ids
+
+
+def override_conflicting_ai_directives(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    evidence_text: str,
+    probe_id: str | None = None,
+    target_signature: str = "",
+    mechanism_tags: list[str] | None = None,
+    actor_name: str = "实测证据",
+) -> list[str]:
+    """Revoke unapproved AI REDIRECT pause directives contradicted by verified positive probe evidence.
+
+    Never auto-revokes BAN_HYPOTHESIS hard bans or human-approved/human-authored directives.
+    """
+    clean_op = (op_slug or "").strip()
+    ev_parts = [
+        (target_signature or "").strip(),
+        " ".join(str(t) for t in (mechanism_tags or []) if str(t).strip()),
+        (evidence_text or "").strip(),
+    ]
+    ev_combined = " ".join(p for p in ev_parts if p)
+    if not clean_op or not ev_combined:
+        return []
+    ev_tokens = {
+        t
+        for t in _dead_end_tokens(ev_combined)
+        if t.isascii() and len(t) >= 4 and t not in _TECH_GENERIC_TOKENS
+    }
+    if not ev_tokens:
+        return []
+    candidates = list(
+        session.scalars(
+            select(CommanderDirective)
+            .where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.op_slug == clean_op,
+                CommanderDirective.source == "ai_commander",
+                CommanderDirective.approved_by.is_(None),
+                CommanderDirective.status == "active",
+                CommanderDirective.directive_kind == "REDIRECT",
+            )
+            .order_by(CommanderDirective.id.asc())
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    now = _utcnow()
+    ev_low = ev_combined.lower()
+    overridden_ids: list[str] = []
+    for row in candidates:
+        wo = (row.criteria_json or {}).get("work_order")
+        target_path = (
+            str(wo.get("target_path") or "").strip().lower()
+            if isinstance(wo, dict)
+            else ""
+        )
+        full_text = f"{row.title or ''} {row.body or ''} {target_path}"
+        low_text = full_text.lower()
+        is_restriction = any(cue in low_text for cue in _RESTRICTION_CUES)
+        if not is_restriction:
+            continue
+        dir_tokens = {
+            t
+            for t in _dead_end_tokens(full_text)
+            if t.isascii() and len(t) >= 4 and t not in _TECH_GENERIC_TOKENS
+        }
+        matched = ev_tokens & dir_tokens
+        strong_match = (
+            len(matched) >= 2
+            or any(
+                len(tok) >= 7 or "_" in tok or any(ch.isdigit() for ch in tok)
+                for tok in matched
+            )
+            or (len(target_path) >= 6 and target_path in ev_low)
+        )
+        if not strong_match:
+            continue
+        row.status = "revoked"
+        crit = dict(row.criteria_json or {})
+        crit["evidence_override"] = {
+            "probe_id": probe_id,
+            "target_signature": (target_signature or "")[:120],
+            "matched_tokens": sorted(matched)[:6],
+            "overridden_by": actor_name[:80],
+            "overridden_at": now.isoformat(),
+        }
+        crit["auto_revoked_reason"] = (
+            f"实测正向探针推翻 AI 限制（命中：{', '.join(sorted(matched)[:4]) or target_path[:30]}）"
+        )
+        row.criteria_json = crit
+        row.updated_at = now
+        overridden_ids.append(str(row.id))
+    if overridden_ids:
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=clean_op,
+            actor_name=actor_name[:80],
+            kind="commander.directive_overridden",
+            severity="info",
+            summary=(
+                f"{clean_op} 正向实测探针「{(target_signature or '')[:60]}」"
+                f"已自动解除 {len(overridden_ids)} 条冲突的 AI 限制指令"
+            ),
+            payload={
+                "probe_id": probe_id,
+                "target_signature": (target_signature or "")[:120],
+                "overridden_directive_ids": overridden_ids,
+            },
+        )
+        session.flush()
+    return overridden_ids
+
+
 def _append_dead_end(
     session: Session, space_id: UUID, op_slug: str, text_item: str
 ) -> None:
@@ -1536,6 +1808,7 @@ def _append_dead_end(
     dos["dead_ends"] = _dedupe_dead_ends(dead_ends, limit=18)
     st.dossier_json = dos
     st.updated_at = _utcnow()
+    _revoke_conflicting_ai_directives(session, space_id, op_slug, clean)
 
 
 def create_directive(
@@ -1569,6 +1842,93 @@ def create_directive(
         if priority is not None
         else (100 if source == "human_captain" else 60)
     )
+    # Maintain global lock order (OpState -> CommanderDirective) when BAN_HYPOTHESIS updates dead_ends
+    if directive_kind == "BAN_HYPOTHESIS" and status == "active":
+        session.scalar(
+            select(OpState)
+            .where(OpState.space_id == space_id, OpState.op_slug == clean_op)
+            .with_for_update()
+        )
+    if status in {"pending_approval", "active"} and source == "ai_commander":
+        existing_same_bucket = list(
+            session.scalars(
+                select(CommanderDirective)
+                .where(
+                    CommanderDirective.space_id == space_id,
+                    CommanderDirective.op_slug == clean_op,
+                    CommanderDirective.directive_kind == directive_kind,
+                    CommanderDirective.status == status,
+                    CommanderDirective.source == "ai_commander",
+                    CommanderDirective.approved_by.is_(None),
+                )
+                .order_by(CommanderDirective.id.asc())
+                .limit(30)
+                .with_for_update()
+            ).all()
+        )
+        new_norm = clean_title.casefold()
+        new_toks = _dead_end_tokens(clean_title)
+        new_ascii = {t for t in new_toks if t.isascii() and len(t) >= 4}
+        new_wo = (criteria or {}).get("work_order")
+        new_target_path = (
+            str(new_wo.get("target_path") or "").strip().casefold()
+            if isinstance(new_wo, dict)
+            else ""
+        )
+        for existing in existing_same_bucket:
+            ex_norm = (existing.title or "").strip().casefold()
+            same = ex_norm == new_norm
+            if not same and new_target_path:
+                ex_wo = (existing.criteria_json or {}).get("work_order")
+                ex_target_path = (
+                    str(ex_wo.get("target_path") or "").strip().casefold()
+                    if isinstance(ex_wo, dict)
+                    else ""
+                )
+                if ex_target_path and ex_target_path == new_target_path:
+                    same = True
+            if not same and new_toks:
+                ex_toks = _dead_end_tokens(existing.title or "")
+                union = new_toks | ex_toks
+                if union and (len(new_toks & ex_toks) / len(union)) >= 0.65:
+                    same = True
+                elif new_ascii:
+                    ex_ascii = {t for t in ex_toks if t.isascii() and len(t) >= 4}
+                    shared_ascii = new_ascii & ex_ascii
+                    if (
+                        len(shared_ascii) >= 2
+                        and union
+                        and (len(new_toks & ex_toks) / len(union)) >= 0.45
+                    ):
+                        same = True
+            if same:
+                now_ts = _utcnow()
+                existing.body = (body or existing.body or "").strip()[:3000]
+                merged_crit = dict(existing.criteria_json or {})
+                if criteria:
+                    merged_crit.update(criteria)
+                merged_crit["dedupe_hits"] = (
+                    int(merged_crit.get("dedupe_hits") or 1) + 1
+                )
+                existing.criteria_json = merged_crit
+                if existing.ticket_id is None and ticket_id is not None:
+                    existing.ticket_id = ticket_id
+                existing.priority = max(int(existing.priority or 0), prio)
+                if status == "active" and directive_kind != "BAN_HYPOTHESIS":
+                    existing.expires_at = now_ts + timedelta(
+                        hours=AI_ACTIVE_DIRECTIVE_TTL_HOURS
+                    )
+                existing.updated_at = now_ts
+                session.flush()
+                return _serialize_directive(existing)
+    now_create = _utcnow()
+    default_expiry = (
+        now_create + timedelta(hours=AI_ACTIVE_DIRECTIVE_TTL_HOURS)
+        if source == "ai_commander"
+        and status == "active"
+        and directive_kind != "BAN_HYPOTHESIS"
+        else None
+    )
     d = CommanderDirective(
         space_id=space_id,
         op_slug=clean_op,
@@ -1586,6 +1946,7 @@ def create_directive(
         approved_by=actor_name[:80]
         if status == "active" and source == "human_captain"
         else None,
+        expires_at=default_expiry,
     )
     session.add(d)
     if directive_kind == "BAN_HYPOTHESIS" and status == "active":
@@ -1596,6 +1957,46 @@ def create_directive(
             f"{clean_title}：{d.body[:140]}" if d.body else clean_title,
         )
     session.flush()
+    if (
+        source == "ai_commander"
+        and status == "active"
+        and directive_kind != "BAN_HYPOTHESIS"
+    ):
+        active_ai_rows = list(
+            session.scalars(
+                select(CommanderDirective)
+                .where(
+                    CommanderDirective.space_id == space_id,
+                    CommanderDirective.op_slug == clean_op,
+                    CommanderDirective.source == "ai_commander",
+                    CommanderDirective.approved_by.is_(None),
+                    CommanderDirective.directive_kind != "BAN_HYPOTHESIS",
+                    CommanderDirective.status == "active",
+                )
+                .order_by(CommanderDirective.id.asc())
+                .with_for_update()
+            ).all()
+        )
+        if len(active_ai_rows) > MAX_ACTIVE_AI_DIRECTIVES_PER_OP:
+            ranked = sorted(
+                active_ai_rows,
+                key=lambda r: (
+                    1 if r.id == d.id else 0,
+                    int(r.priority or 0),
+                    _as_utc(r.updated_at) or datetime.min.replace(tzinfo=UTC),
+                ),
+                reverse=True,
+            )
+            for overflow in ranked[MAX_ACTIVE_AI_DIRECTIVES_PER_OP:]:
+                overflow.status = "fulfilled"
+                crit = dict(overflow.criteria_json or {})
+                crit["auto_fulfilled_reason"] = (
+                    f"超过单题活跃 AI 工单上限（{MAX_ACTIVE_AI_DIRECTIVES_PER_OP}），已由新工单替代归档"
+                )
+                crit["auto_fulfilled_at"] = now_create.isoformat()
+                overflow.criteria_json = crit
+                overflow.updated_at = now_create
+            session.flush()
     emit_activity(
         session,
         space_id=space_id,
@@ -1628,6 +2029,21 @@ def update_directive_status(
     command_center_task_id: UUID | None = None,
     command_center_review_reason: str = "",
 ) -> dict[str, Any]:
+    act = (action or "").strip().lower()
+    # Enforce global lock order (OpState -> CommanderDirective) when approving a BAN_HYPOTHESIS
+    if act == "approve":
+        peek = session.execute(
+            select(CommanderDirective.op_slug, CommanderDirective.directive_kind).where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.id == directive_id,
+            )
+        ).first()
+        if peek is not None and peek[1] == "BAN_HYPOTHESIS" and peek[0]:
+            session.scalar(
+                select(OpState)
+                .where(OpState.space_id == space_id, OpState.op_slug == peek[0])
+                .with_for_update()
+            )
     d = session.scalar(
         select(CommanderDirective)
         .where(
@@ -1639,7 +2055,6 @@ def update_directive_status(
     )
     if d is None:
         raise ApiError(404, "DIRECTIVE_NOT_FOUND", "指挥指令不存在")
-    act = (action or "").strip().lower()
     allowed: dict[str, tuple[set[str], str]] = {
         "approve": ({"pending_approval"}, "active"),
         "reject": ({"pending_approval"}, "rejected"),
@@ -1809,33 +2224,184 @@ def auto_fulfill_directives(
     return fulfilled_ids
 
 
+def bulk_update_directives(
+    session: Session,
+    space_id: UUID,
+    *,
+    action: str,
+    op_slug: str | None = None,
+    directive_ids: list[UUID] | None = None,
+    actor_name: str = "队长",
+) -> dict[str, Any]:
+    """Batch approve/reject/revoke pending_approval directives to clear approval backlogs."""
+    act = (action or "").strip().lower()
+    if act not in {"approve", "reject", "revoke"}:
+        raise ApiError(422, "INVALID_ACTION", f"不支持的批量操作 '{action}'")
+    if act == "approve" and not directive_ids:
+        raise ApiError(
+            422,
+            "DIRECTIVE_IDS_REQUIRED",
+            "批量批准必须显式指定 directive_ids，禁止无范围全空间批量批准",
+        )
+    stmt = select(CommanderDirective).where(
+        CommanderDirective.space_id == space_id,
+        CommanderDirective.status == "pending_approval",
+    )
+    clean_op = (op_slug or "").strip()
+    if clean_op:
+        stmt = stmt.where(CommanderDirective.op_slug == clean_op)
+    if directive_ids:
+        stmt = stmt.where(CommanderDirective.id.in_(directive_ids[:200]))
+    # Maintain global lock order (OpState -> CommanderDirective) when batch-approving BAN_HYPOTHESIS
+    if act == "approve":
+        ban_ops = sorted(
+            {
+                str(op)
+                for op in session.scalars(
+                    select(CommanderDirective.op_slug).where(
+                        CommanderDirective.space_id == space_id,
+                        CommanderDirective.status == "pending_approval",
+                        CommanderDirective.directive_kind == "BAN_HYPOTHESIS",
+                        CommanderDirective.id.in_(directive_ids[:200]),
+                        *([CommanderDirective.op_slug == clean_op] if clean_op else []),
+                    )
+                ).all()
+                if op
+            }
+        )
+        if ban_ops:
+            list(
+                session.scalars(
+                    select(OpState)
+                    .where(
+                        OpState.space_id == space_id,
+                        OpState.op_slug.in_(ban_ops),
+                    )
+                    .order_by(OpState.op_slug.asc())
+                    .with_for_update()
+                ).all()
+            )
+    rows = list(
+        session.scalars(
+            stmt.order_by(CommanderDirective.id.asc()).limit(200).with_for_update()
+        ).all()
+    )
+    updated_ids: list[str] = []
+    for row in rows:
+        update_directive_status(
+            session,
+            space_id,
+            row.id,
+            action=act,
+            actor_name=actor_name,
+        )
+        updated_ids.append(str(row.id))
+    return {
+        "action": act,
+        "op_slug": clean_op or None,
+        "updated_count": len(updated_ids),
+        "directive_ids": updated_ids,
+    }
+
+
 def auto_fulfill_expired_directives(session: Session, space_id: UUID) -> int:
-    """Archive expired active directives automatically during maintenance sweeps."""
+    """Archive expired active directives and reap stale AI directives (active >12h, pending >24h)."""
     now = _utcnow()
+    active_cutoff = now - timedelta(hours=AI_ACTIVE_DIRECTIVE_TTL_HOURS)
     rows = list(
         session.scalars(
             select(CommanderDirective)
             .where(
                 CommanderDirective.space_id == space_id,
                 CommanderDirective.status == "active",
-                CommanderDirective.expires_at.is_not(None),
-                CommanderDirective.expires_at <= now,
+                or_(
+                    and_(
+                        CommanderDirective.expires_at.is_not(None),
+                        CommanderDirective.expires_at <= now,
+                    ),
+                    and_(
+                        CommanderDirective.source == "ai_commander",
+                        CommanderDirective.approved_by.is_(None),
+                        CommanderDirective.directive_kind != "BAN_HYPOTHESIS",
+                        CommanderDirective.expires_at.is_(None),
+                        CommanderDirective.updated_at <= active_cutoff,
+                    ),
+                ),
             )
+            .order_by(CommanderDirective.id.asc())
             .with_for_update()
         ).all()
     )
-    if not rows:
-        return 0
     for d in rows:
         d.status = "fulfilled"
         crit = dict(d.criteria_json or {})
-        crit["auto_fulfilled_reason"] = "已到有效期自动归档"
+        crit["auto_fulfilled_reason"] = (
+            "已到有效期自动归档"
+            if d.expires_at is not None
+            else f"AI 指令超过 {AI_ACTIVE_DIRECTIVE_TTL_HOURS} 小时未刷新自动归档"
+        )
         crit["auto_fulfilled_by"] = "系统巡检"
         crit["auto_fulfilled_at"] = now.isoformat()
         d.criteria_json = crit
         d.updated_at = now
-    session.flush()
-    return len(rows)
+
+    stale_pending = list(
+        session.scalars(
+            select(CommanderDirective)
+            .where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.status == "pending_approval",
+                CommanderDirective.source == "ai_commander",
+                CommanderDirective.created_at
+                <= now - timedelta(hours=AI_PENDING_DIRECTIVE_TTL_HOURS),
+            )
+            .order_by(CommanderDirective.id.asc())
+            .limit(100)
+            .with_for_update()
+        ).all()
+    )
+    affected_ticket_ids: set[UUID] = set()
+    for pd in stale_pending:
+        pd.status = "revoked"
+        crit = dict(pd.criteria_json or {})
+        crit["auto_revoked_reason"] = (
+            f"超过 {AI_PENDING_DIRECTIVE_TTL_HOURS} 小时未审批自动清理"
+        )
+        crit["auto_revoked_at"] = now.isoformat()
+        pd.criteria_json = crit
+        pd.updated_at = now
+        if pd.ticket_id is not None:
+            affected_ticket_ids.add(pd.ticket_id)
+
+    total = len(rows) + len(stale_pending)
+    if total:
+        session.flush()
+    # Close parent pending_approval tickets once all their pending directives are reaped
+    for tid in sorted(affected_ticket_ids, key=str):
+        still_pending = session.scalar(
+            select(CommanderDirective.id)
+            .where(
+                CommanderDirective.space_id == space_id,
+                CommanderDirective.ticket_id == tid,
+                CommanderDirective.status == "pending_approval",
+            )
+            .limit(1)
+        )
+        if still_pending is None:
+            parent_ticket = session.scalar(
+                select(SupervisorTicket)
+                .where(
+                    SupervisorTicket.space_id == space_id,
+                    SupervisorTicket.id == tid,
+                    SupervisorTicket.status == "pending_approval",
+                )
+                .with_for_update()
+            )
+            if parent_ticket is not None:
+                parent_ticket.status = "resolved"
+                parent_ticket.updated_at = now
+                session.flush()
+    return total
 
 
 def _merge_structured_memory(
@@ -2143,7 +2709,11 @@ def _hot_active_orders(
 
 
 def get_commander_block(
-    session: Session, space_id: UUID, op_slug: str
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    compact: bool = False,
 ) -> dict[str, Any]:
     """Mandatory compact block injected into Worker MCP responses."""
     dos_info = get_op_dossier(session, space_id, op_slug)
@@ -2165,16 +2735,24 @@ def get_commander_block(
         from app.platform import skill_engine
 
         kit_manifest = skill_engine.get_contest_kit_manifest()
-        compact_kit: dict[str, Any] | None = {
-            "name": kit_manifest["name"],
-            "version": kit_manifest["version"],
-            "sha256": kit_manifest["sha256"],
-            "download_path": kit_manifest["download_path"],
-            "sync_command": (
-                "python3 ~/.apex-edge/apex_edge.py sync-skill "
-                "--bundle contest-kit --if-needed"
-            ),
-        }
+        compact_kit: dict[str, Any] | None = (
+            {
+                "name": kit_manifest["name"],
+                "version": kit_manifest["version"],
+                "sha256": kit_manifest["sha256"],
+            }
+            if compact
+            else {
+                "name": kit_manifest["name"],
+                "version": kit_manifest["version"],
+                "sha256": kit_manifest["sha256"],
+                "download_path": kit_manifest["download_path"],
+                "sync_command": (
+                    "python3 ~/.apex-edge/apex_edge.py sync-skill "
+                    "--bundle contest-kit --if-needed"
+                ),
+            }
+        )
     except Exception:
         compact_kit = None
 
@@ -2211,6 +2789,62 @@ def get_commander_block(
         if isinstance(raw_dos.get("score_tracking"), dict)
         else None
     )
+
+    if compact:
+        compact_directives: list[dict[str, Any]] = []
+        for d in active[:6]:
+            wo = (
+                (d.get("criteria") or {}).get("work_order")
+                if isinstance(d.get("criteria"), dict)
+                else None
+            )
+            item: dict[str, Any] = {
+                "id": d["id"],
+                "kind": d["directive_kind"],
+                "priority": d["priority"],
+                "source": d["source"],
+                "title": d["title"],
+                "body": _compact_dead_end(str(d.get("body") or ""), max_len=200),
+            }
+            if isinstance(wo, dict):
+                item["work_order"] = {
+                    "work_order_id": wo.get("work_order_id"),
+                    "target_path": wo.get("target_path"),
+                    "verification_status": wo.get("verification_status"),
+                }
+            compact_directives.append(item)
+        compact_facts = [
+            {
+                "category": f.get("category"),
+                "target_signature": f.get("target_signature"),
+                "fact_text": _compact_dead_end(
+                    str(f.get("fact_text") or ""), max_len=160
+                ),
+                "pinned": bool(f.get("pinned")),
+            }
+            for f in (dos_info["probe_context"].get("probe_facts") or [])[:8]
+        ]
+        return {
+            "op_slug": op_slug,
+            "archetype": dos_info["archetype"],
+            "force_handoff": force_handoff,
+            "hard_constraints": _compact_dead_end(
+                str(raw_dos.get("hard_constraints") or ""), max_len=280
+            ),
+            "dead_ends": hot_dead_ends,
+            "dead_ends_total": len(list(raw_dos.get("dead_ends") or [])),
+            "headroom_map": list(raw_dos.get("headroom_map") or [])[:5],
+            "hypotheses": list(raw_dos.get("hypotheses") or [])[:6],
+            **({"score_tracking": score_tracking} if score_tracking else {}),
+            **({"infra_alerts": active_infra_alerts} if active_infra_alerts else {}),
+            "active_orders": _hot_active_orders(session, space_id, op_slug, limit=3),
+            "active_directives": compact_directives,
+            "pending_approval_count": pending_count,
+            "probe_facts": compact_facts,
+            "in_flight_probes": dos_info["probe_context"]["in_flight_probes"][:6],
+            "probe_count": dos_info["probe_context"]["probe_count"],
+            **({"contest_kit": compact_kit} if compact_kit else {}),
+        }
 
     return {
         "op_slug": op_slug,
@@ -4332,24 +4966,103 @@ def run_commander_for_ticket(
                 )
             )
         session.flush()
+    raw_headroom_updates = (
+        parsed.get("headroom_updates")
+        if isinstance(parsed.get("headroom_updates"), list)
+        else parsed.get("headroom_map")
+        if isinstance(parsed.get("headroom_map"), list)
+        else None
+    )
+    raw_hypothesis_updates = (
+        parsed.get("hypothesis_updates")
+        if isinstance(parsed.get("hypothesis_updates"), list)
+        else parsed.get("hypotheses")
+        if isinstance(parsed.get("hypotheses"), list)
+        else None
+    )
+    current_op_state_for_guard = session.scalar(
+        select(OpState).where(
+            OpState.space_id == space_id,
+            OpState.op_slug == ticket_op_slug,
+        )
+    )
+    current_dead_ends = (
+        list((current_op_state_for_guard.dossier_json or {}).get("dead_ends") or [])
+        if current_op_state_for_guard is not None
+        else []
+    )
+    skipped_conflicting_directives: list[dict[str, str]] = []
+    filtered_directive_items: list[tuple[int, dict[str, Any]]] = []
+    for idx_d, item in enumerate((parsed.get("directives") or [])[:5]):
+        if not isinstance(item, dict):
+            continue
+        raw_kind = str(item.get("kind") or "").strip().upper()
+        kind_check = "REDIRECT" if raw_kind not in VALID_DIRECTIVE_KINDS else raw_kind
+        title_check = str(
+            item.get("title") or f"{kind_check} · {ticket_op_slug}"
+        ).strip()[:160]
+        raw_tags_chk = item.get("mechanism_tags") or []
+        mech_tags_chk = [
+            str(t).strip().lower()[:40]
+            for t in (raw_tags_chk if isinstance(raw_tags_chk, list) else [])
+            if str(t).strip()
+        ][:6]
+        if kind_check in {"REDIRECT", "REQUEST_PROBE"} and current_dead_ends:
+            check_text = (
+                f"{title_check} {str(item.get('target_path') or '')} "
+                f"{' '.join(mech_tags_chk)}"
+            )
+            conflicting_de = next(
+                (
+                    de
+                    for de in current_dead_ends
+                    if _text_conflicts_with_dead_end(check_text, str(de))
+                ),
+                None,
+            )
+            if conflicting_de is not None:
+                skipped_conflicting_directives.append(
+                    {
+                        "kind": kind_check,
+                        "title": title_check,
+                        "dead_end": str(conflicting_de)[:160],
+                    }
+                )
+                continue
+        filtered_directive_items.append((idx_d, item))
+
+    if not raw_hypothesis_updates and filtered_directive_items:
+        synthesized: list[dict[str, Any]] = []
+        for _idx_h, d_item in filtered_directive_items:
+            dk = str(d_item.get("kind") or "").strip().upper()
+            if dk not in {"REDIRECT", "REQUEST_PROBE", "BAN_HYPOTHESIS"}:
+                continue
+            d_title = str(d_item.get("title") or "").strip()[:80]
+            if not d_title:
+                continue
+            synthesized.append(
+                {
+                    "key": d_title,
+                    "target_path": str(d_item.get("target_path") or "").strip()[:120],
+                    "mechanism": str(d_item.get("body") or d_title).strip()[:200],
+                    "status": "falsified" if dk == "BAN_HYPOTHESIS" else "proposed",
+                    "evidence_ref": f"ticket:{str(ticket_row.id)[:8]}",
+                }
+            )
+        if synthesized:
+            raw_hypothesis_updates = synthesized
     _merge_structured_memory(
         session,
         space_id,
         ticket_op_slug,
-        headroom_updates=parsed.get("headroom_updates")
-        if isinstance(parsed.get("headroom_updates"), list)
-        else None,
-        hypothesis_updates=parsed.get("hypothesis_updates")
-        if isinstance(parsed.get("hypothesis_updates"), list)
-        else None,
+        headroom_updates=raw_headroom_updates,
+        hypothesis_updates=raw_hypothesis_updates,
     )
 
     created_directives: list[dict[str, Any]] = []
     any_pending = False
     handoff_emitted_in_ticket = False
-    for idx_d, item in enumerate((parsed.get("directives") or [])[:5]):
-        if not isinstance(item, dict):
-            continue
+    for idx_d, item in filtered_directive_items:
         raw_kind = str(item.get("kind") or "").strip().upper()
         unknown_kind = raw_kind not in VALID_DIRECTIVE_KINDS
         kind = "REDIRECT" if unknown_kind else raw_kind
@@ -4378,8 +5091,6 @@ def run_commander_for_ticket(
                 if (risk == "low" and kind in LOW_RISK_AUTO_KINDS)
                 else "pending_approval"
             )
-        if d_status == "pending_approval":
-            any_pending = True
 
         title = str(item.get("title") or f"{kind} · {ticket_op_slug}").strip()[:160]
         body = str(item.get("body") or parsed.get("diagnosis") or "").strip()[:3000]
@@ -4395,6 +5106,8 @@ def run_commander_for_ticket(
             for t in (raw_tags if isinstance(raw_tags, list) else [])
             if str(t).strip()
         ][:6]
+        if d_status == "pending_approval":
+            any_pending = True
         criteria["work_order"] = {
             "work_order_id": f"WO-{str(ticket_row.id)[:6]}-{idx_d + 1}",
             "target_path": str(item.get("target_path") or "")[:160],
@@ -4449,6 +5162,8 @@ def run_commander_for_ticket(
     }
     if reasoning_trace:
         llm_meta["reasoning"] = reasoning_trace[:4000]
+    if skipped_conflicting_directives:
+        llm_meta["skipped_conflicting_directives"] = skipped_conflicting_directives
     ticket_row.llm_response_json = llm_meta
     ticket_row.status = "pending_approval" if any_pending else "resolved"
     ticket_row.resolution_summary = (

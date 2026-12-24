@@ -768,6 +768,26 @@ function renderDetail(item) {
     stats.appendChild(s3);
     body.appendChild(stats);
 
+    const rm = raw.raw_metrics || {};
+    const extraBits = [];
+    if (rm.vis_score !== null && rm.vis_score !== undefined) extraBits.push(`可见分 ${fmtNum(rm.vis_score, 2)}`);
+    if (rm.local_proxy !== null && rm.local_proxy !== undefined) extraBits.push(`本地代理 ${fmtNum(rm.local_proxy, 4)}`);
+    if (rm.w_bi_ratio !== null && rm.w_bi_ratio !== undefined) extraBits.push(`大桶带宽比 ${fmtNum(rm.w_bi_ratio, 3)}`);
+    if (rm.baseline_score !== null && rm.baseline_score !== undefined) extraBits.push(`基线分 ${fmtNum(rm.baseline_score, 2)}`);
+    if (rm.baseline_hv !== null && rm.baseline_hv !== undefined) extraBits.push(`基线 h/v ${fmtNum(rm.baseline_hv, 4)}`);
+    if (rm.paired_delta_score !== null && rm.paired_delta_score !== undefined) {
+      const ds = Number(rm.paired_delta_score);
+      extraBits.push(`配对Δ分 ${ds >= 0 ? '+' : ''}${fmtNum(ds, 2)}`);
+    }
+    if (rm.paired_delta_hv !== null && rm.paired_delta_hv !== undefined) {
+      const dh = Number(rm.paired_delta_hv);
+      extraBits.push(`配对Δhv ${dh >= 0 ? '+' : ''}${fmtNum(dh, 4)}`);
+    }
+    if (rm.paired_node_id) extraBits.push(`配对节点 ${rm.paired_node_id}`);
+    if (extraBits.length) {
+      body.appendChild(buildSection('去噪与配对基线遥测', extraBits.join(' · '), 'code'));
+    }
+
     body.appendChild(buildSection('目标防重签名', raw.target_signature || '—', 'code'));
     if (raw.conclusion) {
       body.appendChild(buildSection('结论摘要', raw.conclusion));
@@ -976,8 +996,20 @@ async function fetchAllPublishedKbEntries() {
 
 export async function loadKbView() {
   byId('btn-kb-scan').hidden = !state.isCaptain;
+  if (byId('btn-kb-llm-propose')) byId('btn-kb-llm-propose').hidden = !state.isCaptain;
   byId('btn-kb-evolve').hidden = !state.isCaptain;
   byId('btn-kb-rollback').hidden = !state.isCaptain;
+  const propOpSel = byId('kb-prop-op');
+  if (propOpSel) {
+    const prevOp = propOpSel.value;
+    clear(propOpSel);
+    for (const op of state.ops || []) {
+      const o = el('option', '', op.op_slug);
+      o.value = op.op_slug;
+      propOpSel.appendChild(o);
+    }
+    if (prevOp) propOpSel.value = prevOp;
+  }
 
   const [cur, skills, kbRes, probesRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
@@ -1039,6 +1071,55 @@ export function initKb() {
     renderKbList();
   });
 
+  byId('btn-kb-propose')?.addEventListener('click', () => {
+    const f = byId('kb-propose-form');
+    if (f) f.hidden = !f.hidden;
+  });
+  byId('btn-kb-prop-cancel')?.addEventListener('click', () => {
+    const f = byId('kb-propose-form');
+    if (f) f.hidden = true;
+  });
+  byId('kb-propose-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = byId('kb-propose-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    const opSlug = byId('kb-prop-op')?.value;
+    const stmt = byId('kb-prop-stmt')?.value.trim();
+    if (!opSlug || !stmt) return;
+    const tags = (byId('kb-prop-tags')?.value || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (subBtn) subBtn.disabled = true;
+    try {
+      await apiFetch('/api/v1/kb/curation-propose', {
+        method: 'POST',
+        body: JSON.stringify({
+          op_slug: opSlug,
+          category: byId('kb-prop-cat')?.value || 'optimization',
+          effect: byId('kb-prop-effect')?.value || 'improvement',
+          statement: stmt,
+          when_to_apply: byId('kb-prop-when')?.value.trim() || '',
+          when_not_to_apply: byId('kb-prop-when-not')?.value.trim() || '',
+          mechanism_tags: tags.length ? tags : null,
+        }),
+      });
+      form.reset();
+      form.hidden = true;
+      stageUserPicked = true;
+      state.kbStage = 'pending';
+      document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+        x.classList.toggle('active', x.dataset.stage === 'pending');
+      });
+      showToast('知识候选已提交至待审队列');
+      await loadKbView();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
+    }
+  });
+
   byId('btn-kb-scan').addEventListener('click', async () => {
     try {
       await apiFetch('/api/v1/kb/curation-runs', { method: 'POST', body: JSON.stringify({}) });
@@ -1046,6 +1127,34 @@ export function initKb() {
       await loadKbView();
     } catch (err) {
       showToast(err.message);
+    }
+  });
+
+  byId('btn-kb-llm-propose')?.addEventListener('click', async () => {
+    const btn = byId('btn-kb-llm-propose');
+    if (!btn) return;
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = 'AI 提炼中...';
+    try {
+      const res = await apiFetch('/api/v1/skills/llm-propose?max_rules=3', {
+        method: 'POST',
+      });
+      const cnt = Number(res?.proposed_count ?? (res?.rules || []).length ?? 0);
+      showToast(cnt > 0 ? `AI 已提炼 ${cnt} 条待审规则` : (res?.summary || '暂无可提炼的新规则'));
+      if (cnt > 0) {
+        stageUserPicked = true;
+        state.kbStage = 'pending';
+        document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+          x.classList.toggle('active', x.dataset.stage === 'pending');
+        });
+      }
+      await loadKbView();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = oldText;
     }
   });
 

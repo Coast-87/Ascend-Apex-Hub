@@ -10,6 +10,7 @@ workflow.
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -682,11 +683,131 @@ def _reconcile_one_order_task(session: Session) -> bool:
     return False
 
 
+STALE_PROBE_HANDOFF_TTL = timedelta(hours=2)
+
+
+def _reap_one_stale_active_task(session: Session) -> bool:
+    """Expire active tasks past expires_at or unclaimed awaiting_probe_executor tasks (>2h)."""
+    now = cc._now()
+    stale_probe_cutoff = now - STALE_PROBE_HANDOFF_TTL
+    stale = session.scalar(
+        select(CommandCenterTask)
+        .where(
+            CommandCenterTask.status.in_(
+                ("proposed", "queued", "acknowledged", "waiting_evidence")
+            ),
+            or_(
+                and_(
+                    CommandCenterTask.expires_at.is_not(None),
+                    CommandCenterTask.expires_at <= now,
+                ),
+                and_(
+                    CommandCenterTask.status == "waiting_evidence",
+                    CommandCenterTask.result_json["handoff"].as_string()
+                    == "awaiting_probe_executor",
+                    CommandCenterTask.updated_at <= stale_probe_cutoff,
+                ),
+            ),
+        )
+        .order_by(CommandCenterTask.updated_at.asc())
+        .with_for_update(skip_locked=True)
+        .limit(1)
+    )
+    if stale is None:
+        return False
+    reason = (
+        "探针任务超过 2 小时无人认领，已自动超时释放"
+        if (stale.result_json or {}).get("handoff") == "awaiting_probe_executor"
+        and (stale.expires_at is None or stale.expires_at > now)
+        else "任务已超过有效期，自动超时释放"
+    )
+    cc._transition_task(
+        session,
+        stale,
+        "expired",
+        actor_id="dispatcher",
+        reason=reason,
+    )
+    res_meta = dict(stale.result_json or {})
+    linked_probe_id = res_meta.get("probe_id") or (
+        res_meta.get("probe", {}).get("id")
+        if isinstance(res_meta.get("probe"), dict)
+        else None
+    )
+    if linked_probe_id:
+        try:
+            probe_row = session.scalar(
+                select(ProbeRecord)
+                .where(
+                    ProbeRecord.space_id == stale.space_id,
+                    ProbeRecord.id == UUID(str(linked_probe_id)),
+                    ProbeRecord.status == "reserved",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if probe_row is not None:
+                probe_row.status = "cancelled"
+                probe_row.conclusion = reason[:600]
+                probe_row.updated_at = now
+        except (ValueError, TypeError):
+            pass
+    linked_dir_id = res_meta.get("legacy_directive_id") or res_meta.get("directive_id")
+    if linked_dir_id:
+        try:
+            dir_row = session.scalar(
+                select(CommanderDirective)
+                .where(
+                    CommanderDirective.space_id == stale.space_id,
+                    CommanderDirective.id == UUID(str(linked_dir_id)),
+                    CommanderDirective.status == "pending_approval",
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if dir_row is not None:
+                dir_row.status = "revoked"
+                crit = dict(dir_row.criteria_json or {})
+                crit["auto_revoked_reason"] = reason[:200]
+                crit["auto_revoked_at"] = now.isoformat()
+                dir_row.criteria_json = crit
+                dir_row.updated_at = now
+                if dir_row.ticket_id is not None:
+                    session.flush()
+                    from app.platform.models import SupervisorTicket
+
+                    still_pending = session.scalar(
+                        select(CommanderDirective.id)
+                        .where(
+                            CommanderDirective.space_id == stale.space_id,
+                            CommanderDirective.ticket_id == dir_row.ticket_id,
+                            CommanderDirective.status == "pending_approval",
+                        )
+                        .limit(1)
+                    )
+                    if still_pending is None:
+                        parent_ticket = session.scalar(
+                            select(SupervisorTicket)
+                            .where(
+                                SupervisorTicket.space_id == stale.space_id,
+                                SupervisorTicket.id == dir_row.ticket_id,
+                                SupervisorTicket.status == "pending_approval",
+                            )
+                            .with_for_update(skip_locked=True)
+                        )
+                        if parent_ticket is not None:
+                            parent_ticket.status = "resolved"
+                            parent_ticket.updated_at = now
+        except (ValueError, TypeError):
+            pass
+    return True
+
+
 def dispatch_one_command_center_task(engine, *, task_id: UUID | None = None) -> bool:
     """Claim and dispatch one queued task. Return False when no task is ready."""
     with Session(engine) as session, session.begin():
         if task_id is None and (
-            _reconcile_one_probe_task(session) or _reconcile_one_order_task(session)
+            _reap_one_stale_active_task(session)
+            or _reconcile_one_probe_task(session)
+            or _reconcile_one_order_task(session)
         ):
             return True
         task = _claim_next_task(session, task_id=task_id)

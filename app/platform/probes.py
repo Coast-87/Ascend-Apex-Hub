@@ -33,6 +33,42 @@ VALID_PROBE_STATUSES = frozenset(
 VALID_FACT_CONFIDENCE = frozenset({"low", "medium", "high"})
 VALID_FACT_STATUS = frozenset({"verified", "pinned", "deprecated"})
 IN_FLIGHT_TTL_MINUTES = 45
+RESERVED_TTL_MINUTES = 15
+
+
+def _active_in_flight_clause(now: datetime):
+    """SQL predicate matching active in-flight probes (reserved<=15m unstarted, running<=45m)."""
+    reserved_cutoff = now - timedelta(minutes=RESERVED_TTL_MINUTES)
+    running_cutoff = now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    return or_(
+        and_(
+            ProbeRecord.status == "reserved",
+            ProbeRecord.run_id.is_(None),
+            ProbeRecord.created_at >= reserved_cutoff,
+        ),
+        and_(
+            ProbeRecord.status == "reserved",
+            ProbeRecord.run_id.is_not(None),
+            ProbeRecord.created_at >= running_cutoff,
+        ),
+        and_(
+            ProbeRecord.status == "running",
+            ProbeRecord.created_at >= running_cutoff,
+        ),
+    )
+
+
+def _is_in_flight_record(rec: ProbeRecord, now: datetime) -> bool:
+    if rec.status not in {"reserved", "running"} or rec.created_at is None:
+        return False
+    created = (
+        rec.created_at.astimezone(UTC)
+        if rec.created_at.tzinfo is not None
+        else rec.created_at.replace(tzinfo=UTC)
+    )
+    if rec.status == "reserved" and rec.run_id is None:
+        return created >= now - timedelta(minutes=RESERVED_TTL_MINUTES)
+    return created >= now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
 
 
 def _utcnow() -> datetime:
@@ -200,7 +236,7 @@ def query_probes(
         ).all()
     )
 
-    cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    now = _utcnow()
     stats_by_op: dict[str, dict[str, int]] = {}
     for r in records:
         st = stats_by_op.setdefault(
@@ -209,11 +245,7 @@ def query_probes(
         st["total"] += 1
         if r.status == "completed":
             st["completed"] += 1
-        elif (
-            r.status in {"reserved", "running"}
-            and r.created_at
-            and r.created_at >= cutoff
-        ):
+        elif _is_in_flight_record(r, now):
             st["in_flight"] += 1
     for f in facts:
         if f.status != "deprecated":
@@ -240,6 +272,9 @@ def reserve_probe(
     target_signature: str,
     hypothesis: str = "",
     author_name: str = "Agent",
+    agent_id: str = "",
+    probe_id: UUID | None = None,
+    claim_own_reserved: bool = False,
     force: bool = False,
     directive_id: UUID | None = None,
     mechanism_tags: list[str] | None = None,
@@ -320,7 +355,11 @@ def reserve_probe(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
         {"lock_key": f"probe:{space_id}:{clean_op}:{kind}:{environment_key}:{sig}"},
     )
-    cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    now = _utcnow()
+    cutoff = now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    reserved_cutoff = now - timedelta(minutes=RESERVED_TTL_MINUTES)
+    clean_author = (author_name or "Agent").strip()[:80]
+    clean_agent_id = (agent_id or "").strip()[:120]
     scope_conditions = (
         ProbeRecord.space_id == space_id,
         ProbeRecord.op_slug == clean_op,
@@ -328,21 +367,37 @@ def reserve_probe(
         ProbeRecord.target_signature == sig,
         _probe_environment_matches(environment_key),
     )
-    # Expire stale in-flight reservations for this signature
+    # Expire stale in-flight reservations: unstarted reserved probes expire in 15m, running in 45m
     stale_recs = list(
         session.scalars(
             select(ProbeRecord)
             .where(
                 *scope_conditions,
-                ProbeRecord.status.in_(("reserved", "running")),
-                ProbeRecord.created_at < cutoff,
+                or_(
+                    and_(
+                        ProbeRecord.status == "reserved",
+                        ProbeRecord.run_id.is_(None),
+                        ProbeRecord.created_at < reserved_cutoff,
+                    ),
+                    and_(
+                        ProbeRecord.status.in_(("reserved", "running")),
+                        ProbeRecord.created_at < cutoff,
+                    ),
+                ),
             )
             .with_for_update()
         ).all()
     )
     for sr in stale_recs:
+        was_unstarted = sr.status == "reserved" and sr.run_id is None
         sr.status = "cancelled"
-        sr.updated_at = _utcnow()
+        if not sr.conclusion:
+            sr.conclusion = (
+                f"未启动的探针预约超过 {RESERVED_TTL_MINUTES} 分钟未提交，已自动释放"
+                if was_unstarted
+                else f"探针预约超过 {IN_FLIGHT_TTL_MINUTES} 分钟未回流，已自动释放"
+            )
+        sr.updated_at = now
     if stale_recs:
         session.flush()
 
@@ -389,8 +444,46 @@ def reserve_probe(
             )
             .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(1)
+            .with_for_update()
         )
         if in_flight is not None:
+            stored_agent_id = str(
+                (in_flight.raw_metrics_json or {}).get("_author_agent_id") or ""
+            ).strip()
+            is_owner = (bool(clean_agent_id) and stored_agent_id == clean_agent_id) or (
+                not stored_agent_id
+                and bool(clean_author)
+                and (in_flight.author_name or "").strip() == clean_author
+            )
+            probe_id_matches = probe_id is None or in_flight.id == probe_id
+            own_reservation = (
+                claim_own_reserved
+                and in_flight.status == "reserved"
+                and in_flight.run_id is None
+                and is_owner
+                and probe_id_matches
+            )
+            if own_reservation:
+                in_flight.status = "running"
+                if hypothesis and not in_flight.hypothesis:
+                    in_flight.hypothesis = (hypothesis or "").strip()[:400]
+                merged_rm = dict(in_flight.raw_metrics_json or {})
+                if clean_agent_id and not stored_agent_id:
+                    merged_rm["_author_agent_id"] = clean_agent_id
+                if directive_id is not None:
+                    wo_box = dict(merged_rm.get("_work_order") or {})
+                    wo_box.setdefault("directive_id", str(directive_id))
+                    merged_rm["_work_order"] = wo_box
+                in_flight.raw_metrics_json = merged_rm
+                in_flight.updated_at = now
+                session.flush()
+                return {
+                    "action": "RESERVED",
+                    "reused": False,
+                    "claimed_existing_reservation": True,
+                    "probe": _serialize_record(in_flight),
+                    "message": "已接管本人刚预约的探针并推进至执行队列，无需重复预约。",
+                }
             return {
                 "action": "IN_FLIGHT_WAIT",
                 "reused": True,
@@ -464,10 +557,11 @@ def reserve_probe(
         probe_kind=kind,
         target_signature=sig,
         hypothesis=(hypothesis or "").strip()[:400],
-        author_name=(author_name or "Agent").strip()[:80],
+        author_name=clean_author,
         status="reserved",
         raw_metrics_json={
             **({"_work_order": wo_meta} if wo_meta else {}),
+            **({"_author_agent_id": clean_agent_id} if clean_agent_id else {}),
             **({"_scope_environment": environment_key} if environment_key else {}),
             **(
                 {"_scope_environment_payload": environment_payload}
@@ -501,6 +595,49 @@ def reserve_probe(
     }
 
 
+def _empirical_repeat_spread(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    *,
+    environment_key: str,
+    exclude_id: UUID | None = None,
+) -> float | None:
+    """Fallback empirical noise spread from repeated completed probes sharing target_signature."""
+    stmt = select(ProbeRecord).where(
+        ProbeRecord.space_id == space_id,
+        ProbeRecord.op_slug == op_slug,
+        ProbeRecord.status == "completed",
+        ProbeRecord.probe_kind != "shape_bisect",
+        ProbeRecord.score.is_not(None),
+        _probe_environment_matches(environment_key),
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(ProbeRecord.id != exclude_id)
+    rows = list(
+        session.scalars(stmt.order_by(ProbeRecord.created_at.desc()).limit(40)).all()
+    )
+    by_sig: dict[str, list[float]] = {}
+    for row in rows:
+        if row.score is None or not math.isfinite(float(row.score)):
+            continue
+        sig = (row.target_signature or "").strip()
+        if not sig:
+            continue
+        by_sig.setdefault(sig, []).append(float(row.score))
+    spreads: list[float] = []
+    for vals in by_sig.values():
+        if len(vals) >= 2:
+            sp = max(vals) - min(vals)
+            # Ignore huge deltas (>5 pts) which indicate genuine code edits under the same signature
+            if 0.0 < sp <= 5.0:
+                spreads.append(sp)
+    if not spreads:
+        return None
+    spreads.sort()
+    return spreads[len(spreads) // 2]
+
+
 def _detect_noise_only(
     session: Session,
     space_id: UUID,
@@ -510,7 +647,7 @@ def _detect_noise_only(
     environment_key: str,
     exclude_id: UUID | None = None,
 ) -> bool:
-    """Compare score delta against historical node_noise spread (excluding current record)."""
+    """Compare score delta against historical node_noise spread (with repeat-signature fallback)."""
     if score is None or not math.isfinite(float(score)):
         return False
     prev_stmt = select(ProbeRecord).where(
@@ -528,11 +665,20 @@ def _detect_noise_only(
             prev_stmt.order_by(ProbeRecord.created_at.desc()).limit(6)
         ).all()
     )
-    if len(prev) < 2:
-        return False
-    scores = [float(p.score) for p in prev if p.score is not None]
-    spread = max(scores) - min(scores)
-    if spread <= 0:
+    spread: float | None = None
+    if len(prev) >= 2:
+        scores = [float(p.score) for p in prev if p.score is not None]
+        if scores:
+            spread = max(scores) - min(scores)
+    if spread is None or spread <= 0:
+        spread = _empirical_repeat_spread(
+            session,
+            space_id,
+            op_slug,
+            environment_key=environment_key,
+            exclude_id=exclude_id,
+        )
+    if spread is None or spread <= 0:
         return False
     recent_stmt = select(ProbeRecord).where(
         ProbeRecord.space_id == space_id,
@@ -596,6 +742,14 @@ def complete_probe(
     environment: dict[str, Any] | None = None,
     run_id: UUID | None = None,
     total_attempts: int | None = None,
+    local_proxy: float | None = None,
+    w_bi_ratio: float | None = None,
+    bucket_key: str | None = None,
+    hv: float | None = None,
+    vis_score: float | None = None,
+    baseline_score: float | None = None,
+    baseline_hv: float | None = None,
+    node_id: str | None = None,
 ) -> dict[str, Any]:
     """Record probe outcome and distill permanent shared facts into probe_facts."""
     st = (status or "completed").strip()
@@ -605,9 +759,90 @@ def complete_probe(
         raise ApiError(422, "INVALID_SCORE", "score 必须是有限数值")
     if est_hid is not None and not math.isfinite(float(est_hid)):
         raise ApiError(422, "INVALID_EST_HID", "est_hid 必须是有限数值")
+    eff_hv = hv
+    if (
+        eff_hv is None
+        and isinstance(raw_metrics, dict)
+        and isinstance(raw_metrics.get("hv"), (int, float))
+        and not isinstance(raw_metrics.get("hv"), bool)
+    ):
+        eff_hv = float(raw_metrics["hv"])
+    if eff_hv is not None and not math.isfinite(float(eff_hv)):
+        raise ApiError(422, "INVALID_HV", "hv 必须是有限数值")
+    eff_vis_score = vis_score
+    if (
+        eff_vis_score is None
+        and isinstance(raw_metrics, dict)
+        and isinstance(raw_metrics.get("vis_score"), (int, float))
+        and not isinstance(raw_metrics.get("vis_score"), bool)
+    ):
+        eff_vis_score = float(raw_metrics["vis_score"])
+    if eff_vis_score is not None and not math.isfinite(float(eff_vis_score)):
+        raise ApiError(422, "INVALID_VIS_SCORE", "vis_score 必须是有限数值")
+    if baseline_score is not None and not math.isfinite(float(baseline_score)):
+        raise ApiError(422, "INVALID_BASELINE_SCORE", "baseline_score 必须是有限数值")
+    if baseline_hv is not None and not math.isfinite(float(baseline_hv)):
+        raise ApiError(422, "INVALID_BASELINE_HV", "baseline_hv 必须是有限数值")
+    clean_node_id = (node_id or "").strip()[:80] or None
+    eff_local_proxy = local_proxy
+    if (
+        eff_local_proxy is None
+        and isinstance(raw_metrics, dict)
+        and isinstance(raw_metrics.get("local_proxy"), (int, float))
+        and not isinstance(raw_metrics.get("local_proxy"), bool)
+    ):
+        eff_local_proxy = float(raw_metrics["local_proxy"])
+    if eff_local_proxy is not None and (
+        not math.isfinite(float(eff_local_proxy)) or float(eff_local_proxy) < 0.0
+    ):
+        raise ApiError(422, "INVALID_LOCAL_PROXY", "local_proxy 必须是非负有限数值")
+
+    eff_w_bi_ratio = w_bi_ratio
+    if (
+        eff_w_bi_ratio is None
+        and isinstance(raw_metrics, dict)
+        and isinstance(raw_metrics.get("w_bi_ratio"), (int, float))
+        and not isinstance(raw_metrics.get("w_bi_ratio"), bool)
+    ):
+        eff_w_bi_ratio = float(raw_metrics["w_bi_ratio"])
+    if eff_w_bi_ratio is not None and (
+        not math.isfinite(float(eff_w_bi_ratio)) or float(eff_w_bi_ratio) < 0.0
+    ):
+        raise ApiError(422, "INVALID_W_BI_RATIO", "w_bi_ratio 必须是非负有限数值")
+
+    eff_bucket_key = (
+        (bucket_key or "").strip()[:80]
+        or (
+            str(raw_metrics.get("bucket_key") or "").strip()[:80]
+            if isinstance(raw_metrics, dict)
+            else ""
+        )
+        or None
+    )
 
     rec: ProbeRecord | None = None
     environment_key = normalize_environment(environment)
+    # Enforce global lock order (OpState -> ProbeRecord) before locking ProbeRecord on completion
+    if st == "completed":
+        from app.platform.models import OpState
+
+        lock_op = (op_slug or "").strip()
+        if not lock_op and probe_id is not None:
+            lock_op = str(
+                session.scalar(
+                    select(ProbeRecord.op_slug).where(
+                        ProbeRecord.space_id == space_id,
+                        ProbeRecord.id == probe_id,
+                    )
+                )
+                or ""
+            ).strip()
+        if lock_op:
+            session.scalar(
+                select(OpState)
+                .where(OpState.space_id == space_id, OpState.op_slug == lock_op)
+                .with_for_update()
+            )
     if probe_id is not None:
         rec = session.scalar(
             select(ProbeRecord)
@@ -701,18 +936,61 @@ def complete_probe(
             )
             session.add(rec)
 
-    # Detect noise BEFORE mutating status so autoflush never compares against itself
+    # If an earlier paired_baseline already attached baseline_score/baseline_hv onto rec.raw_metrics_json,
+    # reuse them symmetrically to compute paired_delta_score / paired_delta_hv.
+    existing_rm = rec.raw_metrics_json if isinstance(rec.raw_metrics_json, dict) else {}
+    eff_baseline_score = baseline_score
+    if (
+        eff_baseline_score is None
+        and isinstance(existing_rm.get("baseline_score"), (int, float))
+        and not isinstance(existing_rm.get("baseline_score"), bool)
+        and math.isfinite(float(existing_rm["baseline_score"]))
+    ):
+        eff_baseline_score = float(existing_rm["baseline_score"])
+    eff_baseline_hv = baseline_hv
+    if (
+        eff_baseline_hv is None
+        and isinstance(existing_rm.get("baseline_hv"), (int, float))
+        and not isinstance(existing_rm.get("baseline_hv"), bool)
+        and math.isfinite(float(existing_rm["baseline_hv"]))
+    ):
+        eff_baseline_hv = float(existing_rm["baseline_hv"])
+    paired_delta_score = (
+        round(float(score) - float(eff_baseline_score), 4)
+        if score is not None and eff_baseline_score is not None
+        else None
+    )
+    paired_delta_hv = (
+        round(float(eff_hv) - float(eff_baseline_hv), 4)
+        if eff_hv is not None and eff_baseline_hv is not None
+        else None
+    )
+    # Detect noise BEFORE mutating status so autoflush never compares against itself.
+    # Same-node paired baseline gains (non-regressing, above minimum noise threshold) override cross-node heuristics.
+    paired_positive = (
+        paired_delta_score is not None
+        and paired_delta_score >= 0.1
+        and (paired_delta_hv is None or paired_delta_hv >= 0.0)
+    ) or (
+        paired_delta_hv is not None
+        and paired_delta_hv >= 0.005
+        and (paired_delta_score is None or paired_delta_score >= 0.0)
+    )
     noise_flag = (
-        _detect_noise_only(
-            session,
-            space_id,
-            rec.op_slug,
-            score,
-            environment_key=_record_environment(rec) or environment_key,
-            exclude_id=rec.id,
+        False
+        if paired_positive
+        else (
+            _detect_noise_only(
+                session,
+                space_id,
+                rec.op_slug,
+                score,
+                environment_key=_record_environment(rec) or environment_key,
+                exclude_id=rec.id,
+            )
+            if score is not None
+            else False
         )
-        if score is not None
-        else False
     )
     previous_status = rec.status
     rec.status = st
@@ -733,11 +1011,44 @@ def complete_probe(
         rec.est_hid = float(est_hid)
     if node_noise_tag is not None:
         rec.node_noise_tag = str(node_noise_tag).strip()[:32] or None
-    if raw_metrics is not None or (environment_key and not _record_environment(rec)):
+    if (
+        raw_metrics is not None
+        or eff_local_proxy is not None
+        or eff_w_bi_ratio is not None
+        or eff_bucket_key is not None
+        or eff_hv is not None
+        or eff_vis_score is not None
+        or eff_baseline_score is not None
+        or eff_baseline_hv is not None
+        or paired_delta_score is not None
+        or paired_delta_hv is not None
+        or clean_node_id is not None
+        or (environment_key and not _record_environment(rec))
+    ):
         merged = dict(rec.raw_metrics_json or {})
         for mk, mv in (raw_metrics or {}).items():
             if not str(mk).startswith("_"):
                 merged[mk] = mv
+        if eff_local_proxy is not None:
+            merged["local_proxy"] = float(eff_local_proxy)
+        if eff_w_bi_ratio is not None:
+            merged["w_bi_ratio"] = float(eff_w_bi_ratio)
+        if eff_bucket_key is not None:
+            merged["bucket_key"] = eff_bucket_key
+        if eff_hv is not None:
+            merged["hv"] = float(eff_hv)
+        if eff_vis_score is not None:
+            merged["vis_score"] = round(float(eff_vis_score), 4)
+        if baseline_score is not None:
+            merged["baseline_score"] = float(baseline_score)
+        if baseline_hv is not None:
+            merged["baseline_hv"] = float(baseline_hv)
+        if paired_delta_score is not None:
+            merged["paired_delta_score"] = paired_delta_score
+        if paired_delta_hv is not None:
+            merged["paired_delta_hv"] = paired_delta_hv
+        if clean_node_id is not None:
+            merged["paired_node_id"] = clean_node_id
         if environment_key and not _record_environment(rec):
             merged["_scope_environment"] = environment_key
             merged["_scope_environment_payload"] = _clean_environment(environment)
@@ -951,6 +1262,50 @@ def complete_probe(
                 prof["profile_version"] = int(prof.get("profile_version") or 1) + 1
                 op_cfg.bench_profile_json = prof
             session.flush()
+    telemetry_updates: dict[str, Any] = {}
+    if st == "completed" and not rec.is_noise_only:
+        telemetry_updates = _sync_probe_correlation_and_bucket_sealing(
+            session,
+            space_id,
+            rec,
+            local_proxy=eff_local_proxy,
+            w_bi_ratio=eff_w_bi_ratio,
+            bucket_key=eff_bucket_key,
+            hv=eff_hv,
+            vis_score=eff_vis_score,
+            actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
+        )
+        # Quantitative positive empirical evidence automatically overrides conflicting unapproved AI pause directives
+        is_online_regression = (
+            paired_delta_score is not None and paired_delta_score < 0.0
+        ) or (paired_delta_hv is not None and paired_delta_hv < 0.0)
+        has_positive_evidence = paired_positive or (
+            eff_local_proxy is not None
+            and float(eff_local_proxy) >= 1.05
+            and not is_online_regression
+        )
+        if has_positive_evidence:
+            from app.platform import commander as commander_svc
+
+            wo_tags = (
+                (rec.raw_metrics_json or {})
+                .get("_work_order", {})
+                .get("mechanism_tags")
+                if isinstance((rec.raw_metrics_json or {}).get("_work_order"), dict)
+                else None
+            )
+            overridden = commander_svc.override_conflicting_ai_directives(
+                session,
+                space_id,
+                rec.op_slug,
+                evidence_text=f"{rec.hypothesis or ''} {rec.conclusion or ''}",
+                probe_id=str(rec.id),
+                target_signature=rec.target_signature,
+                mechanism_tags=wo_tags if isinstance(wo_tags, list) else None,
+                actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
+            )
+            if overridden:
+                telemetry_updates["overridden_directives"] = overridden
     if st in {"completed", "failed", "cancelled"}:
         _close_command_center_probe_tasks(
             session,
@@ -962,25 +1317,344 @@ def complete_probe(
         "probe": _serialize_record(rec),
         "facts": [_serialize_fact(f) for f in created_facts],
         "auto_fulfilled_directives": auto_fulfilled,
+        **telemetry_updates,
     }
 
 
+def _event_ts_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.min.replace(tzinfo=UTC)
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def collect_correlation_series(
+    session: Session, space_id: UUID, op_slug: str
+) -> tuple[list[tuple[float, float]], list[bool]]:
+    """Collect deduplicated, chronologically ordered correlation samples from Runs & Probes."""
+    from app.platform.brain_tools import is_xray_probe
+    from app.platform.models import ExperimentRun
+
+    recent_runs = list(
+        session.scalars(
+            select(ExperimentRun)
+            .where(
+                ExperimentRun.space_id == space_id,
+                ExperimentRun.op_slug == op_slug,
+            )
+            .order_by(ExperimentRun.created_at.desc())
+            .limit(30)
+        ).all()
+    )
+    seen_run_ids = {r.id for r in recent_runs}
+
+    recent_probes = list(
+        session.scalars(
+            select(ProbeRecord)
+            .where(
+                ProbeRecord.space_id == space_id,
+                ProbeRecord.op_slug == op_slug,
+                ProbeRecord.status == "completed",
+                ProbeRecord.is_noise_only.is_(False),
+            )
+            .order_by(ProbeRecord.created_at.desc())
+            .limit(30)
+        ).all()
+    )
+
+    timeline: list[tuple[datetime, str, tuple[float, float] | None, bool | None]] = []
+    for r in recent_runs:
+        ts = _event_ts_utc(r.created_at)
+        online_y = r.est_hid if r.est_hid is not None else r.probe_median_score
+        pair = (
+            (float(r.local_proxy), float(online_y))
+            if (
+                r.local_proxy is not None
+                and online_y is not None
+                and math.isfinite(float(r.local_proxy))
+                and math.isfinite(float(online_y))
+            )
+            else None
+        )
+        ce_flag: bool | None = (
+            bool(r.is_counterexample)
+            if (
+                r.probe_median_score is not None
+                or r.est_hid is not None
+                or r.is_counterexample
+            )
+            else None
+        )
+        if pair is not None or ce_flag is not None:
+            timeline.append((ts, f"run:{r.id}", pair, ce_flag))
+
+    for pr in recent_probes:
+        if pr.run_id is not None and pr.run_id in seen_run_ids:
+            continue
+        if is_xray_probe(pr.probe_kind, pr.target_signature):
+            continue
+        rm = pr.raw_metrics_json if isinstance(pr.raw_metrics_json, dict) else {}
+        lp = rm.get("local_proxy")
+        oy = pr.est_hid if pr.est_hid is not None else pr.score
+        if (
+            isinstance(lp, (int, float))
+            and not isinstance(lp, bool)
+            and math.isfinite(float(lp))
+            and oy is not None
+            and math.isfinite(float(oy))
+        ):
+            ts = _event_ts_utc(pr.reported_at or pr.created_at)
+            timeline.append(
+                (
+                    ts,
+                    f"probe:{pr.id}",
+                    (float(lp), float(oy)),
+                    bool(rm.get("is_counterexample", False)),
+                )
+            )
+
+    timeline.sort(key=lambda item: (item[0], item[1]))
+    paired_points: list[tuple[float, float]] = []
+    ce_flags: list[bool] = []
+    for _, _, pair, ce_flag in timeline:
+        if pair is not None:
+            paired_points.append(pair)
+        if ce_flag is not None:
+            ce_flags.append(ce_flag)
+    return paired_points, ce_flags
+
+
+def _sync_probe_correlation_and_bucket_sealing(
+    session: Session,
+    space_id: UUID,
+    rec: ProbeRecord,
+    *,
+    local_proxy: float | None,
+    w_bi_ratio: float | None,
+    bucket_key: str | None,
+    hv: float | None = None,
+    vis_score: float | None = None,
+    actor_name: str,
+) -> dict[str, Any]:
+    """Feed completed non-X-Ray probe telemetry into OpState anchors, correlation & LARGE bucket sealing."""
+    from app.platform.brain_tools import is_xray_probe
+    from app.platform.correlation import (
+        assess_correlation,
+        build_calibration_task,
+        detect_counterexample,
+    )
+    from app.platform.models import OpBucket, OpConfig, OpState
+    from app.platform.ranking import should_seal_large_bucket
+
+    if is_xray_probe(rec.probe_kind, rec.target_signature):
+        return {}
+    if (
+        local_proxy is None
+        and w_bi_ratio is None
+        and hv is None
+        and vis_score is None
+        and rec.est_hid is None
+    ):
+        return {}
+
+    out: dict[str, Any] = {}
+    now = _utcnow()
+    op_state = session.scalar(
+        select(OpState)
+        .where(OpState.space_id == space_id, OpState.op_slug == rec.op_slug)
+        .with_for_update()
+    )
+    op_cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == rec.op_slug
+        )
+    )
+    if op_state is None:
+        return {}
+
+    # Save previous est_hid BEFORE backfilling so first est_hid probe never compares against itself
+    prev_est_hid_before_backfill = op_state.est_hid
+    # Backfill baseline anchors on OpState when previously unset (prevents perpetual 0.0 / null overview)
+    anchor_updated = False
+    if (
+        vis_score is not None
+        and math.isfinite(float(vis_score))
+        and float(vis_score) > 0.0
+    ):
+        if op_state.vis_mean is None or rec.probe_kind == "node_noise":
+            op_state.vis_mean = round(float(vis_score), 4)
+            anchor_updated = True
+    if rec.est_hid is not None and math.isfinite(float(rec.est_hid)):
+        if op_state.est_hid is None:
+            op_state.est_hid = round(float(rec.est_hid), 4)
+            anchor_updated = True
+    if hv is not None and math.isfinite(float(hv)) and float(hv) > 0.0:
+        if float(op_state.main_best_hv or 0.0) <= 0.0:
+            op_state.main_best_hv = round(float(hv), 4)
+            anchor_updated = True
+    if anchor_updated:
+        op_state.updated_at = now
+        out["anchors_backfilled"] = {
+            "main_best_hv": op_state.main_best_hv,
+            "vis_mean": op_state.vis_mean,
+            "est_hid": op_state.est_hid,
+        }
+
+    if w_bi_ratio is not None and w_bi_ratio > 0.0:
+        bucket_stmt = select(OpBucket).where(
+            OpBucket.space_id == space_id, OpBucket.op_slug == rec.op_slug
+        )
+        if bucket_key:
+            bucket = session.scalar(
+                bucket_stmt.where(OpBucket.bucket_key == bucket_key).with_for_update()
+            )
+        else:
+            bucket = session.scalar(
+                bucket_stmt.where(OpBucket.size_band == "LARGE")
+                .order_by(OpBucket.bucket_key.asc())
+                .limit(1)
+                .with_for_update()
+            )
+        if bucket is not None:
+            bucket.last_w_bi_ratio = float(w_bi_ratio)
+            bucket.updated_at = now
+            threshold = (
+                float(op_cfg.large_shape_threshold_ratio)
+                if op_cfg is not None and op_cfg.large_shape_threshold_ratio is not None
+                else 0.95
+            )
+            if bucket.status == "OPEN" and should_seal_large_bucket(
+                bucket.size_band, float(w_bi_ratio), threshold=threshold
+            ):
+                bucket.status = "SUFFICIENT"
+                out["bucket_sealed"] = bucket.bucket_key
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=rec.op_slug,
+                    actor_name=actor_name,
+                    kind="bucket.sealed",
+                    severity="info",
+                    summary=(
+                        f"{rec.op_slug} / {bucket.bucket_key} 大张量带宽比 "
+                        f"{float(w_bi_ratio):.3f} ≥ {threshold:.2f}，已自动封口（SUFFICIENT）"
+                    ),
+                    payload={
+                        "bucket_key": bucket.bucket_key,
+                        "w_bi_ratio": float(w_bi_ratio),
+                        "probe_id": str(rec.id),
+                    },
+                )
+
+    online_now = rec.est_hid if rec.est_hid is not None else rec.score
+    if local_proxy is not None and online_now is not None:
+        # Compare apples-to-apples: est_hid vs previous op_state.est_hid, or public score vs main_best_score
+        if rec.est_hid is not None:
+            prev_ref = prev_est_hid_before_backfill
+            new_ref = rec.est_hid
+        else:
+            prev_ref = (
+                op_state.main_best_score
+                if (
+                    op_state.main_best_score is not None
+                    and op_state.main_best_score > 0.0
+                )
+                else None
+            )
+            new_ref = rec.score
+        is_ce = detect_counterexample(
+            float(local_proxy),
+            None,
+            None,
+            prev_ref,
+            new_ref,
+        )
+        merged_metrics = dict(rec.raw_metrics_json or {})
+        merged_metrics["is_counterexample"] = bool(is_ce)
+        rec.raw_metrics_json = merged_metrics
+        session.flush()
+
+        paired_points, ce_flags = collect_correlation_series(
+            session, space_id, rec.op_slug
+        )
+        assessment = assess_correlation(paired_points, ce_flags)
+        op_state.corr_rho = assessment.rho
+        op_state.corr_tau = assessment.tau
+        op_state.counterexample_streak = assessment.consecutive_counterexamples
+        op_state.last_new_signal_at = now
+        op_state.updated_at = now
+        out["correlation"] = {
+            "status": assessment.status,
+            "rho": assessment.rho,
+            "tau": assessment.tau,
+            "sample_count": assessment.sample_count,
+            "needs_calibration": assessment.needs_calibration,
+        }
+        if assessment.needs_calibration:
+            op_state.bench_mode = "CALIBRATE_BENCH"
+            op_state.calibration_task_json = build_calibration_task(
+                rec.op_slug,
+                [
+                    {
+                        "probe_id": str(rec.id),
+                        "local_proxy": float(local_proxy),
+                        "score": rec.score,
+                        "est_hid": rec.est_hid,
+                        "target_signature": rec.target_signature,
+                    }
+                ],
+                assessment.rho,
+                assessment.tau,
+            )
+            emit_activity(
+                session,
+                space_id=space_id,
+                op_slug=rec.op_slug,
+                actor_name=actor_name,
+                kind="bench.calibration_required",
+                severity="warn",
+                summary=f"{rec.op_slug} 探针相关性触发 CALIBRATE_BENCH：{assessment.reason[:200]}",
+                payload={
+                    "probe_id": str(rec.id),
+                    "rho": assessment.rho,
+                    "tau": assessment.tau,
+                },
+            )
+    session.flush()
+    return out
+
+
 def reap_expired_probes(session: Session, space_id: UUID) -> int:
-    """Expire stale reserved/running probe records older than 45 minutes so UI & dedup stay clean."""
+    """Expire stale reserved (>15m unstarted) and running (>45m) probe records so UI & dedup stay clean."""
     now = _utcnow()
     stale = list(
         session.scalars(
             select(ProbeRecord).where(
                 ProbeRecord.space_id == space_id,
-                ProbeRecord.status.in_(("reserved", "running")),
-                ProbeRecord.created_at < now - timedelta(minutes=45),
+                or_(
+                    and_(
+                        ProbeRecord.status == "reserved",
+                        ProbeRecord.run_id.is_(None),
+                        ProbeRecord.created_at
+                        < now - timedelta(minutes=RESERVED_TTL_MINUTES),
+                    ),
+                    and_(
+                        ProbeRecord.status.in_(("reserved", "running")),
+                        ProbeRecord.created_at
+                        < now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES),
+                    ),
+                ),
             )
         ).all()
     )
     for rec in stale:
+        was_unstarted = rec.status == "reserved" and rec.run_id is None
         rec.status = "cancelled"
         if not rec.conclusion:
-            rec.conclusion = "探针预约超过 45 分钟未回流，已自动回收释放"
+            rec.conclusion = (
+                f"未启动的探针预约超过 {RESERVED_TTL_MINUTES} 分钟未提交，已自动回收释放"
+                if was_unstarted
+                else f"探针预约超过 {IN_FLIGHT_TTL_MINUTES} 分钟未回流，已自动回收释放"
+            )
         rec.updated_at = now
     if stale:
         session.flush()
@@ -1295,15 +1969,14 @@ def get_op_probe_context(
             .limit(max_facts)
         ).all()
     )
-    cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    now_ctx = _utcnow()
     active_records = list(
         session.scalars(
             select(ProbeRecord)
             .where(
                 ProbeRecord.space_id == space_id,
                 ProbeRecord.op_slug == op_slug,
-                ProbeRecord.status.in_(("reserved", "running")),
-                ProbeRecord.created_at >= cutoff,
+                _active_in_flight_clause(now_ctx),
             )
             .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(10)

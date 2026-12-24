@@ -1516,6 +1516,153 @@ def _format_patch_output(tool: str, root: Path, out: str, err: str) -> str:
     return f"{tool}@{root.name}: {detail or 'no output'}"
 
 
+_GIT_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3}|[abfnrtv\\\"])")
+_GIT_SIMPLE_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _unescape_git_c_path(quoted: str) -> str:
+    """Decode git C-style quoted path (octal UTF-8 escapes) into a clean UTF-8 path."""
+    raw = quoted.strip()
+    if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
+        inner = raw[1:-1]
+    else:
+        return raw
+    buf = bytearray()
+    pos = 0
+    for m in _GIT_OCTAL_ESCAPE_RE.finditer(inner):
+        if m.start() > pos:
+            buf.extend(inner[pos : m.start()].encode("utf-8"))
+        tok = m.group(1)
+        if tok in _GIT_SIMPLE_ESCAPES:
+            buf.extend(_GIT_SIMPLE_ESCAPES[tok])
+        else:
+            buf.append(int(tok, 8))
+        pos = m.end()
+    if pos < len(inner):
+        buf.extend(inner[pos:].encode("utf-8"))
+    return buf.decode("utf-8", errors="replace")
+
+
+def _validate_decoded_patch_path(path: str, *, allow_dev_null: bool = False) -> str:
+    """Reject control characters, absolute paths, and '..' traversal segments in diff headers."""
+    if allow_dev_null and path == "/dev/null":
+        return path
+    if any(ch in path for ch in ("\x00", "\r", "\n")):
+        raise EdgeError(
+            "INVALID_PATCH_PATH",
+            f"Patch header contains forbidden control characters: {path!r}",
+        )
+    stripped = path
+    if stripped.startswith(("a/", "b/")):
+        stripped = stripped[2:]
+    if stripped.startswith(("/", "\\")):
+        raise EdgeError(
+            "INVALID_PATCH_PATH",
+            f"Patch header contains forbidden absolute path: {path!r}",
+        )
+    parts = stripped.replace("\\", "/").split("/")
+    if any(p == ".." for p in parts):
+        raise EdgeError(
+            "INVALID_PATCH_PATH",
+            f"Patch header contains forbidden path traversal: {path!r}",
+        )
+    return path
+
+
+_HUNK_COUNT_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _normalize_unified_diff(ptext: str) -> str:
+    """Normalize CRLF line endings, unquote git octal UTF-8 paths, and reject unsafe header paths."""
+    normalized = ptext.replace("\r\n", "\n").replace("\r", "\n")
+    out_lines: list[str] = []
+    old_rem = 0
+    new_rem = 0
+    for line in normalized.split("\n"):
+        if old_rem > 0 or new_rem > 0:
+            if line.startswith("\\"):
+                out_lines.append(line)
+                continue
+            prefix_ch = line[:1]
+            if prefix_ch == " " or line == "":
+                old_rem = max(0, old_rem - 1)
+                new_rem = max(0, new_rem - 1)
+                out_lines.append(line)
+                continue
+            if prefix_ch == "-":
+                old_rem = max(0, old_rem - 1)
+                out_lines.append(line)
+                continue
+            if prefix_ch == "+":
+                new_rem = max(0, new_rem - 1)
+                out_lines.append(line)
+                continue
+            # Unexpected non-hunk line ends the current hunk cleanly
+            old_rem = 0
+            new_rem = 0
+
+        hunk_m = _HUNK_COUNT_RE.match(line)
+        if hunk_m:
+            old_rem = int(hunk_m.group(1)) if hunk_m.group(1) is not None else 1
+            new_rem = int(hunk_m.group(2)) if hunk_m.group(2) is not None else 1
+            out_lines.append(line)
+            continue
+
+        if line.startswith(("--- ", "+++ ")):
+            prefix = line[:4]
+            rest = line[4:]
+            path_part, sep, suffix = rest.partition("\t")
+            p_strip = path_part.strip()
+            if len(p_strip) >= 2 and p_strip[0] == '"' and p_strip[-1] == '"':
+                decoded = _validate_decoded_patch_path(
+                    _unescape_git_c_path(p_strip), allow_dev_null=True
+                )
+                safe_path = (
+                    f'"{decoded}"' if any(c.isspace() for c in decoded) else decoded
+                )
+                line = f"{prefix}{safe_path}{sep}{suffix}"
+            elif p_strip:
+                _validate_decoded_patch_path(p_strip, allow_dev_null=True)
+        elif line.startswith("diff --git "):
+            body = line[len("diff --git ") :]
+            tokens = re.findall(r'"(?:\\.|[^"\\])*"|\S+', body)
+            if len(tokens) == 2:
+                decoded_pair = []
+                for tok in tokens:
+                    if tok.startswith('"') and tok.endswith('"'):
+                        dec = _validate_decoded_patch_path(_unescape_git_c_path(tok))
+                        decoded_pair.append(
+                            f'"{dec}"' if any(c.isspace() for c in dec) else dec
+                        )
+                    else:
+                        _validate_decoded_patch_path(tok)
+                        decoded_pair.append(tok)
+                line = f"diff --git {decoded_pair[0]} {decoded_pair[1]}"
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            kw, _, val = line.partition(" ")
+            kw2, _, path_val = val.partition(" ")
+            if path_val.startswith('"') and path_val.endswith('"'):
+                dec = _validate_decoded_patch_path(_unescape_git_c_path(path_val))
+                line = f"{kw} {kw2} {dec}"
+            elif path_val.strip():
+                _validate_decoded_patch_path(path_val.strip())
+        out_lines.append(line)
+    result = "\n".join(out_lines)
+    if result and not result.endswith("\n"):
+        result += "\n"
+    return result
+
+
 def _apply_patch_chain(
     target_dir: Path,
     patch_chain: list[str] | None,
@@ -1539,7 +1686,34 @@ def _apply_patch_chain(
     patch_bin = shutil.which("patch")
     env = _sanitized_subproc_env()
 
-    for idx, ptext in enumerate(patches, start=1):
+    git_strategies: list[tuple[str, list[str]]] = [
+        ("git-apply", ["-c", "core.quotepath=false", "apply", "--whitespace=nowarn"]),
+        (
+            "git-apply-recount",
+            ["-c", "core.quotepath=false", "apply", "--whitespace=nowarn", "--recount"],
+        ),
+        (
+            "git-apply-recount-ws",
+            [
+                "-c",
+                "core.quotepath=false",
+                "apply",
+                "--whitespace=nowarn",
+                "--recount",
+                "--ignore-whitespace",
+            ],
+        ),
+    ]
+    patch_strategies: list[tuple[str, list[str]]] = [
+        ("patch", ["-p1", "--batch", "--forward"]),
+        (
+            "patch-fuzz1",
+            ["-p1", "--batch", "--forward", "--fuzz=1", "--ignore-whitespace"],
+        ),
+    ]
+
+    for idx, raw_ptext in enumerate(patches, start=1):
+        ptext = _normalize_unified_diff(raw_ptext)
         tmp_patch = target_dir / f".apex_apply_{idx}.patch"
         tmp_patch.write_text(ptext, encoding="utf-8")
         applied = False
@@ -1549,54 +1723,55 @@ def _apply_patch_chain(
                 attempts.append("neither git nor patch binary found in PATH")
             for root in roots_to_try:
                 if git_bin:
-                    rc, out, err, _ = _run_cmd_with_capture(
-                        [git_bin, "apply", "--whitespace=nowarn", str(tmp_patch)],
-                        cwd=root,
-                        env=env,
-                        timeout=30.0,
-                    )
-                    if rc == 0:
-                        applied = True
-                        break
-                    attempts.append(_format_patch_output("git-apply", root, out, err))
-                if patch_bin:
-                    # Dry-run first so a failed root cannot leave half-applied files behind.
-                    dry_rc, dry_out, dry_err, _ = _run_cmd_with_capture(
-                        [
-                            patch_bin,
-                            "--dry-run",
-                            "-p1",
-                            "--batch",
-                            "--forward",
-                            "-i",
-                            str(tmp_patch),
-                        ],
-                        cwd=root,
-                        env=env,
-                        timeout=30.0,
-                    )
-                    if dry_rc != 0:
-                        attempts.append(
-                            _format_patch_output("patch", root, dry_out, dry_err)
+                    for label, args in git_strategies:
+                        chk_rc, chk_out, chk_err, _ = _run_cmd_with_capture(
+                            [git_bin, *args, "--check", str(tmp_patch)],
+                            cwd=root,
+                            env=env,
+                            timeout=30.0,
                         )
-                        continue
-                    rc, out, err, _ = _run_cmd_with_capture(
-                        [
-                            patch_bin,
-                            "-p1",
-                            "--batch",
-                            "--forward",
-                            "-i",
-                            str(tmp_patch),
-                        ],
-                        cwd=root,
-                        env=env,
-                        timeout=30.0,
-                    )
-                    if rc == 0:
-                        applied = True
+                        if chk_rc != 0:
+                            attempts.append(
+                                _format_patch_output(label, root, chk_out, chk_err)
+                            )
+                            continue
+                        rc, out, err, _ = _run_cmd_with_capture(
+                            [git_bin, *args, str(tmp_patch)],
+                            cwd=root,
+                            env=env,
+                            timeout=30.0,
+                        )
+                        if rc == 0:
+                            applied = True
+                            break
+                        attempts.append(_format_patch_output(label, root, out, err))
+                    if applied:
                         break
-                    attempts.append(_format_patch_output("patch", root, out, err))
+                if patch_bin:
+                    for label, args in patch_strategies:
+                        dry_rc, dry_out, dry_err, _ = _run_cmd_with_capture(
+                            [patch_bin, "--dry-run", *args, "-i", str(tmp_patch)],
+                            cwd=root,
+                            env=env,
+                            timeout=30.0,
+                        )
+                        if dry_rc != 0:
+                            attempts.append(
+                                _format_patch_output(label, root, dry_out, dry_err)
+                            )
+                            continue
+                        rc, out, err, _ = _run_cmd_with_capture(
+                            [patch_bin, *args, "-i", str(tmp_patch)],
+                            cwd=root,
+                            env=env,
+                            timeout=30.0,
+                        )
+                        if rc == 0:
+                            applied = True
+                            break
+                        attempts.append(_format_patch_output(label, root, out, err))
+                    if applied:
+                        break
         finally:
             tmp_patch.unlink(missing_ok=True)
         if not applied:
@@ -3217,6 +3392,20 @@ def run_edge_loop(args: argparse.Namespace) -> int:
 
     want_npu = args.role in {"npu", "both"}
     want_submitter = args.role in {"submitter", "both"}
+    probe_adapters_path = getattr(args, "probe_adapters", None) or ""
+    want_probe = args.role == "probe" or bool(str(probe_adapters_path).strip())
+    probe_adapters: dict[tuple[str, str], list[str]] = {}
+    if want_probe:
+        if not str(probe_adapters_path).strip():
+            raise EdgeError(
+                "MISSING_PROBE_ADAPTERS",
+                "--role probe requires --probe-adapters <adapters.json>",
+            )
+        from clients.apex_probe_runner import read_adapters as _read_probe_adapters
+
+        probe_adapters = _read_probe_adapters(
+            Path(str(probe_adapters_path)).expanduser().resolve()
+        )
     want_skill_sync = (not getattr(args, "no_auto_skill_sync", False)) or (
         args.role == "skill-sync"
     )
@@ -3512,6 +3701,31 @@ def run_edge_loop(args: argparse.Namespace) -> int:
                             file=sys.stderr,
                             flush=True,
                         )
+
+        if want_probe and probe_adapters:
+            try:
+                from clients.apex_probe_runner import run_one as _run_one_probe
+
+                probe_timeout = max(
+                    10.0,
+                    min(float(getattr(args, "probe_timeout", 600.0) or 600.0), 1200.0),
+                )
+                if _run_one_probe(client, probe_adapters, timeout=probe_timeout):
+                    did_work = True
+            except EdgeError as exc:
+                if exc.status_code in {401, 403}:
+                    raise
+                print(
+                    f"[warn] probe runner cycle failed: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                print(
+                    f"[warn] probe runner payload/adapter error: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         if want_submitter:
             if not submitter_id:
@@ -4141,9 +4355,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument(
         "--role",
-        choices=["npu", "submitter", "both", "skill-sync", "coder"],
+        choices=["npu", "submitter", "both", "skill-sync", "coder", "probe"],
         required=True,
-        help="Worker role to execute ('skill-sync' runs lightweight contest-kit sync; 'coder' runs L3 autonomous single-variable loop).",
+        help="Worker role to execute ('skill-sync' syncs contest-kit; 'coder' runs L3 autonomous loop; 'probe' executes Command Center probe-work).",
+    )
+    p_run.add_argument(
+        "--probe-adapters",
+        default=None,
+        help="JSON adapter config path for --role probe (or piggybacked onto npu/submitter/both).",
+    )
+    p_run.add_argument(
+        "--probe-timeout",
+        type=int,
+        default=600,
+        help="Per-probe adapter timeout in seconds (10-1200, default 600).",
     )
     p_run.add_argument(
         "--agent-cmd",

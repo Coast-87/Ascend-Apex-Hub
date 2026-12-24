@@ -18,6 +18,7 @@ import { openOnboardModal } from './modals.js';
 let editingProviderId = null;
 let editingProfileId = null;
 let editingProfileRaw = null;
+let editingTemplateId = null;
 
 function syncPolicyOpSelect() {
   const sel = byId('policy-op-select');
@@ -45,8 +46,17 @@ function fillPolicyForm() {
   byId('policy-min-gain').value = op.min_gain ?? 0.8;
   byId('policy-daily-reserve').value = op.daily_reserve_count ?? 3;
   byId('policy-large-ratio').value = op.large_shape_threshold_ratio ?? 0.95;
-  ['policy-auto-promote', 'policy-min-gain', 'policy-daily-reserve', 'policy-large-ratio'].forEach((id) => {
-    byId(id).disabled = !state.isCaptain;
+  if (byId('policy-lease-minutes')) {
+    byId('policy-lease-minutes').value = op.lease_minutes ?? 90;
+  }
+  [
+    'policy-auto-promote',
+    'policy-min-gain',
+    'policy-daily-reserve',
+    'policy-large-ratio',
+    'policy-lease-minutes',
+  ].forEach((id) => {
+    if (byId(id)) byId(id).disabled = !state.isCaptain;
   });
   const locked = Boolean(op.rollback_locked);
   byId('policy-lock-badge').textContent = locked ? '回滚保护锁已激活' : '保护锁正常';
@@ -84,6 +94,7 @@ async function loadMembersPane() {
       tr.appendChild(el('td', 'mono', String(m.active_tokens ?? 0)));
       const tdAct = el('td');
       if (state.isCaptain && m.user_id && String(m.user_id) !== String(state.me?.user?.user_id)) {
+        const acts = el('div', 'toolbar-group');
         const nextRole = m.role === 'maintainer' ? 'contributor' : 'maintainer';
         const b = el('button', 'btn-link', nextRole === 'maintainer' ? '设为队长' : '设为队员');
         b.type = 'button';
@@ -99,7 +110,18 @@ async function loadMembersPane() {
             showToast(err.message);
           }
         });
-        tdAct.appendChild(b);
+        const delM = el('button', 'btn-link c-red', '移除');
+        delM.type = 'button';
+        delM.addEventListener('click', () => {
+          askConfirm('移除成员', `确认移除成员 ${m.display_name || m.username} 吗？`, async () => {
+            await apiFetch(`/api/v1/accounts/${encodeURIComponent(m.user_id)}`, { method: 'DELETE' });
+            showToast('成员已移除');
+            await loadMembersPane();
+          });
+        });
+        acts.appendChild(b);
+        acts.appendChild(delM);
+        tdAct.appendChild(acts);
       }
       tr.appendChild(tdAct);
       tbody.appendChild(tr);
@@ -136,6 +158,7 @@ async function loadMembersPane() {
 async function loadLlmPane() {
   byId('provider-form').hidden = !state.isCaptain;
   byId('profile-cfg-form').hidden = !state.isCaptain;
+  if (byId('template-cfg-form')) byId('template-cfg-form').hidden = !state.isCaptain;
   const [provsRes, profsRes, tplsRes] = await Promise.all([
     apiGetOptional('/api/v1/commander/providers'),
     apiGetOptional('/api/v1/commander/profiles'),
@@ -198,6 +221,7 @@ async function loadLlmPane() {
     left.appendChild(el('span', 'lbl mono', `${pr.model_name || '接口默认'} · ${pr.auto_mode}`));
     card.appendChild(left);
     if (state.isCaptain) {
+      const acts = el('div', 'toolbar-group');
       const bEd = el('button', 'btn-link', '编辑');
       bEd.type = 'button';
       bEd.addEventListener('click', () => {
@@ -212,7 +236,24 @@ async function loadLlmPane() {
         byId('prof-prompt').value = pr.system_prompt || '';
         byId('btn-prof-cancel').hidden = false;
       });
-      card.appendChild(bEd);
+      const bDel = el('button', 'btn-link c-red', '删除');
+      bDel.type = 'button';
+      bDel.addEventListener('click', () => {
+        askConfirm('删除上下文策略', `确认删除 ${pr.name} 吗？`, async () => {
+          await apiFetch(`/api/v1/commander/profiles/${encodeURIComponent(pr.id)}`, { method: 'DELETE' });
+          if (editingProfileId === pr.id) {
+            editingProfileId = null;
+            editingProfileRaw = null;
+            byId('profile-cfg-form')?.reset();
+            if (byId('btn-prof-cancel')) byId('btn-prof-cancel').hidden = true;
+          }
+          showToast('上下文策略已删除');
+          await loadLlmPane();
+        });
+      });
+      acts.appendChild(bEd);
+      acts.appendChild(bDel);
+      card.appendChild(acts);
     }
     prList.appendChild(card);
   }
@@ -226,7 +267,39 @@ async function loadLlmPane() {
     left.appendChild(el('b', '', t.title || t.template_key));
     left.appendChild(el('span', 'lbl', t.description || t.category));
     card.appendChild(left);
-    card.appendChild(tagEl(t.category || 'prompt', 'c-purple'));
+    const right = el('div', 'toolbar-group');
+    right.appendChild(tagEl(t.category || 'prompt', 'c-purple'));
+    if (state.isCaptain) {
+      const bEd = el('button', 'btn-link', '编辑');
+      bEd.type = 'button';
+      bEd.addEventListener('click', () => {
+        editingTemplateId = t.id;
+        byId('tpl-key').value = t.template_key || '';
+        byId('tpl-category').value = t.category || 'prompt';
+        byId('tpl-title').value = t.title || '';
+        byId('tpl-desc').value = t.description || '';
+        byId('tpl-content').value =
+          typeof t.content === 'string' ? t.content : JSON.stringify(t.content || {}, null, 2);
+        byId('btn-tpl-cancel').hidden = false;
+      });
+      const bDel = el('button', 'btn-link c-red', '删除');
+      bDel.type = 'button';
+      bDel.addEventListener('click', () => {
+        askConfirm('删除模板', `确认删除模板 ${t.title || t.template_key} 吗？`, async () => {
+          await apiFetch(`/api/v1/commander/templates/${encodeURIComponent(t.id)}`, { method: 'DELETE' });
+          if (editingTemplateId === t.id) {
+            editingTemplateId = null;
+            byId('template-cfg-form')?.reset();
+            if (byId('btn-tpl-cancel')) byId('btn-tpl-cancel').hidden = true;
+          }
+          showToast('模板已删除');
+          await loadLlmPane();
+        });
+      });
+      right.appendChild(bEd);
+      right.appendChild(bDel);
+    }
+    card.appendChild(right);
     tList.appendChild(card);
   }
 }
@@ -328,15 +401,21 @@ export function initSettings({ onOverviewDirty }) {
   byId('policy-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const slug = byId('policy-op-select').value;
+    const leaseRaw = byId('policy-lease-minutes')?.value;
+    const leaseVal = leaseRaw ? Math.max(30, Math.min(180, Math.round(Number(leaseRaw)))) : null;
     try {
+      const body = {
+        auto_promote_main: byId('policy-auto-promote').checked,
+        min_gain: Number(byId('policy-min-gain').value),
+        daily_reserve_count: Number(byId('policy-daily-reserve').value),
+        large_shape_threshold_ratio: Number(byId('policy-large-ratio').value),
+      };
+      if (leaseVal && Number.isFinite(leaseVal)) {
+        body.bench_profile_patch = { lease_minutes: leaseVal };
+      }
       await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(slug)}/config`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          auto_promote_main: byId('policy-auto-promote').checked,
-          min_gain: Number(byId('policy-min-gain').value),
-          daily_reserve_count: Number(byId('policy-daily-reserve').value),
-          large_shape_threshold_ratio: Number(byId('policy-large-ratio').value),
-        }),
+        body: JSON.stringify(body),
       });
       showToast('单题策略已保存');
       await onOverviewDirty();
@@ -462,6 +541,58 @@ export function initSettings({ onOverviewDirty }) {
       await loadLlmPane();
     } catch (err) {
       showToast(err.message);
+    }
+  });
+
+  byId('btn-tpl-cancel')?.addEventListener('click', () => {
+    editingTemplateId = null;
+    byId('template-cfg-form')?.reset();
+    if (byId('btn-tpl-cancel')) byId('btn-tpl-cancel').hidden = true;
+  });
+  byId('template-cfg-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = byId('template-cfg-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    const rawContent = byId('tpl-content')?.value.trim() || '';
+    let parsedContent = { system_prompt: rawContent };
+    if (rawContent.startsWith('{')) {
+      try {
+        const obj = JSON.parse(rawContent);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsedContent = obj;
+      } catch (_err) {
+        showToast('JSON 格式不合法，请检查后重试');
+        return;
+      }
+    }
+    const payload = {
+      template_key: byId('tpl-key')?.value.trim() || '',
+      category: byId('tpl-category')?.value || 'prompt',
+      title: byId('tpl-title')?.value.trim() || '',
+      description: byId('tpl-desc')?.value.trim() || '',
+      content: parsedContent,
+    };
+    if (subBtn) subBtn.disabled = true;
+    try {
+      if (editingTemplateId) {
+        await apiFetch(`/api/v1/commander/templates/${encodeURIComponent(editingTemplateId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        });
+      } else {
+        await apiFetch('/api/v1/commander/templates', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+      }
+      editingTemplateId = null;
+      form.reset();
+      if (byId('btn-tpl-cancel')) byId('btn-tpl-cancel').hidden = true;
+      showToast('模板已保存');
+      await loadLlmPane();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
     }
   });
 }

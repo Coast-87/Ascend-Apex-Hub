@@ -12,8 +12,8 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
-  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=6">
-  <script type="module" src="/manage/assets/v3/main.js?v=6"></script>
+  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=8">
+  <script type="module" src="/manage/assets/v3/main.js?v=8"></script>
 </head>
 <body>
   <div id="wall" aria-hidden="true"></div>
@@ -225,16 +225,60 @@
               <div class="scroll" id="rail-pane-orders">
                 <div class="rail-subhead">
                   <span id="rail-order-meta">加载中...</span>
-                  <button class="btn-link" type="button" id="btn-open-new-task" hidden>+ 新建</button>
+                  <div class="toolbar-group">
+                    <button class="btn-link" type="button" id="btn-ai-manual-ticket" hidden>单题督察</button>
+                    <button class="btn-link" type="button" id="btn-ai-scan-tickets" hidden>巡检异常</button>
+                    <button class="btn-link" type="button" id="btn-open-new-task" hidden>+ 新建</button>
+                  </div>
                 </div>
                 <div id="rail-orders-list"></div>
+                <div id="rail-pending-directives-box" hidden></div>
+                <div id="rail-active-directives-box" hidden></div>
+                <form class="inline-form" id="directive-create-form" hidden>
+                  <select class="inp mono" id="dir-create-op" aria-label="指令算子"></select>
+                  <div class="two-col">
+                    <select class="inp" id="dir-create-kind" aria-label="指令类型">
+                      <option value="REDIRECT">REDIRECT 转向</option>
+                      <option value="REQUEST_PROBE">REQUEST_PROBE 探针</option>
+                      <option value="BAN_HYPOTHESIS">BAN_HYPOTHESIS 禁区</option>
+                      <option value="FORCE_HANDOFF">FORCE_HANDOFF 换班</option>
+                    </select>
+                    <input class="inp mono" id="dir-create-priority" type="number" min="1" max="200" value="100" placeholder="优先级">
+                  </div>
+                  <input class="inp" id="dir-create-title" type="text" maxlength="160" placeholder="指令标题（队长下发立即生效）" required>
+                  <textarea class="inp" id="dir-create-body" rows="2" maxlength="3000" placeholder="详细要求或边界条件（可选）"></textarea>
+                  <div class="form-end">
+                    <button class="btn-soft" type="button" id="btn-cancel-dir-form">取消</button>
+                    <button class="btn-primary" type="submit">立即下发</button>
+                  </div>
+                </form>
+                <div id="rail-tickets-box" hidden></div>
               </div>
 
               <div class="scroll" id="rail-pane-probes" hidden>
                 <div class="rail-subhead">
                   <span id="rail-probe-meta">按题隔离</span>
-                  <button class="btn-link" type="button" id="btn-toggle-probe-form">+ 补录</button>
+                  <div class="toolbar-group">
+                    <button class="btn-link" type="button" id="btn-toggle-fact-form" hidden>+ 事实</button>
+                    <button class="btn-link" type="button" id="btn-toggle-probe-form">+ 补录</button>
+                  </div>
                 </div>
+                <form class="inline-form" id="probe-fact-form" hidden>
+                  <select class="inp mono" id="fact-rec-op" aria-label="事实算子"></select>
+                  <div class="two-col">
+                    <input class="inp mono" id="fact-rec-sig" type="text" maxlength="160" placeholder="关联签名(可选)">
+                    <select class="inp" id="fact-rec-conf" aria-label="置信度">
+                      <option value="high">高置信</option>
+                      <option value="medium">中置信</option>
+                      <option value="low">低置信</option>
+                    </select>
+                  </div>
+                  <textarea class="inp" id="fact-rec-text" rows="2" maxlength="600" placeholder="沉淀可复用的客观探针事实（必填）" required></textarea>
+                  <div class="form-end">
+                    <button class="btn-soft" type="button" id="btn-cancel-fact-form">取消</button>
+                    <button class="btn-primary" type="submit">写入事实</button>
+                  </div>
+                </form>
                 <form class="inline-form" id="probe-record-form" hidden>
                   <select class="inp mono" id="probe-rec-op" aria-label="探针题目"></select>
                   <select class="inp" id="probe-rec-kind" aria-label="探针类型">
@@ -249,6 +293,19 @@
                     <input class="inp mono" id="probe-rec-score" type="number" step="0.01" placeholder="得分">
                     <input class="inp mono" id="probe-rec-est" type="number" step="0.01" placeholder="隐藏估算">
                   </div>
+                  <div class="two-col">
+                    <input class="inp mono" id="probe-rec-hv" type="number" step="0.0001" placeholder="h/v(可选)">
+                    <input class="inp mono" id="probe-rec-vis" type="number" step="0.01" placeholder="可见分 vis_score(可选)">
+                  </div>
+                  <div class="two-col">
+                    <input class="inp mono" id="probe-rec-base-score" type="number" step="0.01" placeholder="同节点基线分(可选)">
+                    <input class="inp mono" id="probe-rec-base-hv" type="number" step="0.0001" placeholder="同节点基线 h/v(可选)">
+                  </div>
+                  <div class="two-col">
+                    <input class="inp mono" id="probe-rec-local-proxy" type="number" step="0.0001" placeholder="本地代理(可选)">
+                    <input class="inp mono" id="probe-rec-wbi" type="number" step="0.001" placeholder="大桶带宽比(可选)">
+                  </div>
+                  <input class="inp mono" id="probe-rec-node" type="text" maxlength="80" placeholder="配对节点标识 node_id(可选，如 fast_node_1)">
                   <input class="inp" id="probe-rec-conclusion" type="text" placeholder="核心结论（自动提炼为共享事实）">
                   <div class="form-end">
                     <button class="btn-soft" type="button" id="btn-cancel-probe-form">取消</button>
@@ -283,11 +340,26 @@
               <select class="pill-select" id="kb-probe-op-filter" aria-label="按算子筛选探针" hidden></select>
               <input class="inp search-pill" id="kb-search" type="search" placeholder="搜索规则或算子...">
               <a class="btn-soft" id="link-kb-download-kit" href="/api/v1/skills/contest-kit.zip" download="ascendc-op-contest-kit.zip">下载技能包</a>
+              <button class="btn-soft" type="button" id="btn-kb-propose">+ 提交知识</button>
               <button class="btn-soft" type="button" id="btn-kb-scan" hidden>扫描策划</button>
+              <button class="btn-soft" type="button" id="btn-kb-llm-propose" hidden>AI 提炼规则</button>
               <button class="btn-primary" type="button" id="btn-kb-evolve" hidden>触发演化</button>
               <button class="btn-danger" type="button" id="btn-kb-rollback" hidden>回滚</button>
             </div>
           </div>
+          <form class="settings-grid inline-card" id="kb-propose-form" hidden>
+            <label class="field"><span>所属算子</span><select class="inp mono" id="kb-prop-op" required></select></label>
+            <label class="field"><span>分类</span><select class="inp" id="kb-prop-cat"><option value="optimization">优化经验</option><option value="pitfall">踩坑/禁区</option><option value="hardware">硬件微架构</option><option value="probe">探针结论</option></select></label>
+            <label class="field"><span>效果方向</span><select class="inp" id="kb-prop-effect"><option value="improvement">正向提速</option><option value="regression">负向退化</option><option value="neutral">中性约束</option></select></label>
+            <label class="field"><span>机制标签（逗号分隔）</span><input class="inp mono" id="kb-prop-tags" type="text" placeholder="如 l1i, cold, pack64"></label>
+            <label class="field full-span"><span>核心知识结论（必填）</span><textarea class="inp" id="kb-prop-stmt" rows="2" maxlength="600" placeholder="简洁写出可复用的机制结论与实测收益" required></textarea></label>
+            <label class="field"><span>适用条件（可选）</span><input class="inp" id="kb-prop-when" type="text" maxlength="400" placeholder="什么时候适用"></label>
+            <label class="field"><span>不适用条件（可选）</span><input class="inp" id="kb-prop-when-not" type="text" maxlength="400" placeholder="什么时候禁用"></label>
+            <div class="full-span form-end">
+              <button class="btn-soft" type="button" id="btn-kb-prop-cancel">取消</button>
+              <button class="btn-primary" type="submit">提交至待审队列</button>
+            </div>
+          </form>
           <div class="kb-grid">
             <div class="card">
               <div class="scroll" id="kb-list"></div>
@@ -334,6 +406,7 @@
                     <option value="promoted">已晋升</option>
                     <option value="queued_main">排队冲榜</option>
                     <option value="queued_probe">排队探针</option>
+                    <option value="probe_only_completed">探针完成</option>
                     <option value="gate_failed">门禁失败</option>
                     <option value="probe_rejected">探针驳回</option>
                     <option value="no_gain">无显著增益</option>
@@ -430,6 +503,7 @@
                 <label class="field"><span>最小晋升增益</span><input class="inp mono" id="policy-min-gain" type="number" step="0.1" min="0" max="100" value="0.8"></label>
                 <label class="field"><span>大 Shape 封口阈值</span><input class="inp mono" id="policy-large-ratio" type="number" step="0.01" min="0.5" max="1.5" value="0.95"></label>
                 <label class="field"><span>每日主号预留次数</span><input class="inp mono" id="policy-daily-reserve" type="number" step="1" min="0" max="50" value="3"></label>
+                <label class="field"><span>单题租约时长（分钟，30–180）</span><input class="inp mono" id="policy-lease-minutes" type="number" step="5" min="30" max="180" value="90"></label>
                 <label class="toggle-box full-span">
                   <span>主号自动冲榜晋升</span>
                   <input id="policy-auto-promote" type="checkbox">
@@ -492,6 +566,17 @@
               </div>
 
               <div id="llm-pane-templates" hidden>
+                <form class="settings-grid inline-card" id="template-cfg-form" hidden>
+                  <label class="field"><span>模板 Key</span><input class="inp mono" id="tpl-key" type="text" maxlength="80" placeholder="如 commander_custom" required></label>
+                  <label class="field"><span>分类</span><select class="inp" id="tpl-category"><option value="prompt">prompt</option><option value="archetype">archetype</option><option value="dossier">dossier</option></select></label>
+                  <label class="field full-span"><span>标题</span><input class="inp" id="tpl-title" type="text" maxlength="140" placeholder="模板名称" required></label>
+                  <label class="field full-span"><span>说明（可选）</span><input class="inp" id="tpl-desc" type="text" maxlength="400" placeholder="用途说明"></label>
+                  <label class="field full-span"><span>模板内容（支持 JSON 或纯提示词文本）</span><textarea class="inp mono" id="tpl-content" rows="4" placeholder='{"system_prompt": "..."} 或直接输入提示词' required></textarea></label>
+                  <div class="full-span form-end">
+                    <button class="btn-soft" type="button" id="btn-tpl-cancel" hidden>取消编辑</button>
+                    <button class="btn-primary" type="submit">保存模板</button>
+                  </div>
+                </form>
                 <div class="stack-list" id="templates-list"></div>
               </div>
             </div>
@@ -512,7 +597,10 @@
                 <button type="button" data-dr="probes">探针</button>
                 <button type="button" data-dr="dossier">档案</button>
               </div>
-              <button class="btn-link" type="button" id="btn-dr-download" hidden>下载基线</button>
+              <div class="toolbar-group">
+                <button class="btn-link" type="button" id="btn-dr-sync-board">同步本题榜单</button>
+                <button class="btn-link" type="button" id="btn-dr-download" hidden>下载基线</button>
+              </div>
             </div>
             <div class="scroll drawer-body" id="dr-body"></div>
             <div class="modal-foot spread-foot">

@@ -20,7 +20,7 @@ flowchart LR
 
 ## 2. 分支命名与生命周期
 
-- `main` 为受保护分支（Ruleset `protect-main`），**禁止直接 push、force-push 或删除**，要求线性历史。
+- `main` 为受保护分支（Ruleset `protect-main`），**禁止 force-push 或删除**，要求线性历史。单人维护期已放开直接合并/推送（已移除强制 PR 审批门禁），待多名协作者入仓后再重新启用双审。
 - 所有改动均从最新 `main` 拉出独立短期分支（单一职责、尽量小 PR）：
   - `feat/<简短描述>`：新功能
   - `fix/<简短描述>`：缺陷修复
@@ -67,9 +67,8 @@ bash tests/smoke.sh
 ## 5. 自动化机器人与 PR 门禁
 
 ### 合并硬门禁（`protect-main`）
-1. 必选检查 **`CI/verify`** 通过，且分支与 `main` 保持最新（严格模式）。
-2. 至少 **1 名协作者 Approve**，高风险路径需经 [CODEOWNERS](.github/CODEOWNERS) 批准；推送新提交自动重置过期批准。
-3. 所有评审讨论（review conversation）均已标记 Resolved。
+1. 禁止删除与强推，保持线性历史；单人开发阶段已暂时移除强制 1 人 Approve / CODEOWNERS 审批阻断，管理员可直接推送或合入。
+2. 本地与 CI 仍按 `AGENTS.md` 执行 `ruff`、测试与独立只读代码审查。
 
 ### 常驻机器人一览
 

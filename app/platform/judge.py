@@ -845,7 +845,36 @@ def evaluate_auto_promote_main(
     ):
         failed_reasons.append("insufficient_probe_score_gain")
     base_hv = float(op_state.main_best_hv or 0.0)
-    if base_hv > 0.0 and eff_hv is None:
+    paired_meta = (
+        (run.pmu_summary_json or {}).get("_paired_baseline")
+        if isinstance(run.pmu_summary_json, dict)
+        else None
+    )
+    paired_delta_hv = (
+        float(paired_meta["paired_delta_hv"])
+        if isinstance(paired_meta, dict)
+        and isinstance(paired_meta.get("paired_delta_hv"), (int, float))
+        and not isinstance(paired_meta.get("paired_delta_hv"), bool)
+        and math.isfinite(float(paired_meta["paired_delta_hv"]))
+        else None
+    )
+    if paired_delta_hv is None and fast_lane_ok and fast_lane_probe is not None:
+        fp_meta = (
+            fast_lane_probe.raw_metrics_json
+            if isinstance(fast_lane_probe.raw_metrics_json, dict)
+            else {}
+        )
+        raw_pd = fp_meta.get("paired_delta_hv")
+        if (
+            isinstance(raw_pd, (int, float))
+            and not isinstance(raw_pd, bool)
+            and math.isfinite(float(raw_pd))
+        ):
+            paired_delta_hv = float(raw_pd)
+    if paired_delta_hv is not None:
+        if paired_delta_hv < min_hv_gain:
+            failed_reasons.append("hv_regression")
+    elif base_hv > 0.0 and eff_hv is None:
         failed_reasons.append("hv_missing_for_dual_anchor")
     elif (eff_hv or 0.0) < (base_hv + min_hv_gain):
         failed_reasons.append("hv_regression")
@@ -1431,8 +1460,17 @@ def report_judge_submission(
     )
     applied_rules = [str(r) for r in (run.applied_rule_ids_json or [])] if run else []
 
-    if sub.action == "probe":
+    if sub.action == "probe" and not (
+        run is not None
+        and str(run.strategy_tag or "")
+        in {"probe_only:paired_baseline", "probe_only:base_reanchor"}
+    ):
         _sync_probe_ledger(session, sub, run, vis_score=vis_score)
+    effective_sub_vis_score = (
+        float(vis_score)
+        if vis_score is not None and math.isfinite(float(vis_score))
+        else _compute_vis_score(sub.vis_times_json, sub.best_times_json)
+    )
 
     if is_dispatch_error:
         # Round-2 fix HIGH #2: clear needs_base_reanchor if base_reanchor fails dispatch so promote is not deadlocked
@@ -1695,6 +1733,169 @@ def report_judge_submission(
                     if (_is_judge_pass(sub.status) and run.hv is not None)
                     else f"reanchor_incomplete:{sub.status}",
                 )
+                if _is_judge_pass(sub.status) and effective_sub_vis_score is not None:
+                    op_state.vis_mean = round(float(effective_sub_vis_score), 4)
+            elif str(
+                run.strategy_tag or ""
+            ) == "probe_only:paired_baseline" and _is_judge_pass(sub.status):
+                # Reconcile paired same-batch baseline onto target candidate run & probe record
+                pmu_raw = (
+                    dict(run.pmu_summary_json)
+                    if isinstance(run.pmu_summary_json, dict)
+                    else {}
+                )
+                target_run_id_str = str(pmu_raw.get("_paired_target_run_id") or "")
+                target_probe_id_str = str(pmu_raw.get("_paired_target_probe_id") or "")
+                # Only backfill previously unset OpState anchors for current base_rev (never lower global main_best_hv)
+                if run.base_rev == op_state.base_rev:
+                    if (
+                        float(op_state.main_best_hv or 0.0) <= 0.0
+                        and run.hv is not None
+                        and float(run.hv) > 0.0
+                    ):
+                        op_state.main_best_hv = round(float(run.hv), 4)
+                    if op_state.est_hid is None and run.est_hid is not None:
+                        op_state.est_hid = round(float(run.est_hid), 4)
+                    if (
+                        op_state.vis_mean is None
+                        and effective_sub_vis_score is not None
+                    ):
+                        op_state.vis_mean = round(float(effective_sub_vis_score), 4)
+                if target_run_id_str:
+                    try:
+                        t_run = session.scalar(
+                            select(ExperimentRun)
+                            .where(
+                                ExperimentRun.space_id == space_id,
+                                ExperimentRun.id == UUID(target_run_id_str),
+                            )
+                            .with_for_update()
+                        )
+                        if t_run is not None:
+                            t_pmu = (
+                                dict(t_run.pmu_summary_json)
+                                if isinstance(t_run.pmu_summary_json, dict)
+                                else {}
+                            )
+                            pb_box = dict(t_pmu.get("_paired_baseline") or {})
+                            pb_box.update(
+                                {
+                                    "status": "completed",
+                                    "baseline_score": run.probe_median_score,
+                                    "baseline_hv": run.hv,
+                                    "baseline_vis_score": effective_sub_vis_score,
+                                    "submitter_id": str(sub.submitter_id)
+                                    if sub.submitter_id
+                                    else None,
+                                }
+                            )
+                            if (
+                                t_run.probe_median_score is not None
+                                and run.probe_median_score is not None
+                            ):
+                                pb_box["paired_delta_score"] = round(
+                                    float(t_run.probe_median_score)
+                                    - float(run.probe_median_score),
+                                    4,
+                                )
+                            if t_run.hv is not None and run.hv is not None:
+                                pb_box["paired_delta_hv"] = round(
+                                    float(t_run.hv) - float(run.hv), 4
+                                )
+                            t_pmu["_paired_baseline"] = pb_box
+                            t_run.pmu_summary_json = t_pmu
+                            t_run.updated_at = now
+                    except ValueError:
+                        pass
+                if target_probe_id_str:
+                    try:
+                        from app.platform.models import ProbeRecord
+
+                        t_probe = session.scalar(
+                            select(ProbeRecord)
+                            .where(
+                                ProbeRecord.space_id == space_id,
+                                ProbeRecord.id == UUID(target_probe_id_str),
+                            )
+                            .with_for_update()
+                        )
+                        if t_probe is not None:
+                            rm = dict(t_probe.raw_metrics_json or {})
+                            p_d_score: float | None = None
+                            p_d_hv: float | None = None
+                            if run.probe_median_score is not None:
+                                rm["baseline_score"] = float(run.probe_median_score)
+                                if t_probe.score is not None:
+                                    p_d_score = round(
+                                        float(t_probe.score)
+                                        - float(run.probe_median_score),
+                                        4,
+                                    )
+                                    rm["paired_delta_score"] = p_d_score
+                            if run.hv is not None:
+                                rm["baseline_hv"] = float(run.hv)
+                                t_hv = rm.get("hv")
+                                if isinstance(t_hv, (int, float)) and not isinstance(
+                                    t_hv, bool
+                                ):
+                                    p_d_hv = round(float(t_hv) - float(run.hv), 4)
+                                    rm["paired_delta_hv"] = p_d_hv
+                            # Re-evaluate noise flag if paired gain is genuinely positive and non-regressing
+                            if (
+                                p_d_score is not None
+                                and p_d_score >= 0.1
+                                and (p_d_hv is None or p_d_hv >= 0.0)
+                            ) or (
+                                p_d_hv is not None
+                                and p_d_hv >= 0.005
+                                and (p_d_score is None or p_d_score >= 0.0)
+                            ):
+                                t_probe.is_noise_only = False
+                            t_probe.raw_metrics_json = rm
+                            t_probe.updated_at = now
+                    except ValueError:
+                        pass
+            elif _is_judge_pass(sub.status):
+                # Backfill unset OpState anchors from valid passing probe_only runs
+                if op_state.vis_mean is None and effective_sub_vis_score is not None:
+                    op_state.vis_mean = round(float(effective_sub_vis_score), 4)
+                if op_state.est_hid is None and run.est_hid is not None:
+                    op_state.est_hid = round(float(run.est_hid), 4)
+                if (
+                    float(op_state.main_best_hv or 0.0) <= 0.0
+                    and run.hv is not None
+                    and float(run.hv) > 0.0
+                ):
+                    op_state.main_best_hv = round(float(run.hv), 4)
+                # If paired baseline already finished before this candidate probe, compute paired deltas now
+                pb_cur = (
+                    dict((run.pmu_summary_json or {}).get("_paired_baseline") or {})
+                    if isinstance(run.pmu_summary_json, dict)
+                    else {}
+                )
+                if pb_cur.get("status") == "completed":
+                    b_score = pb_cur.get("baseline_score")
+                    b_hv = pb_cur.get("baseline_hv")
+                    if (
+                        run.probe_median_score is not None
+                        and isinstance(b_score, (int, float))
+                        and not isinstance(b_score, bool)
+                    ):
+                        pb_cur["paired_delta_score"] = round(
+                            float(run.probe_median_score) - float(b_score), 4
+                        )
+                    if (
+                        run.hv is not None
+                        and isinstance(b_hv, (int, float))
+                        and not isinstance(b_hv, bool)
+                    ):
+                        pb_cur["paired_delta_hv"] = round(
+                            float(run.hv) - float(b_hv), 4
+                        )
+                    run.pmu_summary_json = {
+                        **dict(run.pmu_summary_json or {}),
+                        "_paired_baseline": pb_cur,
+                    }
             emit_activity(
                 session,
                 space_id=space_id,
@@ -1811,7 +2012,25 @@ def report_judge_submission(
                     "rollback_locked": op_cfg.rollback_locked,
                 }
 
-        prev_hv = op_state.main_best_hv if op_state.main_best_hv > 0.0 else None
+        pb_meta = (
+            (run.pmu_summary_json or {}).get("_paired_baseline")
+            if isinstance(run.pmu_summary_json, dict)
+            else None
+        )
+        paired_base_hv = (
+            float(pb_meta["baseline_hv"])
+            if isinstance(pb_meta, dict)
+            and isinstance(pb_meta.get("baseline_hv"), (int, float))
+            and not isinstance(pb_meta.get("baseline_hv"), bool)
+            and math.isfinite(float(pb_meta["baseline_hv"]))
+            and float(pb_meta["baseline_hv"]) > 0.0
+            else None
+        )
+        prev_hv = (
+            paired_base_hv
+            if paired_base_hv is not None
+            else (op_state.main_best_hv if op_state.main_best_hv > 0.0 else None)
+        )
         is_ce = detect_counterexample(
             run.local_proxy,
             prev_hv,
@@ -1820,6 +2039,11 @@ def report_judge_submission(
             run.est_hid,
         )
         run.is_counterexample = is_ce
+        if _is_judge_pass(sub.status):
+            if op_state.vis_mean is None and effective_sub_vis_score is not None:
+                op_state.vis_mean = round(float(effective_sub_vis_score), 4)
+            if op_state.est_hid is None and run.est_hid is not None:
+                op_state.est_hid = round(float(run.est_hid), 4)
         session.flush()
 
         recent_runs = list(
@@ -1835,19 +2059,11 @@ def report_judge_submission(
         )
         recent_runs.reverse()
 
-        paired_points: list[tuple[float, float]] = []
-        ce_flags: list[bool] = []
-        for r in recent_runs:
-            online_y = r.est_hid if r.est_hid is not None else r.probe_median_score
-            if r.local_proxy is not None and online_y is not None:
-                paired_points.append((float(r.local_proxy), float(online_y)))
-            if (
-                r.probe_median_score is not None
-                or r.est_hid is not None
-                or r.is_counterexample
-            ):
-                ce_flags.append(bool(r.is_counterexample))
+        from app.platform.probes import collect_correlation_series
 
+        paired_points, ce_flags = collect_correlation_series(
+            session, space_id, run.op_slug
+        )
         assessment = assess_correlation(paired_points, ce_flags)
         op_state.corr_rho = assessment.rho
         op_state.corr_tau = assessment.tau
@@ -2153,6 +2369,8 @@ def report_judge_submission(
                 op_state.est_hid = float(sub.est_hid)
             elif run is not None and run.est_hid is not None:
                 op_state.est_hid = float(run.est_hid)
+            if effective_sub_vis_score is not None:
+                op_state.vis_mean = round(float(effective_sub_vis_score), 4)
 
             op_state.no_gain_streak = 0
             op_state.last_new_signal_at = now

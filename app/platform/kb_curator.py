@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections import Counter, defaultdict
 from datetime import UTC, datetime
@@ -292,8 +293,10 @@ def enqueue_draft_from_judge(
             if not str(k).startswith("_")
         }
 
+    resolved_team_id = _resolve_run_team_id(session, space_id, run)
     row = KbCurationItem(
         space_id=space_id,
+        team_id=resolved_team_id,
         op_slug=op_state.op_slug,
         curation_kind="STRUCTURIZE_DRAFT",
         source_kind=source_kind,
@@ -535,6 +538,152 @@ def _structurize_item(session: Session, item: KbCurationItem) -> None:
     item.status = "ready_review"
     item.updated_at = _utcnow()
     session.flush()
+    _maybe_auto_submit_curation_item(session, item)
+
+
+def _auto_submit_enabled() -> bool:
+    return os.getenv("APEX_KB_CURATOR_AUTO_SUBMIT", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def _resolve_run_team_id(
+    session: Session, space_id: UUID, run: ExperimentRun | None
+) -> UUID | None:
+    """Resolve the exact owning team_id of an ExperimentRun without cross-team guessing."""
+    if run is None:
+        return None
+    from app.models import AgentCredential, UserMembership
+
+    if run.agent_id:
+        try:
+            agent_uuid = UUID(str(run.agent_id))
+            cred_team = session.scalar(
+                select(AgentCredential.team_id)
+                .where(
+                    AgentCredential.space_id == space_id,
+                    AgentCredential.id == agent_uuid,
+                )
+                .limit(1)
+            )
+            if cred_team is not None:
+                return cred_team
+        except (ValueError, TypeError):
+            pass
+    if run.author_user_id is not None:
+        user_teams = list(
+            session.scalars(
+                select(UserMembership.team_id).where(
+                    UserMembership.space_id == space_id,
+                    UserMembership.user_id == run.author_user_id,
+                )
+            ).all()
+        )
+        if len(user_teams) == 1:
+            return user_teams[0]
+    return None
+
+
+def _resolve_auto_submit_principal(
+    session: Session, item: KbCurationItem
+) -> Principal | None:
+    """Resolve an active, non-expired, write-scoped AgentCredential for the exact owning team."""
+    from app.models import AgentCredential, Membership
+
+    target_team_id = item.team_id
+    if target_team_id is None and item.source_run_id is not None:
+        run_row = session.scalar(
+            select(ExperimentRun).where(
+                ExperimentRun.space_id == item.space_id,
+                ExperimentRun.id == item.source_run_id,
+            )
+        )
+        target_team_id = _resolve_run_team_id(session, item.space_id, run_row)
+    if target_team_id is None:
+        # Only fall back to space membership when the space strictly belongs to a single team
+        space_teams = list(
+            session.scalars(
+                select(Membership.team_id)
+                .where(Membership.space_id == item.space_id)
+                .limit(2)
+            ).all()
+        )
+        if len(space_teams) == 1:
+            target_team_id = space_teams[0]
+    if target_team_id is None:
+        return None
+
+    now = _utcnow()
+    creds = list(
+        session.scalars(
+            select(AgentCredential)
+            .where(
+                AgentCredential.space_id == item.space_id,
+                AgentCredential.team_id == target_team_id,
+                AgentCredential.revoked_at.is_(None),
+                AgentCredential.expires_at > now,
+            )
+            .order_by(AgentCredential.created_at.asc())
+            .limit(20)
+        ).all()
+    )
+    required_scopes = {"proposals:write", "evidence:write"}
+    for cred in creds:
+        actual_scopes = frozenset(str(sc) for sc in (cred.scopes or []) if sc)
+        if required_scopes.issubset(actual_scopes):
+            return Principal(
+                space_id=cred.space_id,
+                team_id=cred.team_id,
+                agent_id=cred.id,
+                scopes=actual_scopes,
+                display_name="kb_curator",
+            )
+    return None
+
+
+def _maybe_auto_submit_curation_item(session: Session, item: KbCurationItem) -> bool:
+    """Auto-submit high-confidence direct-measurement drafts into deterministic intake.
+
+    Strictly obeys the two-stage governance boundary: only creates a candidate
+    Proposal + Evidence in ``app.intake`` (which still flows through
+    ``app.governance.rules`` and ``worker.py``). Never bypasses governance or
+    touches protected/hard_ban rules.
+    """
+    if not _auto_submit_enabled():
+        return False
+    if item.status != "ready_review" or item.proposal_id is not None:
+        return False
+    if item.curation_kind != "STRUCTURIZE_DRAFT":
+        return False
+    if item.source_run_id is None or item.confidence != "high":
+        return False
+    if item.target_entry_ids_json:
+        return False
+    ev_src = (
+        item.evidence_payload_json
+        if isinstance(item.evidence_payload_json, dict)
+        else {}
+    )
+    if ev_src.get("source_type") != "direct_measurement":
+        return False
+    principal = _resolve_auto_submit_principal(session, item)
+    if principal is None:
+        return False
+    try:
+        with session.begin_nested():
+            res = approve_curation_item(
+                session,
+                principal,
+                item.id,
+                note="高置信度实测草稿自动提交至确定性治理队列",
+                final_status="auto_submitted",
+            )
+            return bool(res.get("proposal_id"))
+    except Exception:
+        return False
 
 
 def process_one_curation_cycle(engine) -> bool:
@@ -616,6 +765,7 @@ def approve_curation_item(
     boundary: str | None = None,
     note: str = "",
     request_id: UUID | str | None = None,
+    final_status: str = "approved",
 ) -> dict[str, Any]:
     """Convert a curation item into a real Evidence + Proposal via ``app.intake``."""
     try:
@@ -639,7 +789,33 @@ def approve_curation_item(
     )
     if item is None:
         raise ApiError(404, "CURATION_ITEM_NOT_FOUND", "知识整理项不存在")
-    if item.status == "approved" and item.proposal_id is not None:
+    if item.status in {"approved", "auto_submitted"} and item.proposal_id is not None:
+        has_edits = any(
+            (
+                code_fingerprint is not None,
+                when_to_apply is not None,
+                when_not_to_apply is not None,
+                boundary is not None,
+                statement is not None and bool(statement.strip()),
+            )
+        )
+        if item.status == "auto_submitted" and has_edits:
+            raise ApiError(
+                409,
+                "CURATION_ALREADY_SUBMITTED",
+                "该条目已自动提交至治理队列，不能静默覆写已提交提案；请直接确认归档或在正式提案中修订",
+            )
+        if final_status == "approved" and item.status == "auto_submitted":
+            item.status = "approved"
+            item.reviewed_by = (
+                principal.display_name
+                or principal.username
+                or str(principal.agent_id)[:8]
+            )[:120]
+            if note:
+                item.review_note = note[:500]
+            item.updated_at = _utcnow()
+            session.flush()
         return {**_serialize_item(item), "replayed": True}
     if item.status == "dismissed":
         raise ApiError(409, "CURATION_ITEM_DISMISSED", "该整理项已归档忽略")
@@ -789,7 +965,9 @@ def approve_curation_item(
         ) from exc
 
     item.draft_payload_json = draft
-    item.status = "approved"
+    item.status = (
+        final_status if final_status in {"approved", "auto_submitted"} else "approved"
+    )
     item.team_id = principal.team_id
     item.proposal_id = prop_id
     item.reviewed_by = (
@@ -798,14 +976,19 @@ def approve_curation_item(
     item.review_note = (note or "")[:500]
     item.updated_at = _utcnow()
     session.flush()
+    is_auto = item.status == "auto_submitted"
     emit_activity(
         session,
         space_id=principal.space_id,
         op_slug=item.op_slug or None,
         actor_name=item.reviewed_by,
-        kind="kb.curation_approved",
-        severity="success",
-        summary=f"已批准 KB 整理项「{item.title}」并提交治理队列",
+        kind="kb.curation_auto_submitted" if is_auto else "kb.curation_approved",
+        severity="info" if is_auto else "success",
+        summary=(
+            f"KB Curator 已将高置信度实测草稿「{item.title}」自动提交至治理队列"
+            if is_auto
+            else f"已批准 KB 整理项「{item.title}」并提交治理队列"
+        ),
         payload={"item_id": str(item.id), "proposal_id": str(prop_id)},
     )
     return {**_serialize_item(item), "proposal_id": str(prop_id), "replayed": False}

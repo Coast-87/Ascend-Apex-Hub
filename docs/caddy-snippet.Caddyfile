@@ -12,6 +12,7 @@ apex-hub.youoy77.top {
             transport http {
                 read_timeout 0
                 write_timeout 0
+                keepalive 90s
             }
         }
     }
@@ -26,6 +27,7 @@ apex-hub.youoy77.top {
             transport http {
                 read_timeout 0
                 write_timeout 0
+                keepalive 90s
             }
         }
     }

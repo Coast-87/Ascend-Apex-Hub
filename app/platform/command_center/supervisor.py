@@ -243,9 +243,25 @@ def build_supervisor_report(snapshot: dict[str, Any]) -> dict[str, Any]:
             "abort_rule": "探针签名已存在或无法满足当前题目硬约束时停止",
         }
     elif tasks:
-        summary = f"{op_slug} 有 {len(tasks)} 个任务进行中，监督 Agent 等待结果和证据"
-        report_kind = "progress"
-        agent_status = "waiting_eval"
+        executing = [
+            t for t in tasks if str(t.get("status") or "").lower() != "proposed"
+        ]
+        pending_approval = [
+            t for t in tasks if str(t.get("status") or "").lower() == "proposed"
+        ]
+        if executing:
+            extra = (
+                f"（另有 {len(pending_approval)} 个待审批）" if pending_approval else ""
+            )
+            summary = f"{op_slug} 有 {len(executing)} 个任务进行中，监督 Agent 等待结果和证据{extra}"
+            report_kind = "progress"
+            agent_status = "waiting_eval"
+        else:
+            summary = (
+                f"{op_slug} 有 {len(pending_approval)} 个任务待队长审批，等待确认后派发"
+            )
+            report_kind = "pending_approval"
+            agent_status = "observing"
         priority = max(
             50, min(80, max(int(task.get("priority") or 50) for task in tasks))
         )
@@ -360,6 +376,7 @@ def run_supervisor_for_op(
         existing_task = _find_recent_follow_up(
             session, space_id, clean_op, _clean(follow_up.get("task_kind"), 40)
         )
+    new_signal = latest is None or latest.summary != report["summary"]
     persisted = cc.ingest_report(
         session,
         space_id,
@@ -375,11 +392,11 @@ def run_supervisor_for_op(
         agent_status=report["agent_status"],
         blocked_reason=report["blocked_reason"],
         metadata={"focus_op_slug": clean_op, "scope_policy": "STRICT_OP"},
+        emit_event=new_signal,
     )
     created_task = None
     # Repeated heartbeats for the same signal must not launch the same probe
     # again after its previous work order has reached a terminal state.
-    new_signal = latest is None or latest.summary != report["summary"]
     if (
         create_follow_up
         and isinstance(follow_up, dict)

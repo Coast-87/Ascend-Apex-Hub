@@ -379,6 +379,7 @@ def ingest_report(
     agent_status: str | None = None,
     blocked_reason: str = "",
     metadata: dict[str, Any] | None = None,
+    emit_event: bool = True,
 ) -> dict[str, Any]:
     """Persist a bounded report and refresh the emitting agent's presence."""
     scope = "op" if _clean(op_slug, 80) else "global"
@@ -413,26 +414,27 @@ def ingest_report(
             blocked_reason=blocked_reason,
             metadata=metadata,
         )
-    from app.platform.events import emit_activity
+    if emit_event:
+        from app.platform.events import emit_activity
 
-    emit_activity(
-        session,
-        space_id=space_id,
-        op_slug=op_slug,
-        actor_name=source_agent_id or source_role or "command-center",
-        kind="command_center.report",
-        severity="warn"
-        if report_kind in {"blocked", "evidence_conflict", "stagnation"}
-        else "info",
-        summary=_clean(summary, 500),
-        payload={
-            "report_id": str(row.id),
-            "source_role": _clean(source_role, 32),
-            "report_kind": _clean(report_kind, 40),
-            "confidence": confidence,
-            "priority": max(0, min(int(priority), 200)),
-        },
-    )
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=op_slug,
+            actor_name=source_agent_id or source_role or "command-center",
+            kind="command_center.report",
+            severity="warn"
+            if report_kind in {"blocked", "evidence_conflict", "stagnation"}
+            else "info",
+            summary=_clean(summary, 500),
+            payload={
+                "report_id": str(row.id),
+                "source_role": _clean(source_role, 32),
+                "report_kind": _clean(report_kind, 40),
+                "confidence": confidence,
+                "priority": max(0, min(int(priority), 200)),
+            },
+        )
     return _serialize_report(row)
 
 

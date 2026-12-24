@@ -372,17 +372,15 @@ class AuthenticatedMcpApp:
         if is_stream:
             _ACTIVE_MCP_STREAMS[stream_key] = _ACTIVE_MCP_STREAMS.get(stream_key, 0) + 1
 
-        # P1-3: Periodic SSE keepalive comments (: keepalive\n\n every 15s) to prevent Caddy/NAT idle disconnects
-        sse_lock = asyncio.Lock() if is_stream else None
+        # P1-3: Periodic SSE keepalive comments (: keepalive\n\n every 15s) on BOTH GET and POST
+        # text/event-stream responses to prevent Caddy/NAT idle disconnects & intermittent EOF
+        sse_lock = asyncio.Lock()
         sse_started = False
         sse_closed = False
         keepalive_task: asyncio.Task[None] | None = None
 
         async def _send_with_keepalive(message: dict[str, Any]) -> None:
             nonlocal sse_started, sse_closed, keepalive_task
-            if not is_stream or sse_lock is None:
-                await send(message)
-                return
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 headers = message.get("headers") or []
@@ -479,10 +477,33 @@ def _normalize_wf_response(
     }
 
 
+def _best_effort_touch_leases(
+    session: Session,
+    principal: Principal,
+    op_slug: str | None = None,
+) -> None:
+    """Silently renew caller's active leases inside an isolated savepoint (never fails read/write tools)."""
+    try:
+        with session.begin_nested():
+            workflow.touch_agent_leases(
+                session,
+                principal.space_id,
+                agent_id=str(principal.agent_id),
+                op_slug=op_slug,
+            )
+    except Exception:
+        pass
+
+
 @mcp_server.tool()
-def wf_get_op_overview(op_slug: str | None = None) -> dict[str, Any]:
-    """Return workflow overview for one operator or the ROI-ranked team operator summary."""
+def wf_get_op_overview(
+    op_slug: str | None = None,
+    compact: bool = True,
+) -> dict[str, Any]:
+    """Return workflow overview for one operator or the ROI-ranked team operator summary (compact by default to save context)."""
     with _scoped_session() as (session, principal):
+        if op_slug:
+            _best_effort_touch_leases(session, principal, op_slug=op_slug)
         result = _call_workflow(
             workflow.get_op_overview,
             session,
@@ -499,10 +520,39 @@ def wf_get_op_overview(op_slug: str | None = None) -> dict[str, Any]:
             ops[0]["op_slug"] if ops else None,
         )
         commander_block = (
-            commander.get_commander_block(session, principal.space_id, op_slug)
+            commander.get_commander_block(
+                session, principal.space_id, op_slug, compact=compact
+            )
             if op_slug
             else None
         )
+        if compact:
+            raw_kpi = dict(result.get("kpi") or {})
+            raw_kpi.pop("rank_history", None)
+            if op_slug:
+                raw_kpi.pop("leaderboard_top", None)
+            raw_events = list(result.get("recent_events") or [])
+            compact_events = [
+                {
+                    "at": ev.get("created_at"),
+                    "kind": ev.get("kind"),
+                    "severity": ev.get("severity"),
+                    "op_slug": ev.get("op_slug"),
+                    "summary": str(ev.get("summary") or "")[:180],
+                }
+                for ev in raw_events[:8]
+                if isinstance(ev, dict)
+            ]
+            return _normalize_wf_response(
+                {
+                    "space_id": str(principal.space_id),
+                    "kpi": raw_kpi,
+                    "operators": ops,
+                    "recommended_op_slug": recommended,
+                    "recent_events": compact_events,
+                    **({"commander_block": commander_block} if commander_block else {}),
+                }
+            )
         return _normalize_wf_response(
             {
                 **result,
@@ -522,8 +572,9 @@ def wf_claim_task(
     client_contest_kit_version: str = "",
     client_contest_kit_sha256: str = "",
     handoff_ack: str = "",
+    lease_minutes: int | None = None,
 ) -> dict[str, Any]:
-    """Claim an exclusive bucket lease with skill/contest-kit version handshake and FORCE_HANDOFF gate.
+    """Claim an exclusive bucket lease (default 90m; configurable 30..180m) with skill/contest-kit version handshake and FORCE_HANDOFF gate.
 
     Pass local contest-kit version/sha256 (from ~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json,
     or 'none' if not installed yet) so Hub returns INSTALL_REQUIRED / UPGRADE_REQUIRED / UP_TO_DATE.
@@ -544,10 +595,13 @@ def wf_claim_task(
             client_contest_kit_sha256=client_contest_kit_sha256,
             handoff_ack=handoff_ack,
             defer_source_materialize=True,
+            lease_minutes=lease_minutes,
         )
         target_op = res.get("op_slug") or op_slug
         cmd_block = (
-            commander.get_commander_block(session, principal.space_id, str(target_op))
+            commander.get_commander_block(
+                session, principal.space_id, str(target_op), compact=True
+            )
             if target_op
             else None
         )
@@ -612,7 +666,9 @@ def wf_heartbeat(
                 actor_name=_actor_label(principal),
             )
         cmd_block = (
-            commander.get_commander_block(session, principal.space_id, str(target_op))
+            commander.get_commander_block(
+                session, principal.space_id, str(target_op), compact=True
+            )
             if target_op
             else None
         )
@@ -689,8 +745,8 @@ def wf_query_kb(
 def wf_submit_candidate(
     task_id: str,
     base_rev: int,
-    diff_patch: str,
-    hypothesis: str,
+    diff_patch: str = "",
+    hypothesis: str = "",
     strategy_tag: str = "",
     probe_id: str | None = None,
     target_signature: str = "",
@@ -700,8 +756,9 @@ def wf_submit_candidate(
     force_retest: bool = False,
     order_id: str | None = None,
     mechanism_tags: list[str] | None = None,
+    file_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Submit a single-variable diff patch on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional order_id/mechanism_tags to bind & auto-close a CommandCenterTask, probe_id/target_signature to auto-close a reserved probe, or fulfilled_directive_ids to mark commander directives completed."""
+    """Submit a single-variable diff patch (or file_overrides) on base_rev. Summarize hypothesis locally first (<=120 tok: '[PMU bottleneck] + [change] + [expected gain]'; never paste raw build/profiler logs). Pass optional order_id/mechanism_tags to bind & auto-close a CommandCenterTask, probe_id/target_signature to auto-close a reserved probe, or fulfilled_directive_ids to mark commander directives completed."""
     bucket_uuid = _parse_uuid(task_id, "task_id")
     probe_uuid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     order_uuid = _parse_uuid(order_id, "order_id") if order_id else None
@@ -741,6 +798,7 @@ def wf_submit_candidate(
             force_retest=force_retest,
             command_task_id=order_uuid,
             mechanism_tags=mechanism_tags,
+            file_overrides=file_overrides,
         )
         target_op = res.get("op_slug")
         auto_fulfilled: list[str] = []
@@ -755,7 +813,9 @@ def wf_submit_candidate(
                 actor_name=_actor_label(principal),
             )
         cmd_block = (
-            commander.get_commander_block(session, principal.space_id, str(target_op))
+            commander.get_commander_block(
+                session, principal.space_id, str(target_op), compact=True
+            )
             if target_op
             else None
         )
@@ -783,11 +843,16 @@ def wf_submit_probe_only(
     target_signature: str = "",
     hypothesis: str = "",
     directive_id: str | None = None,
+    probe_id: str | None = None,
+    parent_rev: int | None = None,
+    file_overrides: dict[str, str] | None = None,
+    paired_with_baseline: bool = False,
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Submit a lightweight probe/X-Ray patch directly to the probe queue, skipping NPU rmit_bench (P1-1 + C2)."""
+    """Submit a lightweight probe/X-Ray patch (or file_overrides / incremental parent_rev) directly to the probe queue, skipping NPU rmit_bench. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
+    pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
     with _scoped_session("proposals:write") as (session, principal):
         res = _call_workflow(
@@ -804,6 +869,10 @@ def wf_submit_probe_only(
             target_signature=target_signature,
             hypothesis=clean_hyp,
             directive_id=did,
+            probe_id=pid,
+            parent_rev=int(parent_rev) if parent_rev is not None else None,
+            file_overrides=file_overrides,
+            paired_with_baseline=paired_with_baseline,
             force=force,
             xray_spec=xray_spec,
         )
@@ -812,10 +881,11 @@ def wf_submit_probe_only(
 
 @mcp_server.tool()
 def wf_poll_run(run_id: str) -> dict[str, Any]:
-    """Poll evaluation status, gate telemetry, and judge verdict for an experiment run."""
+    """Poll evaluation status, gate telemetry, and judge verdict for an experiment run (silently renews active lease)."""
     run_uuid = _parse_uuid(run_id, "run_id")
     with _scoped_session() as (session, principal):
         res = _call_workflow(workflow.poll_run, session, principal.space_id, run_uuid)
+        _best_effort_touch_leases(session, principal, op_slug=res.get("op_slug"))
         return _normalize_wf_response(
             {
                 **res,
@@ -896,6 +966,8 @@ def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
 def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
     """Query team-wide shared probe facts, recent probe records, and in-flight probes to avoid redundant probing."""
     with _scoped_session("knowledge:read") as (session, principal):
+        if op_slug:
+            _best_effort_touch_leases(session, principal, op_slug=op_slug)
         return _normalize_wf_response(
             _call_workflow(
                 probes.query_probes, session, principal.space_id, op_slug=op_slug
@@ -919,6 +991,7 @@ def wf_reserve_probe(
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     with _scoped_session("proposals:write") as (session, principal):
+        _best_effort_touch_leases(session, principal, op_slug=op_slug)
         res = _call_workflow(
             probes.reserve_probe,
             session,
@@ -928,6 +1001,7 @@ def wf_reserve_probe(
             target_signature=target_signature,
             hypothesis=clean_hyp,
             author_name=_actor_label(principal),
+            agent_id=str(principal.agent_id),
             force=force,
             directive_id=did,
             mechanism_tags=mechanism_tags,
@@ -951,12 +1025,21 @@ def wf_record_probe_result(
     facts: list[dict[str, Any]] | None = None,
     directive_id: str | None = None,
     environment: dict[str, Any] | None = None,
+    local_proxy: float | None = None,
+    w_bi_ratio: float | None = None,
+    bucket_key: str | None = None,
+    hv: float | None = None,
+    vis_score: float | None = None,
+    baseline_score: float | None = None,
+    baseline_hv: float | None = None,
+    node_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record a completed probe as a distilled, noise-checked factual conclusion (<=120 tok) and verify linked work-order directive_id."""
+    """Record a completed probe as a distilled, noise-checked factual conclusion (<=120 tok), backfill anchors/paired baseline deltas, and verify linked work-order directive_id."""
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     clean_conclusion = _compact_report_text(conclusion, max_chars=500)
     with _scoped_session("proposals:write") as (session, principal):
+        _best_effort_touch_leases(session, principal, op_slug=op_slug)
         res = _call_workflow(
             probes.complete_probe,
             session,
@@ -976,6 +1059,14 @@ def wf_record_probe_result(
             is_maintainer="maintainer:write" in principal.scopes,
             directive_id=did,
             environment=environment,
+            local_proxy=local_proxy,
+            w_bi_ratio=w_bi_ratio,
+            bucket_key=bucket_key,
+            hv=hv,
+            vis_score=vis_score,
+            baseline_score=baseline_score,
+            baseline_hv=baseline_hv,
+            node_id=node_id,
         )
         return _normalize_wf_response(res)
 
@@ -996,6 +1087,7 @@ def wf_ack_order(order_id: str, note: str = "") -> dict[str, Any]:
             agent_id=str(principal.agent_id),
             note=clean_note,
         )
+        _best_effort_touch_leases(session, principal, op_slug=task.get("op_slug"))
         return _normalize_wf_response(
             {
                 "order_id": task.get("id"),

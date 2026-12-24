@@ -419,6 +419,20 @@ function renderDrawerBody() {
   }
 
   if (drawerTab === 'buckets') {
+    const st = drawerDetail.state || {};
+    const anchors = el('div', 'two-col');
+    const a1 = el('div', 'soft-box');
+    a1.appendChild(el('span', 'lbl', '主线 h/v 锚点'));
+    a1.appendChild(el('b', 'mono', Number(st.main_best_hv || 0) > 0 ? fmtNum(st.main_best_hv, 4) : '未锚定'));
+    anchors.appendChild(a1);
+    const a2 = el('div', 'soft-box');
+    a2.appendChild(el('span', 'lbl', '可见 / 隐藏估算'));
+    const visTxt = st.vis_mean !== null && st.vis_mean !== undefined ? fmtNum(st.vis_mean, 2) : '—';
+    const hidTxt = st.est_hid !== null && st.est_hid !== undefined ? fmtNum(st.est_hid, 2) : '—';
+    a2.appendChild(el('b', 'mono', `${visTxt} / ${hidTxt}`));
+    anchors.appendChild(a2);
+    body.appendChild(anchors);
+
     const grid = el('div', 'two-col');
     for (const b of drawerDetail.buckets || []) {
       const box = el('div', 'soft-box');
@@ -483,9 +497,27 @@ function renderDrawerBody() {
       const box = el('div', 'soft-box');
       const head = el('div', 'row-between');
       head.appendChild(el('b', 'mono', p.target_signature || p.probe_kind || 'probe'));
-      head.appendChild(tagEl(p.status || 'done', p.status === 'completed' ? 'c-green' : 'c-blue'));
+      const tags = el('div', 'toolbar-group');
+      if (p.is_noise_only) tags.appendChild(tagEl('纯噪声', 'c-muted'));
+      tags.appendChild(tagEl(p.status || 'done', p.status === 'completed' ? 'c-green' : 'c-blue'));
+      head.appendChild(tags);
       box.appendChild(head);
-      box.appendChild(el('span', 'lbl', p.conclusion || `得分 ${fmtNum(p.score, 1)}`));
+      const rm = p.raw_metrics || {};
+      const mParts = [];
+      if (p.score !== null && p.score !== undefined) mParts.push(`分 ${fmtNum(p.score, 2)}`);
+      if (p.est_hid !== null && p.est_hid !== undefined) mParts.push(`隐 ${fmtNum(p.est_hid, 2)}`);
+      if (p.hv !== null && p.hv !== undefined) mParts.push(`h/v ${fmtNum(p.hv, 3)}`);
+      if (rm.paired_delta_score !== null && rm.paired_delta_score !== undefined) {
+        const s = Number(rm.paired_delta_score);
+        mParts.push(`配对Δ分 ${s >= 0 ? '+' : ''}${fmtNum(s, 2)}`);
+      }
+      if (rm.paired_delta_hv !== null && rm.paired_delta_hv !== undefined) {
+        const h = Number(rm.paired_delta_hv);
+        mParts.push(`配对Δhv ${h >= 0 ? '+' : ''}${fmtNum(h, 4)}`);
+      }
+      if (rm.paired_node_id) mParts.push(`节点 ${rm.paired_node_id}`);
+      if (mParts.length) box.appendChild(el('span', 'lbl mono', mParts.join(' · ')));
+      if (p.conclusion) box.appendChild(el('span', 'lbl', p.conclusion));
       body.appendChild(box);
     }
     return;
@@ -635,6 +667,23 @@ export function initHome({ onNavigate, onJumpAi }) {
       drawerTab = b.dataset.dr;
       renderDrawerBody();
     });
+  });
+  byId('btn-dr-sync-board')?.addEventListener('click', async () => {
+    const btn = byId('btn-dr-sync-board');
+    if (!drawerOpSlug || !btn) return;
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(drawerOpSlug)}/sync-board`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      showToast(`${drawerOpSlug} 榜单已同步`);
+      await Promise.all([openOpDrawer(drawerOpSlug), loadHomeView({ onJumpAi })]);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   });
   byId('btn-dr-ask-ai').addEventListener('click', () => {
     byId('op-drawer').hidden = true;

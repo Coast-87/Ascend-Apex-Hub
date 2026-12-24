@@ -219,6 +219,19 @@ function renderJudgeBox(judgeData) {
   mainCard.appendChild(meter);
   box.appendChild(mainCard);
 
+  const probeSubs = submitters.filter((s) => s.kind !== 'main');
+  if (probeSubs.length) {
+    const pCard = el('div', 'soft-box');
+    const onlineCnt = probeSubs.filter((s) => ['online', 'cooldown'].includes(s.status)).length;
+    const pUsed = probeSubs.reduce((acc, s) => acc + Number(s.daily_used || 0), 0);
+    const pLim = probeSubs.reduce((acc, s) => acc + Number(s.daily_limit || 50), 0);
+    const pTop = el('div', 'row-between');
+    pTop.appendChild(el('span', 'lbl', `探针通道 · ${onlineCnt}/${probeSubs.length} 在线`));
+    pTop.appendChild(el('b', 'mono', `${pUsed} / ${pLim}`));
+    pCard.appendChild(pTop);
+    box.appendChild(pCard);
+  }
+
   const agentsCard = el('div', 'soft-box');
   agentsCard.appendChild(el('span', 'lbl', '在线执行端（MCP / Coder）'));
   const agents = Array.isArray(state.overview?.connected_agents) ? state.overview.connected_agents : [];

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import statistics
+import tarfile
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -50,7 +53,273 @@ from app.platform.snapshots import (
 )
 
 LEVEL_ORDER: tuple[str, ...] = ("L1", "L2", "L3", "L4")
-DEFAULT_LEASE_MINUTES = 30
+DEFAULT_LEASE_MINUTES = 90
+MIN_LEASE_MINUTES = 30
+MAX_LEASE_MINUTES = 180
+
+
+def _effective_lease_minutes(
+    op_cfg: OpConfig | None = None,
+    requested_minutes: int | None = None,
+) -> int:
+    """Resolve lease duration (default 90m; configurable per op or request within 30..180m)."""
+    raw: int | None = None
+    if (
+        requested_minutes is not None
+        and isinstance(requested_minutes, int)
+        and not isinstance(requested_minutes, bool)
+    ):
+        raw = requested_minutes
+    elif op_cfg is not None and isinstance(op_cfg.bench_profile_json, dict):
+        cfg_val = op_cfg.bench_profile_json.get("lease_minutes")
+        if isinstance(cfg_val, int) and not isinstance(cfg_val, bool):
+            raw = cfg_val
+    if raw is None:
+        return DEFAULT_LEASE_MINUTES
+    return max(MIN_LEASE_MINUTES, min(MAX_LEASE_MINUTES, int(raw)))
+
+
+MAX_OVERRIDE_FILES = 20
+MAX_OVERRIDE_FILE_BYTES = 512 * 1024
+MAX_OVERRIDE_TOTAL_BYTES = 1536 * 1024
+
+
+def touch_agent_leases(
+    session: Session,
+    space_id: UUID,
+    *,
+    agent_id: str,
+    op_slug: str | None = None,
+) -> int:
+    """Atomically renew active leases held by an active agent (0-row safe, no StaleDataError)."""
+    clean_agent = (agent_id or "").strip()
+    if not clean_agent:
+        return 0
+    now = _utcnow()
+    clean_op = (op_slug or "").strip() or None
+    ttl_min = DEFAULT_LEASE_MINUTES
+    if clean_op:
+        op_cfg = session.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+            )
+        )
+        ttl_min = _effective_lease_minutes(op_cfg)
+    cutoff = now + timedelta(seconds=int(ttl_min * 60 * 0.8))
+    new_exp = now + timedelta(minutes=ttl_min)
+    stmt = (
+        update(BucketLease)
+        .where(
+            BucketLease.space_id == space_id,
+            BucketLease.holder_agent_id == clean_agent,
+            BucketLease.expires_at > now,
+            BucketLease.expires_at < cutoff,
+        )
+        .values(expires_at=new_exp)
+    )
+    if clean_op:
+        stmt = stmt.where(BucketLease.op_slug == clean_op)
+    result = session.execute(stmt)
+    return int(result.rowcount or 0)
+
+
+def _normalize_override_rel_path(raw_path: Any) -> str:
+    if not isinstance(raw_path, str):
+        raise ApiError(422, "INVALID_FILE_OVERRIDE_PATH", "文件路径必须是字符串")
+    if (
+        not raw_path
+        or any(ch in raw_path for ch in ("\x00", "\r", "\n", "\t"))
+        or raw_path.startswith(("/", "\\"))
+    ):
+        raise ApiError(
+            422,
+            "INVALID_FILE_OVERRIDE_PATH",
+            f"非法文件路径（禁止绝对路径或控制字符）：{raw_path!r}",
+        )
+    parts = [p for p in raw_path.replace("\\", "/").split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        raise ApiError(
+            422,
+            "INVALID_FILE_OVERRIDE_PATH",
+            f"非法文件路径（禁止目录穿越）：{raw_path!r}",
+        )
+    return "/".join(parts)
+
+
+def _extract_requested_files_from_tarball(
+    tar_bytes: bytes, target_paths: set[str]
+) -> dict[str, str]:
+    """Read exact text contents for target_paths from a base tarball (supports non-C++ files & >256KiB)."""
+    extracted: dict[str, str] = {}
+    if not tar_bytes or not target_paths:
+        return extracted
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            parts = [
+                p
+                for p in member.name.replace("\\", "/").lstrip("/").split("/")
+                if p not in ("", ".")
+            ]
+            if not parts or any(p == ".." for p in parts):
+                continue
+            rel = "/".join(parts)
+            if rel not in target_paths:
+                continue
+            if member.size > MAX_OVERRIDE_FILE_BYTES:
+                raise ApiError(
+                    422,
+                    "FILE_OVERRIDE_TOO_LARGE",
+                    f"目标文件 {rel} 超过单文件大小上限（{MAX_OVERRIDE_FILE_BYTES} bytes）",
+                )
+            fh = tf.extractfile(member)
+            if fh is None:
+                continue
+            raw_bytes = fh.read(MAX_OVERRIDE_FILE_BYTES + 1)
+            if len(raw_bytes) > MAX_OVERRIDE_FILE_BYTES:
+                raise ApiError(
+                    422,
+                    "FILE_OVERRIDE_TOO_LARGE",
+                    f"目标文件 {rel} 超过单文件大小上限（{MAX_OVERRIDE_FILE_BYTES} bytes）",
+                )
+            if b"\x00" in raw_bytes:
+                raise ApiError(
+                    422,
+                    "BINARY_FILE_OVERRIDE_UNSUPPORTED",
+                    f"不支持通过 file_overrides 覆盖二进制文件：{rel}",
+                )
+            extracted[rel] = raw_bytes.decode("utf-8", errors="replace")
+    return extracted
+
+
+def _build_diff_from_file_overrides(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    ref_rev: int,
+    file_overrides: dict[str, str],
+) -> str:
+    """Build a canonical UTF-8 unified diff from relative file overrides against ref_rev."""
+    from app.platform.source_materialize import (
+        apply_unified_diff_to_files,
+        fetch_materialization_meta,
+    )
+
+    if not isinstance(file_overrides, dict) or not file_overrides:
+        raise ApiError(
+            422, "INVALID_FILE_OVERRIDES", "file_overrides 必须是非空相对路径映射"
+        )
+    if len(file_overrides) > MAX_OVERRIDE_FILES:
+        raise ApiError(
+            422,
+            "TOO_MANY_FILE_OVERRIDES",
+            f"单次 file_overrides 最多允许 {MAX_OVERRIDE_FILES} 个文件",
+        )
+    normalized_overrides: dict[str, str] = {}
+    total_bytes = 0
+    for raw_path, raw_content in file_overrides.items():
+        rel = _normalize_override_rel_path(raw_path)
+        if not isinstance(raw_content, str) or "\x00" in raw_content:
+            raise ApiError(
+                422,
+                "INVALID_FILE_OVERRIDE_CONTENT",
+                f"文件内容必须是不含空字节的文本：{rel}",
+            )
+        encoded_len = len(raw_content.encode("utf-8"))
+        if encoded_len > MAX_OVERRIDE_FILE_BYTES:
+            raise ApiError(
+                422,
+                "FILE_OVERRIDE_TOO_LARGE",
+                f"文件 {rel} 超过单文件上限（{MAX_OVERRIDE_FILE_BYTES} bytes）",
+            )
+        total_bytes += encoded_len
+        if total_bytes > MAX_OVERRIDE_TOTAL_BYTES:
+            raise ApiError(
+                422,
+                "FILE_OVERRIDES_TOTAL_TOO_LARGE",
+                f"file_overrides 总大小超过上限（{MAX_OVERRIDE_TOTAL_BYTES} bytes）",
+            )
+        normalized_overrides[rel] = raw_content
+
+    ref_snap = session.scalar(
+        select(OpSnapshot).where(
+            OpSnapshot.space_id == space_id,
+            OpSnapshot.op_slug == op_slug,
+            OpSnapshot.rev == int(ref_rev),
+        )
+    )
+    meta = (
+        fetch_materialization_meta(session, space_id, op_slug, ref_snap)
+        if ref_snap is not None
+        else {}
+    )
+    if not meta or not meta.get("base_archive_path"):
+        raise ApiError(
+            409,
+            "FILE_OVERRIDES_BASE_UNAVAILABLE",
+            f"无法定位 {op_slug} rev={ref_rev} 的基线快照以生成补丁，请改传 diff_patch",
+        )
+    try:
+        store = SnapshotStore()
+        tar_bytes = store.read_snapshot(str(meta["base_archive_path"]))
+        override_paths = set(normalized_overrides.keys())
+        base_files = _extract_requested_files_from_tarball(tar_bytes, override_paths)
+        for patch in list(meta.get("patch_chain") or []):
+            if isinstance(patch, str) and patch.strip():
+                base_files = apply_unified_diff_to_files(
+                    base_files,
+                    patch,
+                    allowed_paths=override_paths,
+                    max_file_bytes=MAX_OVERRIDE_FILE_BYTES,
+                )
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError(
+            409,
+            "FILE_OVERRIDES_BASE_UNAVAILABLE",
+            f"无法读取 {op_slug} rev={ref_rev} 基线源码：{exc}",
+        ) from exc
+
+    chunks: list[str] = []
+    for rel in sorted(normalized_overrides):
+        raw_content = normalized_overrides[rel]
+        old_text = base_files.get(rel)
+        new_text = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+        if new_text and not new_text.endswith("\n"):
+            new_text += "\n"
+        if old_text is None:
+            old_lines: list[str] = []
+            fromfile = "/dev/null"
+        else:
+            norm_old = old_text.replace("\r\n", "\n").replace("\r", "\n")
+            if norm_old and not norm_old.endswith("\n"):
+                norm_old += "\n"
+            if norm_old == new_text:
+                continue
+            old_lines = norm_old.splitlines(keepends=True)
+            fromfile = f"a/{rel}"
+        new_lines = new_text.splitlines(keepends=True)
+        diff_lines = list(
+            difflib.unified_diff(
+                old_lines,
+                new_lines,
+                fromfile=fromfile,
+                tofile=f"b/{rel}",
+                n=3,
+            )
+        )
+        if diff_lines:
+            chunks.append(f"diff --git a/{rel} b/{rel}\n" + "".join(diff_lines))
+    if not chunks:
+        raise ApiError(
+            422,
+            "EMPTY_FILE_OVERRIDES_DIFF",
+            "file_overrides 与基线源码无差异，无需提交空补丁",
+        )
+    return "".join(chunks)
+
 
 STARTER_BUCKETS: tuple[tuple[str, str, str], ...] = (
     ("tiny_le16k", "TINY", "Tiny shapes (<=16K)"),
@@ -920,6 +1189,7 @@ def get_op_overview(
                 "min_gain": cfg.min_gain,
                 "daily_reserve_count": cfg.daily_reserve_count,
                 "large_shape_threshold_ratio": cfg.large_shape_threshold_ratio,
+                "lease_minutes": _effective_lease_minutes(cfg),
                 "active_leases": active_leases_list,
                 "bucket_counts": bucket_counts,
             }
@@ -938,6 +1208,18 @@ def get_op_overview(
         or_(
             ActivityEvent.kind != "board.synced",
             ActivityEvent.severity != "info",
+        ),
+        or_(
+            ActivityEvent.kind != "command_center.report",
+            ActivityEvent.severity != "info",
+            and_(
+                ActivityEvent.payload_json["report_kind"].astext.is_distinct_from(
+                    "progress"
+                ),
+                ActivityEvent.payload_json["report_kind"].astext.is_distinct_from(
+                    "pending_approval"
+                ),
+            ),
         ),
     )
     if op_slug is not None:
@@ -2015,8 +2297,9 @@ def claim_task(
     client_contest_kit_sha256: str = "",
     handoff_ack: str = "",
     defer_source_materialize: bool = False,
+    lease_minutes: int | None = None,
 ) -> dict[str, Any]:
-    """Claim an exclusive 30-minute bucket lease with ROI routing, calibration interception, and skill overlay."""
+    """Claim an exclusive bucket lease (default 90m) with ROI routing, calibration interception, and skill overlay."""
     ensure_default_ops(session, space_id)
     reap_expired_leases(session, space_id)
     now = _utcnow()
@@ -2355,7 +2638,8 @@ def claim_task(
             ),
         }
 
-    expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+    lease_ttl_minutes = _effective_lease_minutes(cfg, lease_minutes)
+    expires_at = now + timedelta(minutes=lease_ttl_minutes)
     if existing_own_lease is not None:
         existing_own_lease.base_rev = op_state.base_rev
         existing_own_lease.holder_user_id = user_id
@@ -2676,7 +2960,12 @@ def heartbeat_task(
         )
 
     now = _utcnow()
-    lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+    op_cfg_for_hb = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == lease.op_slug
+        )
+    )
+    lease.expires_at = now + timedelta(minutes=_effective_lease_minutes(op_cfg_for_hb))
     clean_note = (progress_note or "").strip()[:500]
     prev_note = (lease.progress_note or "").strip()
     if clean_note:
@@ -2833,8 +3122,8 @@ def submit_candidate(
     agent_id: str,
     task_id: UUID,
     base_rev: int,
-    diff_patch: str,
-    hypothesis: str,
+    diff_patch: str = "",
+    hypothesis: str = "",
     strategy_tag: str = "",
     tarball_bytes: bytes | None = None,
     applied_rule_ids: list[str] | None = None,
@@ -2845,8 +3134,20 @@ def submit_candidate(
     force_retest: bool = False,
     command_task_id: UUID | None = None,
     mechanism_tags: list[str] | None = None,
+    file_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Validate diff, enforce CAS base_rev + strategy blacklist, persist snapshot, and queue EvalJob."""
+    """Validate diff (or file_overrides), enforce CAS base_rev + strategy blacklist, persist snapshot, and queue EvalJob."""
+    bucket = session.scalar(
+        select(OpBucket).where(OpBucket.space_id == space_id, OpBucket.id == task_id)
+    )
+    if bucket is None:
+        raise ApiError(404, "BUCKET_NOT_FOUND", f"Bucket '{task_id}' was not found")
+
+    if not (diff_patch or "").strip() and file_overrides:
+        diff_patch = _build_diff_from_file_overrides(
+            session, space_id, bucket.op_slug, int(base_rev), file_overrides
+        )
+
     clean_request_id = (request_id or "").strip()[:160]
     input_fingerprint = _candidate_request_fingerprint(
         task_id=task_id,
@@ -2897,12 +3198,6 @@ def submit_candidate(
     ok, reason = validate_unified_diff(diff_patch)
     if not ok:
         raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
-
-    bucket = session.scalar(
-        select(OpBucket).where(OpBucket.space_id == space_id, OpBucket.id == task_id)
-    )
-    if bucket is None:
-        raise ApiError(404, "BUCKET_NOT_FOUND", f"Bucket '{task_id}' was not found")
 
     op_state = session.scalar(
         select(OpState)
@@ -3152,7 +3447,14 @@ def submit_candidate(
     if lease is not None and _caller_holds_lease(
         lease, agent_id=agent_id, user_id=user_id, actor_name=actor_name
     ):
-        lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+        op_cfg_for_sub = session.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space_id, OpConfig.op_slug == bucket.op_slug
+            )
+        )
+        lease.expires_at = now + timedelta(
+            minutes=_effective_lease_minutes(op_cfg_for_sub)
+        )
     store = SnapshotStore()
     archive_path, archive_sha256 = store.save_snapshot(
         str(space_id),
@@ -3392,6 +3694,10 @@ def submit_probe_only(
     target_signature: str = "",
     hypothesis: str = "",
     directive_id: UUID | None = None,
+    probe_id: UUID | None = None,
+    parent_rev: int | None = None,
+    file_overrides: dict[str, str] | None = None,
+    paired_with_baseline: bool = False,
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -3414,23 +3720,43 @@ def submit_probe_only(
     }:
         kind = "custom"
 
-    sig = (target_signature or "").strip() or f"{kind}:rev{int(base_rev)}"
+    effective_parent_rev = int(parent_rev) if parent_rev is not None else int(base_rev)
+    if parent_rev is not None and effective_parent_rev != int(base_rev):
+        parent_snap = session.scalar(
+            select(OpSnapshot).where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == clean_op,
+                OpSnapshot.rev == effective_parent_rev,
+            )
+        )
+        if parent_snap is None:
+            raise ApiError(
+                404,
+                "PARENT_SNAPSHOT_NOT_FOUND",
+                f"增量基线快照 rev={effective_parent_rev} 不存在",
+            )
+
+    sig = (target_signature or "").strip() or f"{kind}:rev{effective_parent_rev}"
     effective_patch = diff_patch or ""
     xray_injected = False
+    if not effective_patch.strip() and file_overrides:
+        effective_patch = _build_diff_from_file_overrides(
+            session, space_id, clean_op, effective_parent_rev, file_overrides
+        )
     if effective_patch.strip():
         ok, reason = validate_unified_diff(effective_patch)
         if not ok:
             raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
     elif kind == "shape_bisect":
         effective_patch = _build_shape_bisect_xray_patch(
-            clean_op, int(base_rev), sig, xray_spec=xray_spec
+            clean_op, effective_parent_rev, sig, xray_spec=xray_spec
         )
         xray_injected = True
     else:
         raise ApiError(
             422,
             "EMPTY_DIFF_PATCH",
-            "非 shape_bisect 类型的轻量探针必须提供有效 diff_patch",
+            "非 shape_bisect 类型的轻量探针必须提供有效 diff_patch 或 file_overrides",
         )
 
     op_state = session.scalar(
@@ -3451,8 +3777,11 @@ def submit_probe_only(
         op_slug=clean_op,
         probe_kind=kind,
         target_signature=sig,
-        hypothesis=hypothesis or f"probe_only {kind} on rev {base_rev}",
+        hypothesis=hypothesis or f"probe_only {kind} on rev {effective_parent_rev}",
         author_name=actor_name,
+        agent_id=agent_id,
+        probe_id=probe_id,
+        claim_own_reserved=True,
         force=force,
         directive_id=directive_id,
     )
@@ -3485,6 +3814,12 @@ def submit_probe_only(
     now = _utcnow()
 
     # P2-2: Auto-renew any active leases held by this agent on this op
+    op_cfg_for_probe = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+        )
+    )
+    probe_lease_ttl = _effective_lease_minutes(op_cfg_for_probe)
     for active_lease in session.scalars(
         select(BucketLease).where(
             BucketLease.space_id == space_id,
@@ -3492,7 +3827,7 @@ def submit_probe_only(
             BucketLease.holder_agent_id == agent_id,
         )
     ).all():
-        active_lease.expires_at = now + timedelta(minutes=DEFAULT_LEASE_MINUTES)
+        active_lease.expires_at = now + timedelta(minutes=probe_lease_ttl)
 
     next_rev = _next_snapshot_rev(session, space_id, clean_op)
     store = SnapshotStore()
@@ -3506,7 +3841,7 @@ def submit_probe_only(
         space_id=space_id,
         op_slug=clean_op,
         rev=next_rev,
-        parent_rev=int(base_rev),
+        parent_rev=effective_parent_rev,
         patch_text=effective_patch,
         archive_path=archive_path,
         archive_sha256=archive_sha256,
@@ -3567,6 +3902,8 @@ def submit_probe_only(
         try:
             p_row = session.get(ProbeRecord, UUID(probe_id_str))
             if p_row is not None:
+                if p_row.status == "reserved":
+                    p_row.status = "running"
                 p_row.run_id = run.id
                 p_row.judge_submission_id = sub.id
                 p_row.raw_metrics_json = {
@@ -3575,6 +3912,56 @@ def submit_probe_only(
                 }
         except ValueError:
             pass
+
+    paired_baseline_sub_id: str | None = None
+    if paired_with_baseline and op_state.best_snapshot_id is not None:
+        baseline_run = ExperimentRun(
+            space_id=space_id,
+            op_slug=clean_op,
+            bucket_id=None,
+            level="L1",
+            base_rev=op_state.base_rev,
+            snapshot_id=op_state.best_snapshot_id,
+            author_user_id=user_id,
+            author_name=actor_name[:80],
+            agent_id=agent_id[:120],
+            hypothesis=f"paired_baseline for probe {sig}"[:500],
+            strategy_tag="probe_only:paired_baseline",
+            diff_patch="",
+            pmu_summary_json={
+                "_probe_only": True,
+                "_probe_kind": "node_noise",
+                "_probe_priority": 1,
+                "_paired_target_run_id": str(run.id),
+                "_paired_target_probe_id": probe_id_str,
+            },
+            decision="queued_probe",
+            next_action="continue",
+        )
+        session.add(baseline_run)
+        session.flush()
+        baseline_sub = JudgeSubmission(
+            space_id=space_id,
+            op_slug=clean_op,
+            run_id=baseline_run.id,
+            action="probe",
+            target_kind="probe",
+            snapshot_id=op_state.best_snapshot_id,
+            queue_status="queued",
+            attempt_no=1,
+            total_attempts=1,
+        )
+        session.add(baseline_sub)
+        session.flush()
+        paired_baseline_sub_id = str(baseline_sub.id)
+        run.pmu_summary_json = {
+            **dict(run.pmu_summary_json or {}),
+            "_paired_baseline": {
+                "baseline_run_id": str(baseline_run.id),
+                "baseline_submission_id": paired_baseline_sub_id,
+                "status": "queued",
+            },
+        }
 
     emit_activity(
         session,
@@ -3593,6 +3980,11 @@ def submit_probe_only(
             "submission_row_id": str(sub.id),
             "probe_kind": kind,
             "priority_tier": priority_tier,
+            **(
+                {"paired_baseline_submission_id": paired_baseline_sub_id}
+                if paired_baseline_sub_id
+                else {}
+            ),
         },
     )
     session.flush()
@@ -3604,10 +3996,16 @@ def submit_probe_only(
         "submission_row_id": str(sub.id),
         "snapshot_id": str(snap.id),
         "snapshot_rev": snap.rev,
+        "parent_rev": effective_parent_rev,
         "snapshot_sha256": archive_sha256,
         "probe_kind": kind,
         "xray_template_injected": xray_injected,
         "priority": f"P{priority_tier}",
+        **(
+            {"paired_baseline_submission_id": paired_baseline_sub_id}
+            if paired_baseline_sub_id
+            else {}
+        ),
         "error_code": None,
     }
 

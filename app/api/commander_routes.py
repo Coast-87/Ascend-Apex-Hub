@@ -112,6 +112,13 @@ class DirectiveCreateBody(BaseModel):
     criteria: dict[str, Any] | None = None
 
 
+class DirectiveBulkActionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: str = Field(default="reject", max_length=24)
+    op_slug: str | None = Field(default=None, max_length=80)
+    directive_ids: list[UUID] | None = Field(default=None, max_length=200)
+
+
 class DossierUpdateBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     archetype: str | None = Field(default=None, max_length=40)
@@ -148,6 +155,14 @@ class ProbeCompleteBody(BaseModel):
     conclusion: str = Field(default="", max_length=600)
     facts: list[dict[str, Any]] | None = Field(default=None, max_length=20)
     environment: dict[str, Any] | None = None
+    local_proxy: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    w_bi_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    bucket_key: str | None = Field(default=None, max_length=80)
+    hv: float | None = Field(default=None, allow_inf_nan=False)
+    vis_score: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    baseline_score: float | None = Field(default=None, allow_inf_nan=False)
+    baseline_hv: float | None = Field(default=None, allow_inf_nan=False)
+    node_id: str | None = Field(default=None, max_length=80)
 
 
 class ProbeFactCreateBody(BaseModel):
@@ -529,6 +544,23 @@ def commander_create_directive(
     )
 
 
+@router.post("/commander/directives/bulk-action")
+def commander_directives_bulk_action(
+    body: DirectiveBulkActionBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        commander.bulk_update_directives,
+        session,
+        principal.space_id,
+        action=body.action,
+        op_slug=body.op_slug,
+        directive_ids=body.directive_ids,
+        actor_name=_actor_name(principal),
+        commit=True,
+    )
+
+
 @router.post("/commander/directives/{directive_id}/{action}")
 def commander_directive_action(
     directive_id: UUID, action: str, session: Database, principal: Maintainer
@@ -607,6 +639,7 @@ def probes_reserve(body: ProbeReserveBody, session: Database, principal: Contrib
         target_signature=body.target_signature,
         hypothesis=body.hypothesis,
         author_name=_actor_name(principal),
+        agent_id=str(principal.agent_id),
         force=body.force,
         environment=body.environment,
         commit=True,
@@ -637,6 +670,14 @@ def probes_complete(body: ProbeCompleteBody, session: Database, principal: Contr
         actor_name=_actor_name(principal),
         is_maintainer="maintainer:write" in principal.scopes,
         environment=body.environment,
+        local_proxy=body.local_proxy,
+        w_bi_ratio=body.w_bi_ratio,
+        bucket_key=body.bucket_key,
+        hv=body.hv,
+        vis_score=body.vis_score,
+        baseline_score=body.baseline_score,
+        baseline_hv=body.baseline_hv,
+        node_id=body.node_id,
         commit=True,
     )
 

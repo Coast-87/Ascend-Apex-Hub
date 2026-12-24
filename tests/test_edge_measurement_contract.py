@@ -399,7 +399,9 @@ def test_apply_patch_chain_retains_stdout_and_git_apply_diagnostics(
     assert "git-apply@" in exc_info.value.message
     assert "kernel.cpp:12" in exc_info.value.message
     assert "1 out of 1 hunk FAILED" in exc_info.value.message
-    assert len(calls) == 2
+    assert any(c[0] == "/usr/bin/git" for c in calls)
+    patch_calls = [c for c in calls if c[0] == "/usr/bin/patch"]
+    assert patch_calls and all("--dry-run" in c for c in patch_calls)
 
 
 def test_apply_patch_chain_reports_missing_tools(monkeypatch, tmp_path):
@@ -432,6 +434,7 @@ def test_apply_patch_chain_applies_via_patch_after_dry_run_passes(
     monkeypatch.setattr(apex_edge, "_run_cmd_with_capture", fake_run)
 
     apex_edge._apply_patch_chain(tmp_path, ["--- a/kernel.cpp\n+++ b/kernel.cpp\n"])
-    assert len(calls) == 3
-    assert "--dry-run" in calls[1]
-    assert "--dry-run" not in calls[2]
+    patch_calls = [c for c in calls if c[0] == "/usr/bin/patch"]
+    assert len(patch_calls) == 2
+    assert "--dry-run" in patch_calls[0]
+    assert "--dry-run" not in patch_calls[1]

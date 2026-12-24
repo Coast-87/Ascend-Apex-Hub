@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import or_, select, text, tuple_
+from sqlalchemy import and_, or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from app.api.maintainer import Maintainer
@@ -145,6 +145,7 @@ class ClaimTaskBody(BaseModel):
     client_contest_kit_sha256: str = Field(default="", max_length=64)
     handoff_ack: str = Field(default="", max_length=500)
     agent_id: str | None = Field(default=None, max_length=120)
+    lease_minutes: int | None = Field(default=None, ge=30, le=180)
 
 
 class HeartbeatTaskBody(BaseModel):
@@ -180,6 +181,7 @@ class SubmitCandidateBody(BaseModel):
     force_retest: bool = False
     order_id: UUID | None = None
     mechanism_tags: list[str] | None = None
+    file_overrides: dict[str, str] | None = None
 
 
 class CalibrateBody(BaseModel):
@@ -584,6 +586,7 @@ def workflow_claim_task(
             client_contest_kit_sha256=body.client_contest_kit_sha256,
             handoff_ack=body.handoff_ack,
             defer_source_materialize=True,
+            lease_minutes=body.lease_minutes,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
@@ -697,6 +700,7 @@ def workflow_submit_candidate(
             force_retest=body.force_retest,
             command_task_id=body.order_id,
             mechanism_tags=body.mechanism_tags,
+            file_overrides=body.file_overrides,
         )
         if res.get("op_slug"):
             res["commander_block"] = commander.get_commander_block(
@@ -1625,6 +1629,18 @@ async def stream_events(
                         ActivityEvent.kind != "board.synced",
                         ActivityEvent.severity != "info",
                     ),
+                    or_(
+                        ActivityEvent.kind != "command_center.report",
+                        ActivityEvent.severity != "info",
+                        and_(
+                            ActivityEvent.payload_json[
+                                "report_kind"
+                            ].astext.is_distinct_from("progress"),
+                            ActivityEvent.payload_json[
+                                "report_kind"
+                            ].astext.is_distinct_from("pending_approval"),
+                        ),
+                    ),
                 )
                 .order_by(ActivityEvent.created_at.desc(), ActivityEvent.id.desc())
                 .limit(25)
@@ -1721,6 +1737,20 @@ async def stream_events(
                                     ActivityEvent.space_id == space_id,
                                     tuple_(ActivityEvent.created_at, ActivityEvent.id)
                                     > last_seen_db,
+                                    or_(
+                                        ActivityEvent.kind != "command_center.report",
+                                        ActivityEvent.severity != "info",
+                                        and_(
+                                            ActivityEvent.payload_json[
+                                                "report_kind"
+                                            ].astext.is_distinct_from("progress"),
+                                            ActivityEvent.payload_json[
+                                                "report_kind"
+                                            ].astext.is_distinct_from(
+                                                "pending_approval"
+                                            ),
+                                        ),
+                                    ),
                                 )
                                 .order_by(
                                     ActivityEvent.created_at.asc(),

@@ -1120,8 +1120,24 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
                 },
             )
 
+    # Gate 5: automatically demote rules pinned to outdated CANN/SoC scopes
+    stale_demoted = 0
+    active_canns = {
+        str(cfg.cann_version).strip()
+        for cfg in op_configs
+        if getattr(cfg, "cann_version", None) and str(cfg.cann_version).strip()
+    }
+    if len(active_canns) == 1:
+        stale_demoted = mark_stale_scope_rules(
+            session,
+            space_id,
+            active_cann=next(iter(active_canns)),
+            publish=False,
+            bump_epoch=False,
+        )
+
     invalidation_epoch: int | None = None
-    if decayed:
+    if decayed or stale_demoted > 0:
         invalidation_epoch = _bump_invalidation_epoch(session, space_id)
 
     # Gate 3: 25-rule hard cap + utility eviction
@@ -1199,6 +1215,7 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
         "conflicts_queued": conflicts_queued,
         "demoted_cap": demoted_cap,
         "decayed": decayed,
+        "stale_demoted": stale_demoted,
         "invalidation_epoch": invalidation_epoch,
         "active_count": active_count,
         "canary_count": canary_count,
@@ -1526,6 +1543,8 @@ def mark_stale_scope_rules(
     *,
     active_cann: str,
     active_soc: str | None = None,
+    publish: bool = True,
+    bump_epoch: bool = True,
 ) -> int:
     """Mark ACTIVE/CANARY rules pinned to an outdated CANN or SoC as NEEDS_REVIEW."""
     rules = list(
@@ -1558,8 +1577,10 @@ def mark_stale_scope_rules(
 
     if stale_ids:
         session.flush()
-        _publish_skill_release(session, space_id)
-        _bump_invalidation_epoch(session, space_id)
+        if publish:
+            _publish_skill_release(session, space_id)
+        if bump_epoch:
+            _bump_invalidation_epoch(session, space_id)
         _emit_activity(
             session,
             space_id,
