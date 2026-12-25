@@ -1929,6 +1929,8 @@ def propose_kb_curation_item(
         mechanism_tags=body.mechanism_tags,
         q1_q4=body.q1_q4,
         actor_name=_actor_name(principal),
+        principal=principal,
+        auto_publish=True,
         commit=True,
     )
 

@@ -340,14 +340,19 @@ export async function loadHomeView({ onJumpAi }) {
   renderOpsTable(ops);
   renderActivityFeed(data.recent_events, onJumpAi);
 
-  // Lightweight badge refresh for KB curation & active orders
-  const [curData, ccData] = await Promise.all([
+  // Lightweight badge refresh for KB curation, pending skill rules & active orders
+  const [curData, skillsData, ccData] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=50'),
+    apiGetOptional('/api/v1/skills/status'),
     apiGetOptional('/api/v1/command-center/tasks?limit=30'),
   ]);
-  const pendingKb = (Array.isArray(curData?.items) ? curData.items : []).filter((c) =>
+  const pendingCur = (Array.isArray(curData?.items) ? curData.items : []).filter((c) =>
     ['pending_curate', 'ready_review', 'auto_submitted'].includes(c.status),
   ).length;
+  const pendingSkill = (Array.isArray(skillsData?.rules) ? skillsData.rules : []).filter((r) =>
+    ['NEEDS_REVIEW', 'CANDIDATE'].includes(String(r.state || '').toUpperCase()),
+  ).length;
+  const pendingKb = pendingCur + pendingSkill;
   const kbBadge = byId('nav-kb-count');
   kbBadge.textContent = String(pendingKb);
   kbBadge.hidden = pendingKb <= 0;

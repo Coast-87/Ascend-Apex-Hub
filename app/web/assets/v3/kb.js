@@ -1040,10 +1040,10 @@ export async function loadKbView() {
 
   if (!stageUserPicked && state.kbStage === 'pending' && pendingTotal === 0 && collectStageRows('active').length > 0) {
     state.kbStage = 'active';
-    document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-      x.classList.toggle('active', x.dataset.stage === 'active');
-    });
   }
+  document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+    x.classList.toggle('active', x.dataset.stage === state.kbStage);
+  });
 
   renderKbList();
 }
@@ -1092,7 +1092,7 @@ export function initKb() {
       .filter(Boolean);
     if (subBtn) subBtn.disabled = true;
     try {
-      await apiFetch('/api/v1/kb/curation-propose', {
+      const res = await apiFetch('/api/v1/kb/curation-propose', {
         method: 'POST',
         body: JSON.stringify({
           op_slug: opSlug,
@@ -1107,11 +1107,23 @@ export function initKb() {
       form.reset();
       form.hidden = true;
       stageUserPicked = true;
-      state.kbStage = 'pending';
+      const autoPublished = res?.status === 'approved';
+      const nextStage = autoPublished ? 'active' : 'pending';
+      state.kbStage = nextStage;
       document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-        x.classList.toggle('active', x.dataset.stage === 'pending');
+        x.classList.toggle('active', x.dataset.stage === nextStage);
       });
-      showToast('知识候选已提交至待审队列');
+      const relSeq = res?.draft_payload?.published_release;
+      const blockedReason = res?.draft_payload?.auto_publish_block_reason;
+      showToast(
+        autoPublished
+          ? relSeq
+            ? `知识已自动发布生效（v${relSeq}）`
+            : '知识已自动发布生效'
+          : blockedReason === 'PROTECTED_RULE'
+            ? '命中受保护铁律，已进入待审队列'
+            : '已提交至知识整理队列',
+      );
       await loadKbView();
     } catch (err) {
       showToast(err.message);
@@ -1122,8 +1134,16 @@ export function initKb() {
 
   byId('btn-kb-scan').addEventListener('click', async () => {
     try {
-      await apiFetch('/api/v1/kb/curation-runs', { method: 'POST', body: JSON.stringify({}) });
-      showToast('已触发 KB Curator 全空间扫描');
+      const res = await apiFetch('/api/v1/kb/curation-runs', { method: 'POST', body: JSON.stringify({}) });
+      const pubCnt = Number(res?.auto_published_count || 0);
+      const createdCnt = Number(res?.created_count || 0);
+      showToast(
+        pubCnt > 0
+          ? `扫描完成，已自动发布 ${pubCnt} 条知识`
+          : createdCnt > 0
+            ? `扫描完成，新增 ${createdCnt} 条知识提案`
+            : '全空间扫描完成，暂无新增条目',
+      );
       await loadKbView();
     } catch (err) {
       showToast(err.message);
@@ -1141,13 +1161,28 @@ export function initKb() {
         method: 'POST',
       });
       const cnt = Number(res?.proposed_count ?? (res?.rules || []).length ?? 0);
-      showToast(cnt > 0 ? `AI 已提炼 ${cnt} 条待审规则` : (res?.summary || '暂无可提炼的新规则'));
-      if (cnt > 0) {
+      const activeCnt = Number(res?.auto_activated_count || 0);
+      const abCnt = Number(res?.conflicts_queued_count || 0);
+      const relSeq = res?.release_seq;
+      if (activeCnt > 0) {
+        const suffix = abCnt > 0 ? `，${abCnt} 条冲突已入队 A/B 仲裁` : '';
+        showToast(
+          `AI 已提炼 ${cnt} 条规则，${activeCnt} 条已自动生效${relSeq ? `（v${relSeq}）` : ''}${suffix}`,
+        );
+        stageUserPicked = true;
+        state.kbStage = 'active';
+        document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+          x.classList.toggle('active', x.dataset.stage === 'active');
+        });
+      } else if (cnt > 0) {
+        showToast(`AI 已提炼 ${cnt} 条规则（存在冲突或待审，已入队列）`);
         stageUserPicked = true;
         state.kbStage = 'pending';
         document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
           x.classList.toggle('active', x.dataset.stage === 'pending');
         });
+      } else {
+        showToast(res?.summary || '暂无可提炼的新规则');
       }
       await loadKbView();
     } catch (err) {

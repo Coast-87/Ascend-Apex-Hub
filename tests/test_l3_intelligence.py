@@ -657,6 +657,15 @@ def test_pg_kb_curator_full_lifecycle_and_worker_rls() -> None:
         with Session(admin_eng) as s, s.begin():
             for stmt in (
                 "DELETE FROM kb_curation_items WHERE space_id IN (:a, :b)",
+                "DELETE FROM release_heads WHERE space_id IN (:a, :b)",
+                "DELETE FROM publication_outbox WHERE space_id IN (:a, :b)",
+                "DELETE FROM release_files WHERE space_id IN (:a, :b)",
+                "DELETE FROM release_entries WHERE space_id IN (:a, :b)",
+                "DELETE FROM release_families WHERE space_id IN (:a, :b)",
+                "DELETE FROM invalidations WHERE space_id IN (:a, :b)",
+                "DELETE FROM releases WHERE space_id IN (:a, :b)",
+                "DELETE FROM revision_evidence WHERE space_id IN (:a, :b)",
+                "DELETE FROM knowledge_revisions WHERE space_id IN (:a, :b)",
                 "DELETE FROM jobs WHERE space_id IN (:a, :b)",
                 "DELETE FROM proposal_events WHERE space_id IN (:a, :b)",
                 "DELETE FROM proposal_evidence WHERE space_id IN (:a, :b)",

@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=9">
-  <script type="module" src="/manage/assets/v3/main.js?v=9"></script>
+  <script type="module" src="/manage/assets/v3/main.js?v=10"></script>
 </head>
 <body>
   <div id="wall" aria-hidden="true"></div>
@@ -330,9 +330,9 @@
         <div class="view" id="view-kb" role="tabpanel" aria-labelledby="nav-kb" hidden>
           <div class="sub-toolbar">
             <div class="segment" id="kb-stage-seg">
-              <button type="button" class="active" data-stage="pending">待审</button>
+              <button type="button" data-stage="pending">待审</button>
               <button type="button" data-stage="canary">灰度</button>
-              <button type="button" data-stage="active">生效</button>
+              <button type="button" class="active" data-stage="active">生效</button>
               <button type="button" data-stage="probes">探针池</button>
               <button type="button" data-stage="audit">审计</button>
             </div>
@@ -357,7 +357,7 @@
             <label class="field"><span>不适用条件（可选）</span><input class="inp" id="kb-prop-when-not" type="text" maxlength="400" placeholder="什么时候禁用"></label>
             <div class="full-span form-end">
               <button class="btn-soft" type="button" id="btn-kb-prop-cancel">取消</button>
-              <button class="btn-primary" type="submit">提交至待审队列</button>
+              <button class="btn-primary" type="submit">提交并自动入库</button>
             </div>
           </form>
           <div class="kb-grid">

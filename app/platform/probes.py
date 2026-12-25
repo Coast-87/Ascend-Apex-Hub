@@ -1940,6 +1940,20 @@ def update_probe_fact(
         fact.confidence = confidence
     fact.updated_at = _utcnow()
     session.flush()
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=fact.op_slug,
+        actor_name=(actor_name or "队长").strip()[:80],
+        kind="probe.fact_updated",
+        severity="info",
+        summary=f"已更新探针共享事实 {fact.op_slug}（状态：{fact.status}）",
+        payload={
+            "fact_id": str(fact.id),
+            "op_slug": fact.op_slug,
+            "status": fact.status,
+        },
+    )
     return _serialize_fact(fact)
 
 

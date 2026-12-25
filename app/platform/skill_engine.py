@@ -831,6 +831,49 @@ def admit_candidate_rule(
     return (rule_row, "ADMITTED_CANARY")
 
 
+_CONFLICT_SCOPE_KEYS = frozenset(
+    {
+        "soc",
+        "arch",
+        "cann",
+        "operator",
+        "family",
+        "dtype",
+        "layout",
+        "format",
+        "shape",
+        "total_bytes",
+        "category",
+        "and",
+        "or",
+    }
+)
+
+
+def _canonical_conflict_scope(raw_scope: dict[str, Any] | None) -> dict[str, Any]:
+    """Strip non-scope metadata (booleans, timestamps, rationale) before ``scope_overlap``."""
+    if not isinstance(raw_scope, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for key in _CONFLICT_SCOPE_KEYS:
+        val = raw_scope.get(key)
+        if val is not None and not isinstance(val, bool):
+            clean[key] = val
+    if "cann" not in clean:
+        cv = raw_scope.get("cann_version")
+        if isinstance(cv, str) and cv.strip():
+            clean["cann"] = cv.strip()
+    if "operator" not in clean:
+        op_slugs = raw_scope.get("op_slugs")
+        if isinstance(op_slugs, list):
+            ops = sorted({str(x).strip() for x in op_slugs if str(x).strip()})
+            if len(ops) == 1:
+                clean["operator"] = ops[0]
+            elif len(ops) > 1:
+                clean["operator"] = {"in": ops}
+    return clean
+
+
 def _scope_for_ops(
     ops: set[str],
     cann_by_op: dict[str, str],
@@ -1085,6 +1128,66 @@ def evolve_skills(session: Session, space_id: UUID) -> dict[str, Any]:
                 admitted.append(rule_id)
             elif outcome == "CONFLICT_AB_QUEUED":
                 conflicts_queued.append(rule_id)
+
+    # Auto-activate any legacy NEEDS_REVIEW LLM candidate rules without manual approval
+    pending_llm_rules = list(
+        session.scalars(
+            select(RuleEffectiveness).where(
+                RuleEffectiveness.space_id == space_id,
+                RuleEffectiveness.state == "NEEDS_REVIEW",
+            )
+        )
+    )
+    for rule in pending_llm_rules:
+        scope = dict(rule.scope_json or {})
+        if not scope.get("llm_candidate") or scope.get("stale_demoted"):
+            continue
+        clean_scope = _canonical_conflict_scope(scope)
+        opposite_action = "AVOID" if rule.action == "DO" else "DO"
+        incumbents = list(
+            session.scalars(
+                select(RuleEffectiveness).where(
+                    RuleEffectiveness.space_id == space_id,
+                    RuleEffectiveness.state.in_(("ACTIVE", "CANARY")),
+                    RuleEffectiveness.action == opposite_action,
+                    RuleEffectiveness.rule_id != rule.rule_id,
+                )
+            )
+        )
+        conflict_inc = next(
+            (
+                inc
+                for inc in incumbents
+                if scope_overlap(_canonical_conflict_scope(inc.scope_json), clean_scope)
+                == Overlap.OVERLAP
+            ),
+            None,
+        )
+        if conflict_inc is not None:
+            ab_job = EvalJob(
+                space_id=space_id,
+                run_id=None,
+                job_kind="ab_verify",
+                status="queued",
+                step="queued",
+                payload_json={
+                    "candidate_rule_id": rule.rule_id,
+                    "incumbent_rule_id": conflict_inc.rule_id,
+                    "scope": scope,
+                    "priority": "low",
+                },
+            )
+            session.add(ab_job)
+            session.flush()
+            rule.state = "CANDIDATE"
+            rule.conflict_verify_job_id = ab_job.id
+            rule.updated_at = now
+            conflicts_queued.append(rule.rule_id)
+        else:
+            rule.state = "ACTIVE"
+            rule.utility_score = max(float(rule.utility_score or 0.0), 0.75)
+            rule.updated_at = now
+            admitted.append(rule.rule_id)
 
     # Gate 6: Decay check on ACTIVE rules
     active_rules = list(
@@ -1572,6 +1675,8 @@ def mark_stale_scope_rules(
         )
         if not (cann_ok and soc_ok):
             rule.state = "NEEDS_REVIEW"
+            scope["stale_demoted"] = True
+            rule.scope_json = scope
             rule.updated_at = now
             stale_ids.append(rule.rule_id)
 
@@ -2007,6 +2112,8 @@ def propose_skill_rules_with_llm(
 
     now = _utcnow()
     created_rules: list[dict[str, Any]] = []
+    auto_activated: list[str] = []
+    conflicts_queued: list[str] = []
     evidence_pool = (
         [str(r.id) for r in recent_runs[:6]]
         + [str(p.id) for p in recent_probes[:6]]
@@ -2033,18 +2140,72 @@ def propose_skill_rules_with_llm(
         existing = session.get(RuleEffectiveness, (space_id, rule_id))
         if existing is not None:
             continue
+
+        scope_json: dict[str, Any] = {
+            "llm_candidate": True,
+            "auto_activated": True,
+            "proposed_by": model,
+            "proposed_at": now.isoformat(),
+            "rationale": rationale,
+            "op_slugs": op_slugs,
+            "cann_version": "9.1.0",
+        }
+        if len(op_slugs) == 1:
+            scope_json["operator"] = op_slugs[0]
+        elif len(op_slugs) > 1:
+            scope_json["operator"] = {"in": sorted(set(op_slugs))}
+
+        clean_scope = _canonical_conflict_scope(scope_json)
+        opposite_action = "AVOID" if action == "DO" else "DO"
+        incumbents = list(
+            session.scalars(
+                select(RuleEffectiveness).where(
+                    RuleEffectiveness.space_id == space_id,
+                    RuleEffectiveness.state.in_(("ACTIVE", "CANARY")),
+                    RuleEffectiveness.action == opposite_action,
+                    RuleEffectiveness.rule_id != rule_id,
+                )
+            )
+        )
+        conflicting_incumbent = next(
+            (
+                inc
+                for inc in incumbents
+                if scope_overlap(_canonical_conflict_scope(inc.scope_json), clean_scope)
+                == Overlap.OVERLAP
+            ),
+            None,
+        )
+
+        conflict_job_id = None
+        if conflicting_incumbent is not None:
+            ab_job = EvalJob(
+                space_id=space_id,
+                run_id=None,
+                job_kind="ab_verify",
+                status="queued",
+                step="queued",
+                payload_json={
+                    "candidate_rule_id": rule_id,
+                    "incumbent_rule_id": conflicting_incumbent.rule_id,
+                    "scope": scope_json,
+                    "priority": "low",
+                },
+            )
+            session.add(ab_job)
+            session.flush()
+            conflict_job_id = ab_job.id
+            rule_state = "CANDIDATE"
+            conflicts_queued.append(rule_id)
+        else:
+            rule_state = "ACTIVE"
+            auto_activated.append(rule_id)
+
         rule = RuleEffectiveness(
             space_id=space_id,
             rule_id=rule_id,
             source_kind=src_kind,
-            scope_json={
-                "llm_candidate": True,
-                "proposed_by": model,
-                "proposed_at": now.isoformat(),
-                "rationale": rationale,
-                "op_slugs": op_slugs,
-                "cann_version": "9.1.0",
-            },
+            scope_json=scope_json,
             action=action,
             trigger_text=trigger_text,
             rule_text=rule_text,
@@ -2055,10 +2216,11 @@ def propose_skill_rules_with_llm(
             win_count=0,
             fail_count=0,
             counterexample_count=0,
-            utility_score=0.5,
-            state="NEEDS_REVIEW",
+            utility_score=0.75 if rule_state == "ACTIVE" else 0.5,
+            state=rule_state,
             canary_runs=0,
             canary_fails=0,
+            conflict_verify_job_id=conflict_job_id,
             updated_at=now,
         )
         session.add(rule)
@@ -2066,25 +2228,47 @@ def propose_skill_rules_with_llm(
 
     summary = _collapse_ws(str(parsed.get("summary") or ""))[:240]
     session.flush()
+    release_seq: int | None = None
+    if auto_activated:
+        rel, _ = _publish_skill_release(
+            session,
+            space_id,
+            force=True,
+            actor_name=f"{actor_name}({model[:24]})",
+        )
+        release_seq = int(rel.release_seq)
     if created_rules:
         _emit_activity(
             session,
             space_id,
             kind="skill.llm_proposed",
             actor_name=f"{actor_name}({model[:24]})",
-            severity="info",
+            severity="success" if auto_activated else "info",
             summary=(
-                f"AI 已提炼 {len(created_rules)} 条 Skill 规则提案（待队长审核后才会发布热更新）"
+                f"AI 已提炼 {len(created_rules)} 条 Skill 规则："
+                f"{len(auto_activated)} 条自动生效"
+                + (f"（v{release_seq}）" if release_seq else "")
+                + (
+                    f"，{len(conflicts_queued)} 条存在冲突已入队 A/B 仲裁"
+                    if conflicts_queued
+                    else ""
+                )
                 + (f"：{summary}" if summary else "")
             ),
             payload={
                 "rule_ids": [r["rule_id"] for r in created_rules],
+                "auto_activated": auto_activated,
+                "conflicts_queued": conflicts_queued,
+                "release_seq": release_seq,
                 "model": model,
                 "summary": summary,
             },
         )
     return {
         "proposed_count": len(created_rules),
+        "auto_activated_count": len(auto_activated),
+        "conflicts_queued_count": len(conflicts_queued),
+        "release_seq": release_seq,
         "model": model,
         "summary": summary,
         "usage": usage,
@@ -2124,6 +2308,8 @@ def review_skill_rule(
 
     release_seq: int | None = None
     if dec == "approve":
+        scope.pop("stale_demoted", None)
+        rule.scope_json = scope
         rule.state = "ACTIVE"
         rule.utility_score = max(float(rule.utility_score or 0.0), 0.75)
         session.flush()
