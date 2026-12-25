@@ -25,6 +25,7 @@ from app.api.maintainer import Maintainer
 from app.auth import Principal, bearer, get_principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
+from app.platform import material_policy as policy
 from app.platform.events import event_broker, serialize_activity
 from app.platform.models import ActivityEvent, ExperimentRun, OpSnapshot, OpState
 from app.platform.snapshots import SnapshotStore
@@ -302,7 +303,8 @@ class ReportLocalJudgeBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     run_id: UUID
-    kind: Literal["main", "probe"] = "probe"
+    kind: Literal["main", "probe"]
+    submission_row_id: UUID | None = None
     submission_id: str = Field(min_length=1, max_length=80)
     status: str = Field(min_length=1, max_length=32)
     score: float | None = None
@@ -500,6 +502,59 @@ def workflow_create_snapshot(
     )
 
 
+@router.get("/material/public-summary")
+def material_public_summary(principal: Reader):
+    return JSONResponse(
+        policy.published(principal), headers={"Cache-Control": "private, no-store"}
+    )
+
+
+@router.get("/material/snapshots/{snapshot_id}/review")
+def material_review(snapshot_id: UUID, session: Database, principal: Maintainer):
+    rules = policy.policy(principal.space_id)
+    role = policy.binding(principal, rules)
+    if not role or role.role != "internal":
+        policy.deny(
+            principal.space_id, "manifest", "INTERNAL_ONLY", actor=principal.agent_id
+        )
+    snapshot = session.scalar(
+        select(OpSnapshot).where(
+            OpSnapshot.space_id == principal.space_id, OpSnapshot.id == snapshot_id
+        )
+    )
+    if not snapshot:
+        raise ApiError(404, "SNAPSHOT_NOT_FOUND", "Snapshot not found")
+    return policy.manifest(session, snapshot)
+
+
+def _protected_snapshot(session, principal, snapshot, request):
+    material = policy.manifest(session, snapshot)
+    authorization = policy.download_grant(principal, snapshot, material)
+    request.state.snapshot_grant = (authorization[1], snapshot.id)
+    response = _snapshot_response(snapshot)
+    if (
+        SnapshotStore.compute_sha256(response.body) != snapshot.archive_sha256
+        or policy.download_grant(principal, snapshot, material) != authorization
+    ):
+        policy.deny(
+            principal.space_id,
+            "download",
+            "MATERIAL_CHANGED",
+            actor=principal.agent_id,
+            category="A",
+        )
+    response.headers["Cache-Control"] = "private, no-store"
+    policy.audit(
+        principal.space_id,
+        "download",
+        "ALLOW",
+        actor=principal.agent_id,
+        approval=authorization[1],
+        category="A",
+    )
+    return response
+
+
 def _snapshot_response(snapshot: OpSnapshot) -> Response:
     store = SnapshotStore()
     if snapshot.archive_path:
@@ -542,6 +597,7 @@ def _snapshot_response(snapshot: OpSnapshot) -> Response:
 
 @router.get("/workflow/ops/{op_slug}/snapshots/{rev}/download")
 def workflow_download_snapshot(
+    request: Request,
     op_slug: str,
     rev: int,
     session: Database,
@@ -560,12 +616,13 @@ def workflow_download_snapshot(
             "SNAPSHOT_NOT_FOUND",
             f"Snapshot rev {rev} for operator '{op_slug}' not found",
         )
-    return _snapshot_response(snapshot)
+    return _protected_snapshot(session, principal, snapshot, request)
 
 
 @router.get("/platform/snapshots/{snapshot_id}/download")
 @router.get("/snapshots/{snapshot_id}/download")
 def platform_download_snapshot_by_id(
+    request: Request,
     snapshot_id: UUID,
     session: Database,
     principal: Reader,
@@ -578,7 +635,7 @@ def platform_download_snapshot_by_id(
     )
     if snapshot is None:
         raise ApiError(404, "SNAPSHOT_NOT_FOUND", f"Snapshot '{snapshot_id}' not found")
-    return _snapshot_response(snapshot)
+    return _protected_snapshot(session, principal, snapshot, request)
 
 
 @router.post("/workflow/claim")
@@ -1396,8 +1453,10 @@ def judge_report_submission(
         raise ApiError(404, "SUBMISSION_NOT_FOUND", "提测任务不存在")
     if sub_row.submitter_id is not None:
         _assert_submitter_operator(session, principal, sub_row.submitter_id)
-    elif sub_row.target_kind == "main" and "maintainer:write" not in principal.scopes:
-        raise ApiError(403, "FORBIDDEN", "仅队长可上报主账号提测结果")
+    else:
+        policy.deny(
+            principal.space_id, "report", "MISSING_DISPATCH", actor=principal.agent_id
+        )
     return _call_service(
         session,
         judge.report_judge_submission,
@@ -1437,6 +1496,29 @@ def judge_report_local(
     if run is None:
         raise ApiError(404, "RUN_NOT_FOUND", f"Run '{body.run_id}' not found")
 
+    if "maintainer:write" not in principal.scopes and (
+        run.agent_id != str(principal.agent_id) or body.kind != "probe"
+    ):
+        raise ApiError(403, "LOCAL_SOURCE_MISMATCH", "仅可补录本人的探针任务")
+    if body.submission_row_id:
+        from app.platform.models import JudgeSubmission
+
+        bound = session.scalar(
+            select(JudgeSubmission).where(
+                JudgeSubmission.id == body.submission_row_id,
+                JudgeSubmission.space_id == principal.space_id,
+            )
+        )
+        if not bound or not bound.submitter_id:
+            policy.deny(
+                principal.space_id,
+                "local_report",
+                "MISSING_DISPATCH",
+                actor=principal.agent_id,
+            )
+        _assert_submitter_operator(session, principal, bound.submitter_id)
+    if not (body.submission_id or "").strip():
+        raise ApiError(422, "LOCAL_RECEIPT_REQUIRED", "缺少来源回执")
     return _call_service(
         session,
         judge.report_local_submission,
@@ -1445,6 +1527,7 @@ def judge_report_local(
         op_slug=run.op_slug,
         actor_name=_actor_name(principal),
         target_kind=body.kind,
+        submission_row_id=body.submission_row_id,
         submission_id=body.submission_id,
         status=body.status,
         score=body.score,
@@ -1568,6 +1651,50 @@ def skills_contest_kit_zip(
             "X-Skill-Zip-Sha256": str(manifest.get("zip_sha256") or ""),
             "Cache-Control": "no-store",
             "Content-Disposition": f'attachment; filename="ascendc-op-contest-kit-v{ver}.zip"',
+        },
+    )
+
+
+@router.get("/skills/probe.md")
+def skills_probe_markdown(principal: Reader):
+    from app.platform import skill_engine
+
+    markdown, version = skill_engine.read_probe_markdown()
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"X-Skill-Version": version, "Cache-Control": "no-store"},
+    )
+
+
+def _probe_headers(manifest):
+    return {
+        "X-Skill-Version": manifest["version"],
+        "Cache-Control": "no-store",
+        "X-Skill-Sha256": manifest["sha256"],
+        "X-Skill-Zip-Sha256": manifest["zip_sha256"],
+    }
+
+
+@router.get("/skills/probe/manifest")
+def skills_probe_manifest(principal: Reader):
+    from app.platform import skill_engine
+
+    _, manifest = skill_engine.build_probe_bundle()
+    return JSONResponse(content=manifest, headers=_probe_headers(manifest))
+
+
+@router.get("/skills/probe.zip")
+def skills_probe_zip(principal: Reader):
+    from app.platform import skill_engine
+
+    payload, manifest = skill_engine.build_probe_bundle()
+    return Response(
+        content=payload,
+        media_type="application/zip",
+        headers={
+            **_probe_headers(manifest),
+            "Content-Disposition": f'attachment; filename="{manifest["name"]}-v{manifest["version"]}.zip"',
         },
     )
 

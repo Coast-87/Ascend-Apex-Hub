@@ -24,6 +24,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
+from app.platform import probe_guidance
 from app.platform.brain_tools import (
     BRAIN_TOOL_SPECS,
     fetch_brain_tool_metadata,
@@ -46,12 +47,12 @@ from app.platform.models import (
     OpBucket,
     OpConfig,
     OpState,
-    ProbeFact,
     ProbeRecord,
     PromptTemplate,
     RuleEffectiveness,
     SupervisorTicket,
 )
+from app.platform.probe_protocol import legacy_mode
 from app.platform.probes import get_op_probe_context
 
 logger = logging.getLogger(__name__)
@@ -133,12 +134,12 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
         "content_json": {
             "role_kind": "commander",
             "system_prompt": (
-                "你是昇腾 910B Ascend C 算子竞赛总指挥，与下游 `ascendc-op-contest-kit v2.5` 共用同一套实战口径。"
+                "你是昇腾 910B Ascend C 算子竞赛总指挥，与下游 `ascendc-op-contest-kit v2.6` 共用同一套实战口径。"
                 "你只依据给定的客观战报（榜单差距、单题硬约束、探针共享事实、踩坑墓地、最近 NPU 实测与 h/v 去噪结果）做决策，严禁编造数据。\n"
                 "规则：\n"
-                "1. 先定位唯一真实瓶颈（Cold#0 标量差/启动开销/标量串行/MTE2-MTE3带宽/UB容量/L2争用/核负载不均/向量算力）。\n"
+                "1. 先区分有证据的瓶颈与未决解释，证据不足可写未知。候选包括（Cold#0 标量差/启动开销/标量串行/MTE2-MTE3带宽/UB容量/L2争用/核负载不均/向量算力）。\n"
                 "2. 进入 70+ 深水区或连续 2 轮 h/v 无净增时，优先启用 Stage 3.5 七招破顶：空核剥洋葱、单 .o 合并、Zero-TPipe 裸抽象、2~3 load PACK64 打包、512B L2 对齐与 910B4 半核曲线、dav_c220 指令降维、4 组深度 PMU 联查。\n"
-                "3. 严禁重复提出「踩坑墓地」或「已有探针事实」已经证伪/测过的方案；探针不设次数上限，但必须带唯一 target_signature 防重。\n"
+                "3. 复用同范围证据，列出反例和未验证项。需要新增观测时先说明决策价值与停止条件，不自动派发。\n"
                 "4. 必须严格输出 JSON 对象，包含字段：bottleneck(string), diagnosis(string), "
                 "new_dead_ends(string[]), new_probe_facts(string[]), headroom_updates(object[]), "
                 "hypothesis_updates(object[]), directives([{kind, risk, title, body, criteria, target_path, mechanism_tags, abort_rule}])。\n"
@@ -151,13 +152,13 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
         "category": "prompt",
         "template_key": "supervisor_anti_hallucination",
         "title": "督察 · 防幻觉与换班纠偏",
-        "description": "专门抓长上下文漂移、重复报错打转与本地代理/线上分背离，及时下发强制换班（FORCE_HANDOFF）。",
+        "description": "专门抓长上下文漂移、重复报错打转与本地代理/线上分背离，复核后按需建议换班（FORCE_HANDOFF）。",
         "content_json": {
             "role_kind": "supervisor",
             "system_prompt": (
                 "你是昇腾算子战队督察官，核心职责是防止干活 Agent 上下文过长产生幻觉或原地打转。\n"
-                "如果发现连续无提升、反复同类报错、或本地加速但线上掉分，立即下发 FORCE_HANDOFF（强制写 10 行交接单并换新会话）"
-                "或 BAN_HYPOTHESIS（拉黑死胡同）。严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, "
+                "连续无提升、重复报错或本地与线上方向相反时，先复核同版本、同条件证据与噪声。"
+                "确有上下文风险再建议 FORCE_HANDOFF，证据不足保留未知。严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, "
                 "new_probe_facts, headroom_updates, hypothesis_updates, directives}。"
             ),
         },
@@ -165,19 +166,22 @@ BUILTIN_PROMPT_TEMPLATES: list[dict[str, Any]] = [
     {
         "category": "prompt",
         "template_key": "probe_distiller",
-        "title": "探针 · X-Ray 权重归纳与方向锁定",
-        "description": "每有新探针回流即自动汇总 X-Ray 权重分布与去噪得分，持续更新 headroom_map、共享事实与下一发高价值权重探针建议。",
+        "title": "探针 · 证据复核与知识缺口",
+        "description": "复核历史观测、可比条件、反例和未确认属性，允许零新增。",
         "content_json": {
             "role_kind": "probe_analyst",
             "system_prompt": (
-                "你是 CANNJudge 探针情报分析师。X-Ray 权重探针是锁定大桶隐藏点分布的核心手段，不要在仍有未知分支权重时要求停止或限制 X-Ray。\n"
-                "根据最新回流的 X-Ray 权重结果、可见点耗时、隐藏估算与节点噪声区间，自动更新 headroom_updates（权重/剩余空间图），"
-                "提炼 1~3 条极简客观事实写入 new_probe_facts，并给出下一发最有价值且不重复的唯一探针签名建议。\n"
+                "你是探针分析师。按问题逐项区分原始观测、有条件推导与未知。"
+                "请将来源、范围与噪声记入 diagnosis，未验收的推导不填共享事实或权重。"
                 "严格返回 JSON：{bottleneck, diagnosis, new_dead_ends, new_probe_facts, headroom_updates, hypothesis_updates, directives}。"
             ),
         },
     },
 ]
+
+for _preset in BUILTIN_PROMPT_TEMPLATES:
+    _preset["content_json"]["system_prompt"] += "\n" + probe_guidance.GUIDANCE
+
 
 BUILTIN_ARCHETYPE_TEMPLATES: list[dict[str, Any]] = [
     {
@@ -1999,7 +2003,11 @@ def create_directive(
                 reverse=True,
             )
             for overflow in ranked[MAX_ACTIVE_AI_DIRECTIVES_PER_OP:]:
-                overflow.status = "fulfilled"
+                overflow.status = (
+                    "revoked"
+                    if overflow.directive_kind == "REQUEST_PROBE"
+                    else "fulfilled"
+                )
                 crit = dict(overflow.criteria_json or {})
                 crit["auto_fulfilled_reason"] = (
                     f"超过单题活跃 AI 工单上限（{MAX_ACTIVE_AI_DIRECTIVES_PER_OP}），已由新工单替代归档"
@@ -2169,6 +2177,7 @@ def auto_fulfill_directives(
     now = _utcnow()
     stmt = select(CommanderDirective).where(
         CommanderDirective.space_id == space_id,
+        CommanderDirective.directive_kind != "REQUEST_PROBE",
         CommanderDirective.status == "active",
     )
     if clean_op:
@@ -2344,7 +2353,7 @@ def auto_fulfill_expired_directives(session: Session, space_id: UUID) -> int:
         ).all()
     )
     for d in rows:
-        d.status = "fulfilled"
+        d.status = "revoked" if d.directive_kind == "REQUEST_PROBE" else "fulfilled"
         crit = dict(d.criteria_json or {})
         crit["auto_fulfilled_reason"] = (
             "已到有效期自动归档"
@@ -3377,6 +3386,7 @@ def _hot_active_orders(
                 .where(
                     CommandCenterTask.space_id == space_id,
                     CommandCenterTask.op_slug == op_slug,
+                    CommandCenterTask.task_kind != "PROBE_V2",
                     CommandCenterTask.approval_status.in_(("approved", "not_required")),
                     CommandCenterTask.status.in_(
                         ("queued", "acknowledged", "running", "waiting_evidence")
@@ -3392,6 +3402,8 @@ def _hot_active_orders(
         return [
             {
                 "order_id": str(row.id),
+                "execution_mode": (row.result_json or {}).get("mode")
+                or legacy_mode(row.task_kind),
                 "task_kind": row.task_kind,
                 "title": (row.title or "")[:100],
                 "target_path": (row.target_path or "")[:140],
@@ -4221,8 +4233,7 @@ def _maybe_open_probe_summary_ticket(
 ) -> dict[str, Any] | None:
     """Independent auto-summary track: wake probe_analyst on every new non-noise completed probe.
 
-    X-Ray weight probes lock down hidden test distribution and optimization direction, so
-    they are never gated by unrelated pending_approval commander/supervisor tickets.
+    Review of existing observations does not depend on unrelated approval tickets.
     """
     latest_xray_ts = _as_utc(stall.get("latest_xray_ts"))
     latest_done_ts = _as_utc(stall.get("latest_completed_probe_ts"))
@@ -4316,12 +4327,12 @@ def _maybe_open_probe_summary_ticket(
     if recent_xray >= 1:
         summary = (
             f"{st.op_slug} 新增 {recent_xray} 条 X-Ray 权重探针，"
-            f"自动唤醒探针分析师更新权重与 Headroom 方向图"
+            f"唤醒探针分析师复核权重依据和适用范围"
         )
     else:
         summary = (
             f"{st.op_slug} 新增 {recent_done} 条有效探针回流，"
-            f"自动唤醒探针分析师提炼结论并更新共享事实"
+            f"唤醒探针分析师复核来源与未知项"
         )
 
     brief = build_supervisor_brief(
@@ -4912,9 +4923,14 @@ def _call_chat_turn(
     timeout_s: float,
     max_bytes: int = 4 * 1024 * 1024,
     max_retries: int = 2,
-    client_factory: Any = httpx.Client,
+    client_factory: Any = None,
     sleep_fn: Any = time.sleep,
 ) -> tuple[str, str, list[dict[str, Any]], dict[str, Any], str]:
+    if client_factory is None:
+        from app.platform.material_policy import audit
+
+        audit(None, "model", "EXTERNAL_GATE_DISABLED", category="A")
+        return "", "", [], {}, "EXTERNAL_GATE_DISABLED"
     deadline = time.monotonic() + max(10.0, float(timeout_s))
     last_err = ""
     for endpoint in endpoints:
@@ -5023,7 +5039,7 @@ def _run_brain_tool_loop(
     tool_executor: Any,
     tools: list[dict[str, Any]] | None = None,
     max_rounds: int = 4,
-    client_factory: Any = httpx.Client,
+    client_factory: Any = None,
     sleep_fn: Any = time.sleep,
 ) -> tuple[str, str, dict[str, Any], list[dict[str, Any]], str]:
     """Bounded read-only tool-calling loop with automatic fallback to final JSON answer."""
@@ -5095,8 +5111,10 @@ def _run_brain_tool_loop(
             tool_trace.append(
                 {
                     "round": round_idx + 1,
-                    "tool": fn_name,
-                    "args": fn_args[:180],
+                    "tool": fn_name
+                    if fn_name in {t["function"]["name"] for t in BRAIN_TOOL_SPECS}
+                    else "unknown",
+                    "args": "[redacted]",
                     "result_chars": len(result_str),
                 }
             )
@@ -5228,10 +5246,15 @@ def _call_chat_completions(
     timeout_s: float,
     max_bytes: int = 4 * 1024 * 1024,
     max_retries: int = 2,
-    client_factory: Any = httpx.Client,
+    client_factory: Any = None,
     sleep_fn: Any = time.sleep,
 ) -> tuple[str, str, dict[str, Any], str]:
     """Call OpenAI-compatible chat/completions preferring SSE streaming to avoid 60s proxy 504s."""
+    if client_factory is None:
+        from app.platform.material_policy import audit
+
+        audit(None, "model", "EXTERNAL_GATE_DISABLED", category="A")
+        return "", "", {}, "EXTERNAL_GATE_DISABLED"
     deadline = time.monotonic() + max(10.0, float(timeout_s))
     last_err = ""
     raw_content = ""
@@ -5457,10 +5480,7 @@ def run_commander_for_ticket(
     max_ctx_tokens = resolve_max_context_tokens(cfg)
     brief_text, brief_tokens_est = truncate_to_tokens(brief_text, max_ctx_tokens)
 
-    sys_prompt = (
-        prof.system_prompt
-        or BUILTIN_PROMPT_TEMPLATES[0]["content_json"]["system_prompt"]
-    )
+    sys_prompt = probe_guidance.effective_prompt(prof, BUILTIN_PROMPT_TEMPLATES)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
@@ -5507,7 +5527,7 @@ def run_commander_for_ticket(
                 else "- 请紧扣本地当前代码与瓶颈给出最小单变量破局方案，不要重复本地 `recent_wins` 或 `recent_dead_ends` 里已试过的路径。\n"
             )
             + (f"- 本地明确求助：{lf_need}\n" if lf_need else "")
-            + "- 指令风险分级规范：常规跟跑建议、方向微调（REDIRECT）和探针建议（REQUEST_PROBE）请设 risk='low'；仅需队长人工拍板（ESCALATE_HUMAN）或高危硬禁令才设 risk='high'。"
+            + "- 指令风险分级规范：常规跟跑建议、方向微调（REDIRECT）和只读复核可标 low。涉及新增测量、受限材料或授权不明时仅说明缺口，需主管决定时用 ESCALATE_HUMAN 并标 high。"
         )
     if ops_alerts:
         addendum_lines.append(
@@ -5520,8 +5540,8 @@ def run_commander_for_ticket(
         addendum_lines.append(
             "【突破流程模式已激活】当前已陷入平台期，严禁复读已实现的基础套话（如笼统让加 schMode/if constexpr/PREFIX_ELEM=8）。"
             "必须基于 probe_records_recent 与 probe_facts：\n"
-            "1) 只锁 Top-1 最大 headroom 桶，明确暂停低 ROI 支线；\n"
-            "2) 结合 lease_progress.recent_notes 里已测出的回归根因，给出 2-3 个互相正交的单变量架构/微架构破顶方案（含明确熔断条件，严禁多改动捆绑）；\n"
+            "1) 证据充分时列出优先验证的候选桶，否则在 diagnosis 中说明歧义。\n"
+            "2) 结合 lease_progress.recent_notes 里已测出的回归根因，按证据提出可区分的单变量架构假设（含明确熔断条件，严禁多改动捆绑）；\n"
             + (
                 f"3) 已有 {prior_p} 轮突破会诊仍未破高，请至少输出 1 条 kind=ESCALATE_HUMAN, risk=high 请队长人工拍板。"
                 if prior_p >= 2
@@ -5530,11 +5550,9 @@ def run_commander_for_ticket(
         )
     elif ticket.trigger_kind == "PRE_MAIN_REVIEW":
         addendum_lines.append(
-            "【探针分析师模式（X-Ray 权重优先）】X-Ray 权重探针是锁定大桶隐藏点分布的核心手段，不要在仍有未知分支权重时要求停止或限制 X-Ray。\n"
-            "请聚焦 probe_records_recent 的去噪 h/v、快慢节点差异与 X-Ray 分布："
-            "1) 将最新权重/剩余提分空间写入 headroom_updates；"
-            "2) 在 new_probe_facts 中提炼 1~3 条极简客观事实（自动沉淀进全队共享事实库）；"
-            "3) 给出下一发最有价值且不重复的唯一探针签名（优先覆盖未知或高权重分支）。"
+            "【探针分析师复核】仅分析已有观测，列出证据来源、绑定、漂移和未确认属性。"
+            "不根据总分差推断隐藏组命中。复核本身不下发任务。"
+            "结论及缺口写入 diagnosis，new_probe_facts、headroom_updates 和 directives 留空。"
         )
     elif ticket.trigger_kind in {"CONTEXT_BLOAT", "CORR_MISMATCH"}:
         addendum_lines.append(
@@ -5548,7 +5566,7 @@ def run_commander_for_ticket(
         "2. 严格输出 JSON：{bottleneck, diagnosis, new_dead_ends[], new_probe_facts[], headroom_updates[], hypothesis_updates[], directives[]}。\n"
         "   - directives 每项支持：{kind, risk, title, body, criteria, target_path, mechanism_tags[], abort_rule}。\n"
         "   - BAN_HYPOTHESIS 务必填精准的 mechanism_tags（英文标识符或短语），服务端将据此硬拦截重复实验！\n"
-        "   - new_probe_facts 项（可选，最多 3 条）：极简客观探针/X-Ray 权重结论字符串，将自动沉淀进全队共享事实库。\n"
+        "   - new_probe_facts 项（可选，最多 3 条）：仅限已核实且明确获准共享的记录。未核实、仅复核或无新增时返回空数组。\n"
         "   - headroom_updates 项：{path, headroom_pts, wall_s, earned_pts, confidence, evidence_sig, status}。\n"
         "   - hypothesis_updates 项：{key, target_path, mechanism, status(proposed|testing|proven|falsified|frozen), delta_hv, evidence_ref}。"
     )
@@ -5702,72 +5720,7 @@ def run_commander_for_ticket(
 
     for dead in parsed.get("new_dead_ends") or []:
         _append_dead_end(session, space_id, ticket_op_slug, str(dead))
-    raw_probe_facts = parsed.get("new_probe_facts")
-    if isinstance(raw_probe_facts, list) and raw_probe_facts:
-        latest_probe_row = session.scalar(
-            select(ProbeRecord)
-            .where(
-                ProbeRecord.space_id == space_id,
-                ProbeRecord.op_slug == ticket_op_slug,
-                ProbeRecord.status == "completed",
-                ProbeRecord.is_noise_only.is_(False),
-            )
-            .order_by(
-                func.coalesce(ProbeRecord.reported_at, ProbeRecord.created_at).desc(),
-                ProbeRecord.created_at.desc(),
-            )
-            .limit(1)
-        )
-        analyst_actor = (
-            f"{ROLE_ACTOR_LABEL.get(prof_role_saved, '探针分析师')}({model[:24]})"
-        )
-        existing_fact_texts = set(
-            session.scalars(
-                select(ProbeFact.fact_text).where(
-                    ProbeFact.space_id == space_id,
-                    ProbeFact.op_slug == ticket_op_slug,
-                    ProbeFact.status.in_(("verified", "pinned")),
-                )
-            ).all()
-        )
-        for item in raw_probe_facts[:3]:
-            fact_txt = (
-                str(item.get("fact_text") or item.get("text") or "")
-                if isinstance(item, dict)
-                else str(item or "")
-            ).strip()[:600]
-            if not fact_txt or fact_txt in existing_fact_texts:
-                continue
-            existing_fact_texts.add(fact_txt)
-            session.add(
-                ProbeFact(
-                    space_id=space_id,
-                    op_slug=ticket_op_slug,
-                    probe_record_id=latest_probe_row.id
-                    if latest_probe_row is not None
-                    else None,
-                    target_signature=(
-                        latest_probe_row.target_signature
-                        if latest_probe_row is not None
-                        else ""
-                    ),
-                    category="xray_summary"
-                    if ticket_trigger_kind == "PRE_MAIN_REVIEW"
-                    else "analyst_summary",
-                    fact_text=fact_txt,
-                    confidence="medium",
-                    status="verified",
-                    created_by=analyst_actor,
-                )
-            )
-        session.flush()
-    raw_headroom_updates = (
-        parsed.get("headroom_updates")
-        if isinstance(parsed.get("headroom_updates"), list)
-        else parsed.get("headroom_map")
-        if isinstance(parsed.get("headroom_map"), list)
-        else None
-    )
+    # Suggestions remain in the ticket. They cannot certify a measurement or change weights.
     raw_hypothesis_updates = (
         parsed.get("hypothesis_updates")
         if isinstance(parsed.get("hypothesis_updates"), list)
@@ -5907,14 +5860,16 @@ def run_commander_for_ticket(
         session,
         space_id,
         ticket_op_slug,
-        headroom_updates=raw_headroom_updates,
+        headroom_updates=None,
         hypothesis_updates=raw_hypothesis_updates,
     )
 
     created_directives: list[dict[str, Any]] = []
     any_pending = False
     handoff_emitted_in_ticket = False
-    for idx_d, item in filtered_directive_items:
+    for idx_d, item in (
+        filtered_directive_items if ticket_trigger_kind != "PRE_MAIN_REVIEW" else []
+    ):
         raw_kind = str(item.get("kind") or "").strip().upper()
         unknown_kind = raw_kind not in VALID_DIRECTIVE_KINDS
         kind = "REDIRECT" if unknown_kind else raw_kind
@@ -5942,7 +5897,10 @@ def run_commander_for_ticket(
         ):
             risk = "high"
 
-        if prof_auto_mode == "manual_approval":
+        if kind == "REQUEST_PROBE":
+            risk = "high"
+            d_status = "pending_approval"
+        elif prof_auto_mode == "manual_approval":
             d_status = "pending_approval"
         elif prof_auto_mode == "full_auto":
             if kind in HUMAN_ONLY_APPROVAL_KINDS or unknown_kind:

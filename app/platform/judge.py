@@ -16,6 +16,7 @@ from sqlalchemy import case, select
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
+from app.platform import material_policy as policy
 from app.platform.correlation import (
     assess_correlation,
     build_calibration_task,
@@ -48,6 +49,7 @@ VALID_SUBMITTER_KINDS = frozenset({"main", "probe"})
 VALID_SUBMITTER_STATUS = frozenset({"online", "offline", "cooldown"})
 _POLICY_ONLY_BLOCKERS = frozenset(
     {
+        "material_review_required",
         "auto_promote_disabled",
         "rollback_locked",
         "main_submitter_quota_or_unavailable",
@@ -655,7 +657,10 @@ def register_submitter(
         )
         session.add(submitter)
     else:
-        submitter.kind = kind
+        if submitter.kind != kind or submitter.owner_user_id != owner_user_id:
+            policy.deny(
+                space_id, "register", "SUBMITTER_IDENTITY_MISMATCH", actor=owner_user_id
+            )
         if owner_user_id is not None:
             submitter.owner_user_id = owner_user_id
         if cookie_expires_at is not None:
@@ -763,6 +768,14 @@ def enqueue_probe_submission(
             "mainline candidates may not be enqueued to probe submitters; use Main Direct-Lane.",
         )
 
+    if not policy.external(
+        space_id,
+        "candidate",
+        "probe",
+        protected=("snapshot",),
+        unresolved=() if run.snapshot_id else ("snapshot",),
+    ):
+        return []
     bucket = session.get(OpBucket, run.bucket_id) if run.bucket_id is not None else None
     if expected_gain is not None and 0.5 <= float(expected_gain) <= 2.5:
         total_attempts = 3 if (bucket is not None and bucket.size_band == "TINY") else 2
@@ -999,7 +1012,9 @@ def reap_stale_judge_submissions(
     dispatch_timeout_seconds: int = 1200,
     submitter_timeout_seconds: int = 180,
 ) -> dict[str, int]:
-    """Requeue stuck dispatched submissions and mark stale submitters offline."""
+    """Quarantine ambiguous sends and mark stale submitters offline."""
+    from app.platform.probe_budget import PENDING
+
     now = _utcnow()
     dispatch_cutoff = now - timedelta(seconds=max(1, int(dispatch_timeout_seconds)))
     submitter_cutoff = now - timedelta(seconds=max(1, int(submitter_timeout_seconds)))
@@ -1008,6 +1023,7 @@ def reap_stale_judge_submissions(
         JudgeSubmission.queue_status == "dispatched",
         JudgeSubmission.dispatched_at.is_not(None),
         JudgeSubmission.dispatched_at < dispatch_cutoff,
+        JudgeSubmission.status.is_distinct_from(PENDING),
     )
     if space_id is not None:
         sub_stmt = sub_stmt.where(JudgeSubmission.space_id == space_id)
@@ -1016,21 +1032,18 @@ def reap_stale_judge_submissions(
     requeued_count = 0
     for sub in stale_subs:
         prev_submitter_id = str(sub.submitter_id) if sub.submitter_id else None
-        sub.queue_status = "queued"
-        sub.submitter_id = None
-        sub.dispatched_at = None
-        requeued_count += 1
+        sub.status = PENDING
         action_zh = _ACTION_ZH.get(sub.action, sub.action)
         emit_activity(
             session,
             space_id=sub.space_id,
             op_slug=sub.op_slug,
             actor_name="提测仲裁",
-            kind="judge.submission_requeued",
+            kind="judge.submission_uncertain",
             severity="warn",
             summary=(
                 f"{sub.op_slug} 的{action_zh}任务派发超时（>{dispatch_timeout_seconds}s），"
-                "已自动重排入队"
+                "发送状态未知，保留原任务等待回执或核对未发证明"
             ),
             payload={
                 "submission_row_id": str(sub.id),
@@ -1072,11 +1085,12 @@ def reap_stale_judge_submissions(
             },
         )
 
-    if requeued_count or offline_count:
+    if stale_subs or offline_count:
         session.flush()
 
     return {
         "requeued_submissions": requeued_count,
+        "uncertain_submissions": len(stale_subs),
         "offline_submitters": offline_count,
     }
 
@@ -1424,6 +1438,9 @@ def poll_judge_submission(
         else_=3,
     )
 
+    # Never select the same blocked row repeatedly in this transaction.
+    skipped_ops: set[str] = set()
+    skipped_rows: set[UUID] = set()
     while True:
         ordered_ids = list(
             session.scalars(
@@ -1433,6 +1450,8 @@ def poll_judge_submission(
                     JudgeSubmission.space_id == space_id,
                     JudgeSubmission.target_kind == submitter.kind,
                     JudgeSubmission.queue_status == "queued",
+                    JudgeSubmission.op_slug.notin_(skipped_ops),
+                    JudgeSubmission.id.notin_(skipped_rows),
                 )
                 .order_by(
                     tier_expr.asc(),
@@ -1515,6 +1534,27 @@ def poll_judge_submission(
             if not allowed:
                 continue
 
+        from app.platform.probe_budget import reserve_dispatch
+
+        # Recheck old, retried and derived rows before reserving or assembling any bytes.
+        if not policy.external(
+            space_id,
+            "pickup",
+            sub.action,
+            protected=("snapshot",) if sub.snapshot_id else (),
+            unresolved=() if sub.snapshot_id else ("snapshot",),
+            actor=submitter.id,
+        ):
+            return None
+        decision = reserve_dispatch(session, sub, submitter, now)
+        if decision == "skip_operator":
+            skipped_ops.add(sub.op_slug)
+            continue
+        if decision == "skip_row":
+            skipped_rows.add(sub.id)
+            continue
+        if decision != "reserved":
+            return None
         sub.queue_status = "dispatched"
         sub.submitter_id = submitter.id
         sub.dispatched_at = now
@@ -1732,15 +1772,70 @@ def report_judge_submission(
             "replayed": True,
         }
 
+    if (sub.action == "probe") != (sub.target_kind == "probe") or (
+        sub.action == "promote_main"
+        and sub.run_id
+        and _is_probe_only_run(session.get(ExperimentRun, sub.run_id))
+    ):
+        policy.deny(space_id, "report", "LOCAL_PURPOSE_MISMATCH", category="A")
+    if sub.target_kind == "main":
+        from app.platform.models import ProbeAttempt
+
+        attempt = session.get(ProbeAttempt, sub.id)
+        sender = (
+            session.get(JudgeSubmitter, sub.submitter_id) if sub.submitter_id else None
+        )
+        source_run = session.get(ExperimentRun, sub.run_id) if sub.run_id else None
+        if (
+            not sub.snapshot_id
+            or not sub.dispatched_at
+            or not sender
+            or sender.kind != "main"
+            or sender.space_id != space_id
+            or not attempt
+            or attempt.origin != "judge"
+            or attempt.state != "uncertain"
+            or attempt.actor_id != sender.id
+            or attempt.account_ref != str(sender.id)
+            or attempt.space_id != space_id
+            or attempt.request_id != str(sub.id)
+            or attempt.op_slug != sub.op_slug
+            or attempt.task_id != (sub.run_id or sub.id)
+            or (
+                sub.action == "promote_main"
+                and (
+                    not source_run
+                    or source_run.snapshot_id != sub.snapshot_id
+                    or source_run.space_id != space_id
+                    or source_run.op_slug != sub.op_slug
+                )
+            )
+        ):
+            policy.deny(space_id, "report", "MISSING_DISPATCH", category="A")
     now = _utcnow()
     is_dispatch_error = (status or "").strip().upper() in {
         "SUBMIT_ERROR",
         "DISPATCH_ERROR",
         "ERROR",
     }
+    from app.platform.probe_budget import PENDING, settle_dispatch
+
+    if is_dispatch_error and not submission_id:
+        # A transport error cannot tell whether the remote action happened.
+        sub.status = PENDING
+        session.flush()
+        return {
+            "submission_row_id": str(sub.id),
+            "action": sub.action,
+            "queue_status": sub.queue_status,
+            "status": sub.status,
+            "score": None,
+            "replayed": False,
+        }
     sub.queue_status = "failed" if is_dispatch_error else "completed"
     if submission_id is not None:
         sub.submission_id = str(submission_id)[:80]
+    settle_dispatch(session, sub, now)
     sub.status = status[:32]
     sub.score = (
         float(score) if score is not None and math.isfinite(float(score)) else None
@@ -1936,6 +2031,7 @@ def report_judge_submission(
                     JudgeSubmission.space_id == space_id,
                     JudgeSubmission.run_id == run.id,
                     JudgeSubmission.action == "probe",
+                    JudgeSubmission.error_message != "UNVERIFIED_LOCAL_RECEIPT",
                 )
             ).all()
         )
@@ -2293,6 +2389,28 @@ def report_judge_submission(
                 or (delta_score < 0 and delta_hv > SIGN_CONFLICT_HV_EPS)
             )
             if (in_grey_zone or sign_conflict) and not clear_win:
+                if not policy.external(
+                    space_id, "grey_retest", "probe", protected=("parent",)
+                ):
+                    run.decision = "material_review"
+                    run.next_action = "halt"
+                    run.fail_reason = "material_review_required"
+                    session.flush()
+                    return dict(
+                        submission_row_id=str(sub.id),
+                        action=sub.action,
+                        status=sub.status,
+                        score=sub.score,
+                        run_decision=run.decision,
+                        next_action=run.next_action,
+                        attempts_done=1,
+                        total_attempts=1,
+                        grey_zone_retest_queued=False,
+                        base_rev=op_state.base_rev,
+                        main_best_score=live_anchor,
+                        bench_mode=op_state.bench_mode,
+                        rollback_locked=op_cfg.rollback_locked,
+                    )
                 for p in all_probes:
                     p.total_attempts = 2
                 retest_sub = JudgeSubmission(
@@ -2498,6 +2616,11 @@ def report_judge_submission(
             approved, failed_reasons = evaluate_auto_promote_main(
                 session, space_id, run
             )
+            if approved and not policy.external(
+                space_id, "promotion", "promote_main", protected=("snapshot",)
+            ):
+                approved = False
+                failed_reasons = ["material_review_required"]
             if approved:
                 promote_sub = JudgeSubmission(
                     space_id=space_id,
@@ -2853,16 +2976,25 @@ def report_judge_submission(
                     attempt_no=1,
                     total_attempts=1,
                 )
-                session.add(rollback_sub)
+                rollback_allowed = policy.external(
+                    space_id, "auto_rollback", "rollback_main", protected=("golden",)
+                )
+                if rollback_allowed:
+                    session.add(rollback_sub)
                 if op_cfg is not None:
                     op_cfg.rollback_locked = True
                     op_cfg.updated_at = now
                 if run is not None:
-                    run.decision = "rolled_back"
+                    run.decision = "rolled_back" if rollback_allowed else "material_review"
                     run.next_action = "halt"
                     run.fail_reason = (
                         f"Main judge failed/regressed (status={sub.status}, score={sub.score}, "
-                        f"hv={sub.hv}, prev_best={prev_main_best:.2f}); auto-rollback queued"
+                        f"hv={sub.hv}, prev_best={prev_main_best:.2f}); "
+                        + (
+                            "auto-rollback queued"
+                            if rollback_allowed
+                            else "rollback held for review"
+                        )
                     )[:500]
                     run.updated_at = now
                 _record_rule_feedback(
@@ -2885,10 +3017,13 @@ def report_judge_submission(
                     space_id=space_id,
                     op_slug=sub.op_slug,
                     actor_name="提测仲裁",
-                    kind="judge.auto_rollback_triggered",
+                    kind="judge.auto_rollback_triggered"
+                    if rollback_allowed
+                    else "judge.rollback_held",
                     severity="error",
                     summary=(
-                        f"{sub.op_slug} {trigger_desc}，已自动下发金快照回滚指令并开启保护锁"
+                        f"{sub.op_slug} {trigger_desc}，已开启保护锁，"
+                        + ("已自动下发金快照回滚指令" if rollback_allowed else "外发关闭，回滚需人工复核")
                     ),
                     payload={
                         "submission_row_id": str(sub.id),
@@ -2975,7 +3110,8 @@ def report_local_submission(
     *,
     op_slug: str,
     actor_name: str,
-    target_kind: str = "probe",
+    target_kind: str,
+    submission_row_id: UUID | None = None,
     submission_id: str | None = None,
     status: str,
     score: float | None = None,
@@ -3006,38 +3142,82 @@ def report_local_submission(
         raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
 
     run = session.get(ExperimentRun, run_id) if run_id is not None else None
-    if run is not None and run.space_id != space_id:
-        run = None
-
-    now = _utcnow()
-    sub = JudgeSubmission(
-        space_id=space_id,
-        op_slug=op_slug,
-        run_id=run.id if run is not None else None,
-        action="promote_main" if target_kind == "main" else "probe",
-        target_kind=target_kind,
-        snapshot_id=run.snapshot_id if run is not None else None,
-        queue_status="dispatched",
-        attempt_no=1,
-        total_attempts=1,
-        dispatched_at=now,
-    )
-    session.add(sub)
-    session.flush()
-
-    report_res = report_judge_submission(
-        session,
-        space_id,
-        sub.id,
-        submission_id=submission_id,
-        status=status,
-        score=score,
-        vis_times=vis_times,
-        best_times=best_times,
-        est_hid=est_hid,
-        hv=hv,
-        vis_score=vis_score,
-    )
+    if not run or run.space_id != space_id or run.op_slug != op_slug:
+        raise ApiError(409, "LOCAL_RUN_MISMATCH", "运行来源不符")
+    if target_kind == "main" and _is_probe_only_run(run):
+        policy.deny(space_id, "local_report", "LOCAL_PURPOSE_MISMATCH", category="A")
+    if not submission_id or not submission_id.strip():
+        raise ApiError(422, "LOCAL_RECEIPT_REQUIRED", "缺少来源回执")
+    if session.scalar(
+        select(JudgeSubmission.id).where(
+            JudgeSubmission.space_id == space_id,
+            JudgeSubmission.submission_id == submission_id,
+        )
+    ):
+        raise ApiError(409, "RECEIPT_ALREADY_BOUND", "来源回执已记录")
+    if submission_row_id is None:
+        if target_kind == "main":
+            policy.deny(space_id, "local_report", "MISSING_DISPATCH", category="A")
+        # Legacy offline readings stay visible but cannot run the promotion state machine.
+        sub = JudgeSubmission(
+            space_id=space_id,
+            op_slug=op_slug,
+            run_id=run.id,
+            action="probe",
+            target_kind="probe",
+            snapshot_id=run.snapshot_id,
+            queue_status="canceled",
+            submission_id=submission_id,
+            status=status,
+            score=score,
+            vis_times_json=vis_times or {},
+            best_times_json=best_times or {},
+            est_hid=est_hid,
+            hv=hv,
+            reported_at=_utcnow(),
+            error_message="UNVERIFIED_LOCAL_RECEIPT",
+        )
+        session.add(sub)
+        session.flush()
+        report_res = {
+            "submission_row_id": str(sub.id),
+            "acceptance": "pending",
+            "source": "unverified_local",
+        }
+    else:
+        sub = session.scalar(
+            select(JudgeSubmission)
+            .where(
+                JudgeSubmission.space_id == space_id,
+                JudgeSubmission.id == submission_row_id,
+            )
+            .with_for_update()
+        )
+        if (
+            not sub
+            or sub.run_id != run.id
+            or sub.op_slug != op_slug
+            or sub.target_kind != target_kind
+            or sub.snapshot_id != run.snapshot_id
+            or sub.queue_status != "dispatched"
+            or sub.action != ("promote_main" if target_kind == "main" else "probe")
+        ):
+            policy.deny(
+                space_id, "local_report", "LOCAL_PURPOSE_MISMATCH", category="A"
+            )
+        report_res = report_judge_submission(
+            session,
+            space_id,
+            sub.id,
+            submission_id=submission_id,
+            status=status,
+            score=score,
+            vis_times=vis_times,
+            best_times=best_times,
+            est_hid=est_hid,
+            hv=hv,
+            vis_score=vis_score,
+        )
 
     kind_zh = "主号" if target_kind == "main" else "探针"
     score_txt = f"{score:.2f}" if score is not None else "N/A"
@@ -3103,6 +3283,9 @@ def trigger_manual_rollback(
             f"Valid rollback snapshot not found for operator '{op_slug}'",
         )
 
+    policy.require_external(
+        space_id, "manual_rollback", "rollback_main", protected=("golden",)
+    )
     sub = JudgeSubmission(
         space_id=space_id,
         op_slug=op_slug,

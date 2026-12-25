@@ -1,0 +1,3 @@
+conclusion_id,scope,claim,value,observation_ids,source_ids,grade,verdict,acceptance,unknown
+c1,sample-a,rank,2,obs1,s1,C,已确认,pending,other panels
+c2,sample-a,dtype,UNTESTED,,,UNKNOWN,未知,pending,dtype

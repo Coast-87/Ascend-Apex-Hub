@@ -1,23 +1,25 @@
 ---
 name: ascend-apex-thin
 description: Ultra-thin remote-governed Ascend C 910B operator optimization workflow over Ascend Apex Hub MCP.
-version: "1.0.0"
+version: "1.1.0"
 ---
 
 # Ascend Apex Thin Skill
 
 Ascend Apex Hub is the single source of truth for workflow state, commander directives, probe facts, and blacklists. Never maintain parallel state or bypass remote governance.
 
+For questions about attributes, distributions, contributions, feasibility, sensitivity or noise, read `apex://skill/probe.md` or the installed `ascend-apex-probe` before entering the development loop. Use existing evidence first. Read-only work does not claim a lease, upload code or submit. If the guide is unavailable, report gaps and stop. No overlay or prior order grants new permissions.
+
 ## 1. Remote MCP Loop (15 Tools)
 
 1. **Inspect**: `wf_get_op_overview(op_slug?)` — read ROI rank, `base_rev`, `working_rev`, `local_frontier`, `bench_mode`, buckets, active leases.
-2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.0.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `kb_audit` (source-inspected single-variable queue), `tried_strategies`, `commander_block` (with Top-3 `active_orders`), and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
+2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.1.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `kb_audit` (source-inspected single-variable queue), `tried_strategies`, `commander_block` (with Top-3 `active_orders`), and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
 3. **Handshake & Auto Skill Sync**:
    - If `upgrade_action == "SKILL_UPGRADE_REQUIRED"`, stop editing, run `apex-edge sync-skill`, reload thin `SKILL.md`, and re-claim.
    - If `~/.gemini/config/skills/ascendc-op-contest-kit/SKILL.md` is missing (`INSTALL_REQUIRED`) or `contest_kit.action == "UPGRADE_REQUIRED"` (Hub sha256/version changed), immediately run `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed` (auto-installs on first run, auto-updates only on release change, skips if up-to-date) and reload `ascendc-op-contest-kit/SKILL.md`.
-4. **KB, Orders & Probes**: Call `wf_query_kb(...)` and `wf_query_probes(op_slug)` before coding or probing. If `commander_block.active_orders` is non-empty, call `wf_ack_order(order_id)` before executing it. Before any new probe, call `wf_reserve_probe(...)` to reuse existing facts or join in-flight probes; afterward call `wf_record_probe_result(...)`.
-5. **Heartbeat & Local Frontier Sync**: Call `wf_heartbeat(task_id, progress_note, frontier?)` before long compiles/profiling to renew lease and mirror structured `frontier` (`opt_tag`, `active_direction`, `local_metrics`, `momentum`, `recent_wins`, `recent_dead_ends`, `need_help`). On every verified local milestone (new local best or major kernel change), call `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, active_direction, local_metrics, recent_wins)` so Hub records a non-golden `working_rev` checkpoint and AI Commander follows your live code.
-6. **Submit & Poll**: Apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?, order_id?, mechanism_tags?)`, then `wf_poll_run(run_id)` until `terminal == true`.
+4. **KB, Orders & Probes**: Query `wf_query_kb` and `wf_query_probes` before coding. Acknowledge active orders with `wf_ack_order(order_id)`. Route evidence questions to `ascend-apex-probe`. Reservation and completion have no bearing on acceptance.
+5. **Heartbeat & Local Frontier Sync**: Call `wf_heartbeat(task_id, progress_note, frontier?)` before long compiles/profiling to renew lease and mirror structured `frontier` (`opt_tag`, `active_direction`, `local_metrics`, `momentum`, `recent_wins`, `recent_dead_ends`, `need_help`). On every verified local milestone (new local best or major kernel change), call `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, active_direction, local_metrics, recent_wins)` only with material-sharing permission so Hub records a non-golden `working_rev` checkpoint and AI Commander follows your live code.
+6. **Submit & Poll**: For authorized formal candidates only, apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?, order_id?, mechanism_tags?)`, then `wf_poll_run(run_id)` until `terminal == true`.
 7. **Distill / Calibrate / Release**: After a promoted win or verified regression, call `wf_propose_kb(...)` linked to `run_id`/`probe_id` so KB Curator structures it. On `CALIBRATE_BENCH`, follow Section 5 and call `wf_report_calibration(...)`. On block, saturation, or `FORCE_HANDOFF`, call `wf_release_task(task_id, reason)`.
 
 ## 2. Dynamic Governance & Commander Compliance

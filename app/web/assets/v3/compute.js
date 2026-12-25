@@ -12,8 +12,9 @@ import {
   showToast,
   state,
   tagEl,
-} from './api.js';
-import { openDiffModal, openOnboardModal } from './modals.js';
+} from './api.js?v=10';
+import { openDiffModal, openOnboardModal } from './modals.js?v=10';
+import { renderComputeBudgetLedger } from './probe-policy.js?v=10';
 
 let savedOnJumpAi = () => {};
 
@@ -307,6 +308,7 @@ function renderRunsTable(runs, onJumpAi) {
 }
 
 export async function loadComputeView({ onJumpAi } = {}) {
+  const epoch = state.workspaceEpoch;
   if (typeof onJumpAi === 'function') savedOnJumpAi = onJumpAi;
   const jumpCb = savedOnJumpAi;
   syncRunOpFilter();
@@ -315,16 +317,39 @@ export async function loadComputeView({ onJumpAi } = {}) {
   const decVal = byId('run-filter-decision').value;
   if (opVal) qs.set('op_slug', opVal);
   if (decVal) qs.set('decision', decVal);
+  const ovQs = opVal ? `?op_slug=${encodeURIComponent(opVal)}` : '';
 
-  const [nodes, judge, runsRes] = await Promise.all([
+  const [nodes, judge, runsRes, probeOv] = await Promise.all([
     apiGetOptional('/api/v1/compute/nodes'),
     apiGetOptional('/api/v1/judge/status'),
     apiGetOptional(`/api/v1/compute/runs?${qs}`),
+    apiGetOptional(`/api/v1/command-center/probe-overview${ovQs}`),
   ]);
-  state.computeCache = { nodes, judge, runs: Array.isArray(runsRes?.items) ? runsRes.items : [] };
-  renderNpuRack(nodes);
-  renderJudgeBox(judge);
-  renderRunsTable(state.computeCache.runs, jumpCb);
+  if (epoch !== state.workspaceEpoch) return;
+  if (nodes !== null) state.computeCache.nodes = nodes;
+  if (judge !== null) state.computeCache.judge = judge;
+  if (runsRes !== null) {
+    state.computeCache.runs = Array.isArray(runsRes?.items) ? runsRes.items : [];
+    state.computeCache.runsError = null;
+  } else {
+    state.computeCache.runsError = '实验流水加载失败，未覆盖已有记录';
+  }
+  renderNpuRack(state.computeCache.nodes);
+  renderJudgeBox(state.computeCache.judge);
+  renderComputeBudgetLedger(byId('compute-budget-ledger'), probeOv, {
+    errorMessage: probeOv === null ? '预算接口暂不可用，未显示假零值' : null,
+  });
+  if (runsRes === null && !state.computeCache.runs.length) {
+    const tbody = byId('runs-tbody');
+    clear(tbody);
+    const tr = el('tr');
+    const td = el('td', 'empty', state.computeCache.runsError);
+    td.colSpan = 7;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  } else {
+    renderRunsTable(state.computeCache.runs, jumpCb);
+  }
 }
 
 export function initCompute({ onJumpAi }) {

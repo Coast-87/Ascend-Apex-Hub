@@ -24,6 +24,8 @@
 
 </div>
 
+> 本分支启用 [H10 材料保护](docs/material-policy.md)与 [H11–H12 管理端与灰度迁移](docs/probe-migration-rollout.md)。使用私有平台 API、MCP 或内部 Runner 前需先配置空间身份。外部提测与模型对话暂停，原提测示例仅作接口参考。
+
 ---
 
 > **Ascend Apex Platform** 是面向昇腾（910B / CANN 9.1.0）算子竞赛团队的多机多 Agent 协同中枢。服务端严格遵循 **Zero-LLM Control Plane**（全链路确定性 Python + PostgreSQL 17 RLS，零大模型 API 调用）与 **Zero CANNJudge Cookie in DB**（评测凭证仅留本地提测机，绝不上云、绝不入库）。
@@ -117,11 +119,13 @@ flowchart LR
 | `wf_report_calibration` | 上报校准后的本地基准测试规格与验证 $\rho \ge 0.50$，解锁 `CALIBRATE_BENCH` 状态 |
 | `wf_release_task` | 主动释放当前持有的分桶租约 |
 
-### 2 个只读 Skill 资源（Resources）
+### 4 个只读 Skill 资源（Resources）
 
 | Resource URI | 说明 |
 |---|---|
 | `apex://skill/core.md` | 极薄静态内核 `skills/ascend-apex-thin/SKILL.md`（$\le 75$ 行，带版本与可选 Ed25519 签名头） |
+| `apex://skill/contest-kit.md` | 原主战包，负责算子开发、性能与候选交付 |
+| `apex://skill/probe.md` | [独立探针 Skill 与安装说明](docs/probe-skill.md)，用于证据复核和离线交接，不授予执行权限 |
 | `apex://skill/overlay.md` | 当前战队最新 `STABLE` 动态战术规则 Overlay（$\le 25$ 条、$\le 120$ 行） |
 
 ---

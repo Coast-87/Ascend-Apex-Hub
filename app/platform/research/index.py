@@ -252,7 +252,15 @@ def render(rows, q: Lookup):
     def selected(e):
         if trace is not None and e.id not in trace:
             return False
-        if q.question_id and e.question_id != q.question_id:
+        if (
+            q.question_id
+            and e.question_id != q.question_id
+            and not (
+                e.kind == "observation"
+                and isinstance(e.data.get("question_ids"), list)
+                and q.question_id in e.data["question_ids"]
+            )
+        ):
             return False
         if q.subject and e.subject != q.subject:
             return False
@@ -339,14 +347,13 @@ def render(rows, q: Lookup):
                 x["applicability"] = state.get(key, "review")
             if e.kind == "claim" and e.verdict == "unknown":
                 x["applicability"] = state.get(key, "review")
-            if e.kind == "claim" and x["applicability"] in (
-                "review",
-                "withdrawn",
-                "superseded",
-                "conflict",
-                "historical",
-            ):
-                x["usable_as_confirmed"] = False
+            if e.kind == "claim":
+                x["usable_as_confirmed"] = (
+                    x["acceptance"] == "accepted"
+                    and e.verdict == "confirmed"
+                    and e.validity == "valid"
+                    and x["applicability"] == "current"
+                )
             if e.supersedes:
                 affected = connected(entries, e.supersedes, downstream_only=True)
                 x["affected"] = {

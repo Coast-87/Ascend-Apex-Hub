@@ -26,7 +26,7 @@ RESULT_KEYS = {
 }
 
 
-def read_adapters(path: Path) -> dict[tuple[str, str], list[str]]:
+def read_adapters(path: Path) -> dict[tuple[str, str], list[str] | dict]:
     config = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not config:
         raise ValueError("适配器配置必须是包含题目和探针类型的对象")
@@ -34,7 +34,32 @@ def read_adapters(path: Path) -> dict[tuple[str, str], list[str]]:
     for op, kinds in config.items():
         if not op or not isinstance(kinds, dict) or not kinds:
             raise ValueError("每道题须明确配置探针类型")
-        for kind, argv in kinds.items():
+        for kind, config in kinds.items():
+            argv = config
+            if isinstance(config, dict):
+                keys = {
+                    "protocol_version",
+                    "evidence_version",
+                    "argv",
+                    "capabilities",
+                    "problem_types",
+                    "materials",
+                    "routes",
+                    "environments",
+                }
+                if (
+                    config.keys() != keys
+                    or config["protocol_version"] != "2"
+                    or config["evidence_version"] != "1"
+                    or any(
+                        not isinstance(config[k], list)
+                        or not config[k]
+                        or not all(isinstance(x, str) and x.strip() for x in config[k])
+                        for k in keys - {"protocol_version", "evidence_version", "argv"}
+                    )
+                ):
+                    raise ValueError("invalid explicit adapter capabilities")
+                argv = config["argv"]
             if (
                 not kind
                 or not isinstance(argv, list)
@@ -43,7 +68,7 @@ def read_adapters(path: Path) -> dict[tuple[str, str], list[str]]:
                 or not Path(argv[0]).is_absolute()
             ):
                 raise ValueError("探针适配器须配置完整 argv，首项为可执行文件绝对路径")
-            adapters[op, kind] = argv
+            adapters[op, kind] = config
     return adapters
 
 
@@ -73,6 +98,7 @@ def measure(argv: list[str], task: dict, *, timeout: float) -> dict:
         if len(output.stdout) > 100_000:
             raise ValueError("measurement result too large")
         result = json.loads(output.stdout)
+        json.dumps(result, allow_nan=False)
         if not isinstance(result, dict) or set(result) - RESULT_KEYS:
             raise ValueError("invalid measurement result")
         for key in ("score", "est_hid"):
@@ -92,10 +118,126 @@ def measure(argv: list[str], task: dict, *, timeout: float) -> dict:
         }
 
 
+PROTOCOL = "/api/v1/command-center/probe-protocol"
+
+
+def _run_v2(client, op, kind, config, timeout):
+    # Standalone and embedded Edge share the exact same negotiation path.
+    adapter = {k: v for k, v in config.items() if k != "argv"}
+    adapter.update(op_slug=op, probe_kind=kind)
+    response = client.request_json("POST", PROTOCOL + "/offers", adapter)
+    if response.get("protocol_version") != "2":
+        raise ValueError("V2 adapter requires V2 server")
+    for offer in response["items"]:
+        identity = {k: offer[k] for k in ("task_id", "attempt_id", "revision")}
+        try:
+            work = client.request_json(
+                "POST",
+                PROTOCOL + "/pickup",
+                {**adapter, **identity, "offer": offer["offer"]},
+            )
+        except EdgeError as error:
+            if error.status_code == 409:
+                continue
+            raise
+        plan = work["plan"]
+        if (
+            work != offer
+            or work["protocol_version"] != "2"
+            or work["evidence_version"] != "1"
+            or work["scope"]["op_slug"] != op
+            or work["probe_kind"] != kind
+            or plan["execution_mode"] != "device_measurement"
+            or plan["environment"] not in adapter["environments"]
+            or plan["route_ref"] not in adapter["routes"]
+            or plan["material_ref"] not in adapter["materials"]
+            or not set(plan["required_capabilities"]) <= set(adapter["capabilities"])
+            or not all(
+                q["problem_type"] in adapter["problem_types"] for q in work["questions"]
+            )
+        ):
+            raise ValueError("unapproved work")
+        receipt = "local-" + work["attempt_id"]
+        result = {
+            **identity,
+            "protocol_version": "2",
+            "evidence_version": "1",
+            "receipt": receipt,
+        }
+        try:
+            output = subprocess.run(
+                config["argv"],
+                input=json.dumps(work),
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=True,
+                env=_sanitized_subproc_env(),
+            )
+            if len(output.stdout) > 100_000:
+                raise ValueError("oversized result")
+            raw = json.loads(output.stdout)
+            json.dumps(raw, allow_nan=False)
+            if (
+                not isinstance(raw, dict)
+                or set(raw) != {"evidence_version", "observations"}
+                or raw["evidence_version"] != "1"
+                or not isinstance(raw["observations"], list)
+                or not 1 <= len(raw["observations"]) <= 64
+            ):
+                raise ValueError("invalid evidence")
+            observations = []
+            for obs in raw["observations"]:
+                if not isinstance(obs, dict) or set(obs) - {
+                    "observation_id",
+                    "question_ids",
+                    "measured_at",
+                    "value",
+                    "unit",
+                    "window",
+                    "version",
+                    "hit",
+                    "missing_reason",
+                }:
+                    raise ValueError("invalid observation")
+                observations.append(
+                    {
+                        **obs,
+                        **identity,
+                        "protocol_version": "2",
+                        "action": "observation",
+                        "request_id": work["request_id"],
+                        "source": receipt,
+                    }
+                )
+            result.update(execution="success", observations=observations)
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+            result.update(
+                execution="failed", failure=type(exc).__name__, observations=[]
+            )
+        for retry in range(3):
+            try:
+                client.request_json("POST", PROTOCOL + "/report", result)
+                return True
+            except EdgeError as error:
+                if not error.retryable or retry == 2:
+                    raise
+                time.sleep(1 + retry)
+    return False
+
+
 def run_one(
-    client: EdgeHubClient, adapters: dict[tuple[str, str], list[str]], *, timeout: float
+    client: EdgeHubClient,
+    adapters: dict[tuple[str, str], list[str] | dict],
+    *,
+    timeout: float,
 ) -> bool:
     for (op, kind), argv in adapters.items():
+        if isinstance(argv, dict):
+            if _run_v2(client, op, kind, argv, timeout):
+                return True
+            continue
         path = f"/api/v1/command-center/probe-work/{quote(op, safe='')}?kind={quote(kind, safe='')}"
         for task in client.request_json("GET", path).get("items", []):
             url = f"/api/v1/command-center/tasks/{task['id']}"

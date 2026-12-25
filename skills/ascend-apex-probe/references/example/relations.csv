@@ -1,0 +1,2 @@
+relation_id,conclusion_ids,relation
+r1,c1;c2,shared_scope_only

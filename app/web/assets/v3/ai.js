@@ -13,9 +13,16 @@ import {
   state,
   tagEl,
   taskStatusMeta,
-} from './api.js';
+} from './api.js?v=10';
 import { renderMarkdown } from '../markdown.js';
-import { openNewTaskModal } from './modals.js';
+import { openNewTaskModal } from './modals.js?v=10';
+import {
+  classifyReserveResponse,
+  renderProtocolOverviewRail,
+  renderReserveOutcomeBanner,
+  verifyCompleteResponse,
+} from './probe-tasks.js?v=10';
+import { runHandoffImport } from './research.js?v=10';
 
 let aiPollTimer = null;
 let aiLoadSeq = 0;
@@ -368,14 +375,16 @@ async function loadAiConversation() {
 }
 
 export async function loadAiRail() {
+  const epoch = state.workspaceEpoch;
   const qsOp = state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&limit=25` : '?limit=25';
+  const overviewQs = state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}` : '';
   const dirPendingQs = state.aiOpSlug
     ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=pending_approval`
     : '?status=pending_approval';
   const dirActiveQs = state.aiOpSlug
     ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=active`
     : '?status=active';
-  const [tasksRes, probesRes, pendingDirsRes, activeDirsRes, ticketsRes, dosRes] = await Promise.all([
+  const [tasksRes, probesRes, pendingDirsRes, activeDirsRes, ticketsRes, dosRes, probeOvRes] = await Promise.all([
     apiGetOptional(`/api/v1/command-center/tasks${qsOp}`),
     apiGetOptional(`/api/v1/probes${qsOp}`),
     apiGetOptional(`/api/v1/commander/directives${dirPendingQs}`),
@@ -384,7 +393,10 @@ export async function loadAiRail() {
     state.aiOpSlug
       ? apiGetOptional(`/api/v1/workflow/ops/${encodeURIComponent(state.aiOpSlug)}/dossier`)
       : Promise.resolve(null),
+    apiGetOptional(`/api/v1/command-center/probe-overview${overviewQs}`),
   ]);
+  if (epoch !== state.workspaceEpoch) return;
+  state.probeOverview = probeOvRes;
 
   // Orders pane
   byId('btn-open-new-task').hidden = !state.isCaptain;
@@ -705,38 +717,47 @@ export async function loadAiRail() {
     }
   }
 
-  // Probes pane
+  // Probes pane: protocol overview + legacy records (distinguish fetch error vs empty!)
+  renderProtocolOverviewRail(byId('rail-probe-protocol-box'), probeOvRes, {
+    onRefresh: () => loadAiRail(),
+  });
+  const pBox = byId('rail-probes-list');
   const probes = Array.isArray(probesRes?.records)
     ? probesRes.records
     : Array.isArray(probesRes?.items)
       ? probesRes.items
       : [];
-  const pBox = byId('rail-probes-list');
-  clear(pBox);
-  if (!probes.length) {
-    pBox.appendChild(el('div', 'empty', '暂无探针记录'));
+  if (probesRes === null) {
+    if (!pBox.childNodes.length) {
+      pBox.appendChild(el('div', 'empty', '探针账本加载失败，未覆盖已有数据'));
+    }
   } else {
-    for (const p of probes.slice(0, 15)) {
-      const row = el('div', 'rail-list-item');
-      const top = el('div', 'row-between');
-      top.appendChild(el('b', 'mono', `${p.op_slug || ''} · ${p.target_signature || p.probe_kind}`));
-      if (p.is_noise_only) top.appendChild(tagEl('纯噪声', 'c-muted'));
-      row.appendChild(top);
-      const rm = p.raw_metrics || {};
-      const mParts = [];
-      if (p.score !== null && p.score !== undefined) mParts.push(`分 ${fmtNum(p.score, 2)}`);
-      if (p.hv !== null && p.hv !== undefined) mParts.push(`h/v ${fmtNum(p.hv, 3)}`);
-      if (rm.paired_delta_score !== null && rm.paired_delta_score !== undefined) {
-        const s = Number(rm.paired_delta_score);
-        mParts.push(`配对Δ分 ${s >= 0 ? '+' : ''}${fmtNum(s, 2)}`);
+    clear(pBox);
+    if (!probes.length) {
+      pBox.appendChild(el('div', 'empty', '暂无探针记录'));
+    } else {
+      for (const p of probes.slice(0, 15)) {
+        const row = el('div', 'rail-list-item');
+        const top = el('div', 'row-between');
+        top.appendChild(el('b', 'mono', `${p.op_slug || ''} · ${p.target_signature || p.probe_kind}`));
+        if (p.is_noise_only) top.appendChild(tagEl('纯噪声', 'c-muted'));
+        row.appendChild(top);
+        const rm = p.raw_metrics || {};
+        const mParts = [];
+        if (p.score !== null && p.score !== undefined) mParts.push(`分 ${fmtNum(p.score, 2)}`);
+        if (p.hv !== null && p.hv !== undefined) mParts.push(`h/v ${fmtNum(p.hv, 3)}`);
+        if (rm.paired_delta_score !== null && rm.paired_delta_score !== undefined) {
+          const s = Number(rm.paired_delta_score);
+          mParts.push(`配对Δ分 ${s >= 0 ? '+' : ''}${fmtNum(s, 2)}`);
+        }
+        if (rm.paired_delta_hv !== null && rm.paired_delta_hv !== undefined) {
+          const h = Number(rm.paired_delta_hv);
+          mParts.push(`配对Δhv ${h >= 0 ? '+' : ''}${fmtNum(h, 4)}`);
+        }
+        if (mParts.length) row.appendChild(el('span', 'mono', mParts.join(' · ')));
+        if (p.conclusion) row.appendChild(el('span', '', p.conclusion));
+        pBox.appendChild(row);
       }
-      if (rm.paired_delta_hv !== null && rm.paired_delta_hv !== undefined) {
-        const h = Number(rm.paired_delta_hv);
-        mParts.push(`配对Δhv ${h >= 0 ? '+' : ''}${fmtNum(h, 4)}`);
-      }
-      if (mParts.length) row.appendChild(el('span', 'mono', mParts.join(' · ')));
-      if (p.conclusion) row.appendChild(el('span', '', p.conclusion));
-      pBox.appendChild(row);
     }
   }
 
@@ -1067,6 +1088,62 @@ export function initAi() {
     }
   });
 
+  byId('btn-toggle-handoff-form')?.addEventListener('click', () => {
+    const f = byId('probe-handoff-form');
+    if (f) f.hidden = !f.hidden;
+  });
+  byId('btn-cancel-handoff-form')?.addEventListener('click', () => {
+    const f = byId('probe-handoff-form');
+    if (f) f.hidden = true;
+  });
+  byId('btn-handoff-dryrun')?.addEventListener('click', async () => {
+    const btn = byId('btn-handoff-dryrun');
+    const subBtn = byId('probe-handoff-form')?.querySelector('button[type="submit"]');
+    const raw = byId('probe-handoff-json')?.value.trim();
+    if (!raw) return showToast('请先粘贴 A13 交接 JSON');
+    if (btn) btn.disabled = true;
+    if (subBtn) subBtn.disabled = true;
+    try {
+      const res = await runHandoffImport(raw, { dryRun: true });
+      renderReserveOutcomeBanner(byId('probe-reserve-banner'), {
+        kind: 'proceed',
+        title: 'A13 交接预演通过（未写入）',
+        message: `预计新增 ${res?.new ?? 0} 条 · 重复跳过 ${res?.duplicates ?? 0} 条`,
+      });
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+      if (subBtn) subBtn.disabled = false;
+    }
+  });
+  byId('probe-handoff-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = byId('probe-handoff-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    const dryBtn = byId('btn-handoff-dryrun');
+    const raw = byId('probe-handoff-json')?.value.trim();
+    if (!raw) return showToast('请先粘贴 A13 交接 JSON');
+    if (subBtn) subBtn.disabled = true;
+    if (dryBtn) dryBtn.disabled = true;
+    try {
+      const res = await runHandoffImport(raw, { dryRun: false });
+      renderReserveOutcomeBanner(byId('probe-reserve-banner'), {
+        kind: 'proceed',
+        title: 'A13 交接已入账（待复核）',
+        message: `新增 ${res?.new ?? 0} 条 · 重复跳过 ${res?.duplicates ?? 0} 条`,
+      });
+      form.reset();
+      form.hidden = true;
+      await loadAiRail();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
+      if (dryBtn) dryBtn.disabled = false;
+    }
+  });
+
   byId('btn-toggle-probe-form').addEventListener('click', () => {
     const f = byId('probe-record-form');
     f.hidden = !f.hidden;
@@ -1076,6 +1153,11 @@ export function initAi() {
   });
   byId('probe-record-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const form = byId('probe-record-form');
+    const subBtn = form?.querySelector('button[type="submit"]');
+    if (subBtn?.disabled) return;
+    if (subBtn) subBtn.disabled = true;
+    const banner = byId('probe-reserve-banner');
     const opSlug = byId('probe-rec-op').value;
     const scoreRaw = byId('probe-rec-score').value;
     const estRaw = byId('probe-rec-est').value;
@@ -1111,32 +1193,54 @@ export function initAi() {
           target_signature: byId('probe-rec-sig').value.trim(),
         }),
       });
-      const pid = reserved.probe_id || reserved.probe?.id || reserved.existing_record?.id;
-      if (pid) {
-        await apiFetch('/api/v1/probes/complete', {
-          method: 'POST',
-          body: JSON.stringify({
-            probe_id: pid,
-            status: 'completed',
-            score: scoreVal,
-            est_hid: estVal,
-            hv: hvVal,
-            vis_score: visVal,
-            baseline_score: baseScoreVal,
-            baseline_hv: baseHvVal,
-            node_id: nodeIdVal,
-            local_proxy: localProxyVal,
-            w_bi_ratio: wbiVal,
-            conclusion: byId('probe-rec-conclusion').value.trim(),
-          }),
-        });
+      const outcome = classifyReserveResponse(reserved);
+      if (!outcome.canComplete) {
+        // Strict D04 / H11: never use existing_record.id for completion; preserve user input!
+        renderReserveOutcomeBanner(banner, outcome);
+        showToast(outcome.title);
+        return;
       }
-      byId('probe-record-form').hidden = true;
-      byId('probe-record-form').reset();
-      showToast('探针结果已写入本题账本');
+      const completed = await apiFetch('/api/v1/probes/complete', {
+        method: 'POST',
+        body: JSON.stringify({
+          probe_id: outcome.probeId,
+          status: 'completed',
+          score: scoreVal,
+          est_hid: estVal,
+          hv: hvVal,
+          vis_score: visVal,
+          baseline_score: baseScoreVal,
+          baseline_hv: baseHvVal,
+          node_id: nodeIdVal,
+          local_proxy: localProxyVal,
+          w_bi_ratio: wbiVal,
+          conclusion: byId('probe-rec-conclusion').value.trim(),
+        }),
+      });
+      const verified = verifyCompleteResponse(completed, outcome.probeId, opSlug);
+      if (!verified.ok) {
+        renderReserveOutcomeBanner(banner, {
+          kind: 'error',
+          title: '回填未获服务端确认',
+          message: verified.reason,
+        });
+        showToast(verified.reason);
+        return;
+      }
+      renderReserveOutcomeBanner(banner, null);
+      form.hidden = true;
+      form.reset();
+      showToast(`探针结果已确认入账（状态：${verified.status}，待验收）`);
       await loadAiRail();
     } catch (err) {
+      renderReserveOutcomeBanner(banner, {
+        kind: 'error',
+        title: '提交失败（已保留表单输入）',
+        message: err.message,
+      });
       showToast(err.message);
+    } finally {
+      if (subBtn) subBtn.disabled = false;
     }
   });
 }

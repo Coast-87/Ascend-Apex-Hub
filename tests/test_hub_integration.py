@@ -35,7 +35,10 @@ from app.worker import process_one
 
 
 @pytest.fixture
-def hub(monkeypatch):
+def hub(monkeypatch, tmp_path):
+    from material_fixtures import enroll
+
+    monkeypatch.setenv("APEX_MATERIAL_POLICY_FILE", str(tmp_path / "policy.json"))
     admin_url = os.getenv("APEX_TEST_DB_URL")
     api_url = os.getenv("APEX_TEST_API_DB_URL")
     if not admin_url or not api_url:
@@ -51,7 +54,8 @@ def hub(monkeypatch):
             space, team = create_private_space(
                 database, f"space-{slug}", f"team-{slug}"
             )
-            _, token = issue_token(database, space, team, list(SCOPES))
+            agent, token = issue_token(database, space, team, list(SCOPES))
+            enroll(space, agent)
             identity.append((space, team, {"Authorization": f"Bearer {token}"}))
     with TestClient(app) as client:
         yield client, administrator, identity
@@ -501,7 +505,10 @@ def test_three_teams_submit_a_thousand_each(hub):
         space, team = create_private_space(
             database, f"load-space-{slug}", f"load-team-{slug}"
         )
-        _, token = issue_token(database, space, team, list(SCOPES))
+        from material_fixtures import enroll
+
+        agent, token = issue_token(database, space, team, list(SCOPES))
+        enroll(space, agent)
         identity.append((space, team, {"Authorization": f"Bearer {token}"}))
 
     def submit(member):
@@ -558,7 +565,28 @@ def test_command_center_supervisor_probe_round_trip(hub):
     )
     work = queued.json()["items"][0]
     assert work["source_report_id"]
-    assert work["task_kind"] == "REQUEST_PROBE"
+    assert work["task_kind"] == "COLLECT_EVIDENCE"
+    assert dispatch_one_command_center_task(engine, task_id=UUID(work["id"]))
+    with Session(engine) as db, db.begin():
+        review = cc.get_task(db, space, UUID(work["id"]))
+        assert "probe_id" not in review["result"]
+        assert (
+            len(
+                db.scalars(
+                    select(ProbeRecord).where(ProbeRecord.space_id == space)
+                ).all()
+            )
+            == 1
+        )
+        # The separate explicit V1 measurement retains the original round trip.
+        work = cc.create_task(
+            db,
+            space,
+            op_slug=op,
+            task_kind="REQUEST_PROBE",
+            title="synthetic explicit measurement",
+            target_path="sample-range",
+        )
     assert dispatch_one_command_center_task(engine, task_id=UUID(work["id"]))
 
     with Session(engine) as db, db.begin():
@@ -590,9 +618,16 @@ def test_command_center_supervisor_probe_round_trip(hub):
     )
     assert complete.status_code == 200, complete.text
     task = client.get(task_url, headers=auth).json()
-    assert task["status"] == "verified", task
+    assert task["status"] == "waiting_evidence", task
     assert task["result"]["distillation_report_id"]
-    assert probe_id in task["verification"]["evidence_refs"]
+    assert task["result"]["acceptance"] == "pending"
+    reviewed = client.post(
+        task_url + "/verify",
+        headers=auth,
+        json={"verified": True, "summary": "reviewed", "evidence_refs": [probe_id]},
+    )
+    assert reviewed.status_code == 200, reviewed.text
+    assert probe_id in reviewed.json()["verification"]["evidence_refs"]
     assert (
         client.get(
             f"/api/v1/command-center/tasks/{unrelated['id']}", headers=auth
@@ -861,7 +896,9 @@ def test_single_xray_probe_auto_opens_probe_summary_without_being_blocked(hub):
         )
 
 
-def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monkeypatch):
+def test_delayed_probe_completion_triggers_summary_without_publishing_facts(
+    hub, monkeypatch
+):
     import json
 
     from app.platform import commander, probes
@@ -996,9 +1033,8 @@ def test_delayed_probe_completion_triggers_summary_and_persists_facts(hub, monke
                 )
             ).all()
         )
-        assert len(facts) == 1
-        assert facts[0].fact_text == fact_text
-        assert facts[0].probe_record_id == probe_id
+        assert facts == []
+        assert fact_text in str(result["ticket"])
 
         reports = list(
             db.scalars(
@@ -1053,7 +1089,8 @@ def test_configured_probe_runner_claims_runs_and_reports(hub, tmp_path):
         assert run_one(client, read_adapters(config), timeout=5)
         assert not run_one(client, read_adapters(config), timeout=5)
         final = client.request_json("GET", f"/api/v1/command-center/tasks/{work['id']}")
-    assert final["status"] == "verified", final
+    assert final["status"] == "waiting_evidence", final
+    assert final["result"]["acceptance"] == "pending"
     assert final["result"]["probe_status"] == "completed"
 
 
@@ -1115,3 +1152,182 @@ def test_activity_feed_publishes_only_outer_commit(hub, monkeypatch):
             publish(db, "nested release")
         assert not pushed
     assert [e["summary"] for e in pushed] == ["outer commit", "nested release"]
+
+
+def test_probe_bundle_and_preset_review(hub, monkeypatch):
+    from app.platform import commander, probe_guidance, skill_engine
+    from app.platform.models import CommanderProfile, PromptTemplate
+
+    client, engine, [(space, _, auth), (_, _, other)] = hub
+    prefix = "/api/v1/skills/probe"
+    assert client.get(prefix + ".md").status_code in {401, 403}
+    response = client.get(prefix + "/manifest", headers=auth)
+    assert response.status_code == 200
+    manifest = response.json()
+    assert response.headers["x-skill-version"] == skill_engine.PROBE_VERSION
+    assert (
+        client.get(prefix + ".md", headers=auth).text
+        == skill_engine.read_probe_markdown()[0]
+    )
+    assert (
+        client.get(prefix + ".zip", headers=auth).content
+        == skill_engine.build_probe_bundle()[0]
+    )
+    assert manifest["file_count"] == len(manifest["file_sha256"])
+
+    route = "/api/v1/commander/templates/probe-review"
+    assert client.get("/api/v1/commander/templates", headers=auth).status_code == 200
+
+    def preview(headers):
+        response = client.post(route, headers=headers, json={})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert all(i["action"] == "current" for i in preview(auth)["items"])
+    with Session(engine) as db, db.begin():
+        preset = db.scalar(
+            select(PromptTemplate).where(
+                PromptTemplate.space_id == space,
+                PromptTemplate.template_key == "commander_breakthrough",
+            )
+        )
+        prof = db.scalar(
+            select(CommanderProfile).where(CommanderProfile.space_id == space)
+        )
+        old = "synthetic legacy"
+        preset.content_json = {"role_kind": "commander", "system_prompt": old}
+        prof.system_prompt = old
+        monkeypatch.setitem(
+            probe_guidance.LEGACY,
+            "commander_breakthrough",
+            (probe_guidance._sha(old), probe_guidance._snapshot(preset)),
+        )
+        assert probe_guidance.GUIDANCE in probe_guidance.effective_prompt(
+            prof, commander.BUILTIN_PROMPT_TEMPLATES
+        )
+        assert prof.system_prompt == old
+    before = preview(auth)
+    assert before["updated"] == 0
+    assert [r["action"] for r in before["items"]].count("replace_default") == 2
+    assert not preview(other)["items"]
+    with Session(engine) as db, db.begin():
+        preset = db.scalar(
+            select(PromptTemplate).where(
+                PromptTemplate.space_id == space,
+                PromptTemplate.template_key == "commander_breakthrough",
+            )
+        )
+        assert preset.content_json["system_prompt"] == old
+        preset.description = "private customization"
+
+    def apply(digest):
+        return client.post(
+            route, headers=auth, json={"dry_run": False, "expected_digest": digest}
+        )
+
+    assert apply(before["digest"]).status_code == 409
+    now = preview(auth)
+    assert any(r["action"] == "review_custom" for r in now["items"])
+    response = apply(now["digest"])
+    assert response.status_code == 200, response.text
+    assert response.json()["updated"] == 1
+    assert apply(preview(auth)["digest"]).json()["updated"] == 0
+    with Session(engine) as db:
+        assert (
+            db.scalar(
+                select(PromptTemplate.description).where(
+                    PromptTemplate.space_id == space,
+                    PromptTemplate.template_key == "commander_breakthrough",
+                )
+            )
+            == "private customization"
+        )
+        assert probe_guidance.GUIDANCE in db.scalar(
+            select(CommanderProfile.system_prompt).where(
+                CommanderProfile.space_id == space
+            )
+        )
+
+
+def test_probe_labels_do_not_promote_legacy_text(hub, monkeypatch):
+    from app.platform import commander, skill_engine
+    from app.platform.models import (
+        ExperimentRun,
+        LlmProvider,
+        ProbeFact,
+        ProbeRecord,
+        RuleEffectiveness,
+    )
+
+    _, engine, [(space, _, _), _] = hub
+    op = "synthetic-evidence"
+    captured = []
+
+    def propose(**kwargs):
+        captured.append(json.loads(kwargs["req_body"]["messages"][1]["content"]))
+        rules = [
+            {"op_slugs": [op], "rule_text": r, "trigger_text": "sample"}
+            for r in ("inspect timing", "探针不设次数上限")
+        ]
+        return json.dumps({"rules": rules}), "", {}, None
+
+    monkeypatch.setattr(commander, "validate_provider_base_url", lambda url, **_: url)
+    monkeypatch.setattr(commander, "decrypt_api_key", lambda _: "synthetic")
+    monkeypatch.setattr(commander, "_call_chat_completions", propose)
+    with Session(engine) as db, db.begin():
+        db.add(
+            LlmProvider(
+                space_id=space,
+                name="synthetic",
+                base_url="https://example.invalid/v1",
+                api_key_enc="synthetic",
+                default_model="synthetic",
+                is_active=True,
+            )
+        )
+        record = ProbeRecord(
+            space_id=space,
+            op_slug=op,
+            probe_kind="shape_bisect",
+            target_signature="sample",
+            status="completed",
+            is_noise_only=False,
+            conclusion="private-conclusion",
+        )
+        db.add(record)
+        db.flush()
+        for category, status in (
+            ("general", "verified"),
+            ("general", "deprecated"),
+            ("xray_summary", "verified"),
+            ("analyst_summary", "pinned"),
+        ):
+            db.add(
+                ProbeFact(
+                    space_id=space,
+                    op_slug=op,
+                    category=category,
+                    status=status,
+                    fact_text=f"private-text-{category}-{status}",
+                    target_signature="sample",
+                    probe_record_id=record.id,
+                )
+            )
+        db.flush()
+        result = skill_engine.propose_skill_rules_with_llm(db, space)
+        assert result["proposed_count"] == 0 and not captured
+        run = ExperimentRun(space_id=space, op_slug=op, decision="gate_failed")
+        db.add(run)
+        db.flush()
+        result = skill_engine.propose_skill_rules_with_llm(db, space)
+        assert result["proposed_count"] == 1
+        assert len(captured[0]["probe_facts"]) == 1
+        assert "private-" not in json.dumps(captured)
+        rule = db.scalar(
+            select(RuleEffectiveness).where(
+                RuleEffectiveness.space_id == space,
+                RuleEffectiveness.rule_text == "inspect timing",
+            )
+        )
+        assert rule.state == "NEEDS_REVIEW"
+        assert rule.evidence_ids_json == [str(run.id)]

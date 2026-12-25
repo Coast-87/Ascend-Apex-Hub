@@ -341,7 +341,8 @@ def test_executor_auto_dispatch_single_op_low_risk() -> None:
         request_command=True,
     )
     by_kind = {t["task_kind"]: t for t in out["task_previews"]}
-    assert by_kind["REQUEST_PROBE"]["execution_status"] == "queued"
+    assert by_kind["REQUEST_PROBE"]["execution_status"] == "proposed"
+    assert by_kind["REQUEST_PROBE"]["approval_status"] == "pending"
     assert by_kind["RUN_EXPERIMENT"]["risk"] == "high"
     assert by_kind["RUN_EXPERIMENT"]["approval_status"] == "pending"
     assert by_kind["BAN_HYPOTHESIS"]["risk"] == "high"
@@ -369,6 +370,7 @@ def test_coder_worker_select_validate_and_round(monkeypatch) -> None:
                 {
                     "order_id": str(uuid4()),
                     "title": "Enable MIX_AIV_1_0",
+                    "task_kind": "RUN_EXPERIMENT",
                     "target_path": "op_host/ctc.cpp",
                     "mechanism_tags": ["mix_aiv_1_0"],
                     "status": "queued",

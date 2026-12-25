@@ -639,7 +639,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             f"[OK] Recorded PROBE #{data['probe_count']} {args.tag} | score={plat} vis={vis_mean} hid={est_hid}"
         )
         print(
-            "[INFO] Remember to sync distilled facts via Hub MCP wf_record_probe_result for team-wide dedup & reuse (no hard probe cap)."
+            "[INFO] Review evidence with ascend-apex-probe. This local count is not a budget or an acceptance decision."
         )
         return 0
 
@@ -746,7 +746,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(
         f"Op: {data['op']} | Best: {data.get('best_tag')} "
         f"(plat={data.get('best_platform_score')}, h/v={data.get('best_hv_ratio')}, norm={data.get('best_norm_score')}) | "
-        f"Evals: {len(evals)} (keep={keeps}, rev={reverts}) | Probes: {data.get('probe_count', 0)} (unlimited, team-dedup)"
+        f"Evals: {len(evals)} (keep={keeps}, rev={reverts}) | Probes: {data.get('probe_count', 0)} (local entries, not remaining budget)"
     )
     print(
         f"No-Gain Streak: {data.get('consecutive_no_gain', 0)}/2 {'[CIRCUIT BREAKER -> STAGE 3.5]' if data.get('consecutive_no_gain', 0) >= 2 else '[OK]'}"
@@ -760,7 +760,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Ascend C contest denoised ledger, scorer & correlation auditor (v2.5)"
+        description="Ascend C contest denoised ledger, scorer & correlation auditor (v2.6)"
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -829,7 +829,7 @@ def main() -> int:
     p_rec.add_argument(
         "--is-probe",
         action="store_true",
-        help="Mark as X-Ray delay probe (excluded from circuit breaker; sync to Hub via wf_record_probe_result)",
+        help="Mark a diagnostic observation (excluded from circuit breaker, review via ascend-apex-probe)",
     )
     p_rec.add_argument("--local-us", type=float, default=None)
     p_rec.add_argument("--local-proxy", type=float, default=None)

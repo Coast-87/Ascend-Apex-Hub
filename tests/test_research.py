@@ -530,12 +530,15 @@ def test_real_ledger_binding_and_rls(platform_hub, monkeypatch):
         db.add(r)
         db.flush()
         rid = str(r.id)
-        _, token = issue_token(
+        agent, token = issue_token(
             db, sid, tid, ["knowledge:read", "proposals:write"], label="contributor"
         )
-        _, write_only = issue_token(
+        writer, write_only = issue_token(
             db, sid, tid, ["proposals:write"], label="write-only"
         )
+    from material_fixtures import enroll
+
+    enroll(sid, agent, writer)
     member = {"Authorization": "Bearer " + token}
     monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "synthetic")
     monkeypatch.setenv("APEX_RESEARCH_COMPETITION_ID", "demo")
@@ -859,3 +862,155 @@ def test_partial_solutions_only_certify_common_attributes(platform_hub):
         ).status_code
         == 422
     )
+
+
+def test_native_ordinary_feedback_and_corrections(platform_hub, monkeypatch):
+    """Historical intake, a prospective freeze, two real-shaped synthetic rows, then withdrawal."""
+    from datetime import datetime, timezone
+
+    from sqlalchemy.orm import Session
+
+    from app.platform import probe_budget
+    from app.platform.models import (
+        ExperimentRun,
+        JudgeSubmission,
+        JudgeSubmitter,
+        OpConfig,
+        OpSnapshot,
+    )
+
+    client, admin, teams = platform_hub
+    space, _, headers, _ = teams[0]
+    monkeypatch.setenv("APEX_RESEARCH_PLATFORM", SCOPE["platform"])
+    monkeypatch.setenv("APEX_RESEARCH_COMPETITION_ID", SCOPE["competition_id"])
+
+    def now():
+        return datetime.now(timezone.utc)
+
+    with Session(admin) as db, db.begin():
+        db.add(
+            OpConfig(
+                space_id=space, op_slug="demo", display_name="Demo", problem_id="1"
+            )
+        )
+        actor = JudgeSubmitter(space_id=space, kind="main", label="fixture")
+        db.add(actor)
+        db.flush()
+        actor_id = actor.id
+
+    def receipt(i, version, diagnostic=False, restore=False):
+        with Session(admin) as db, db.begin():
+            actor = db.get(JudgeSubmitter, actor_id)
+            snap = OpSnapshot(
+                space_id=space,
+                op_slug="demo",
+                rev=i,
+                materialized_sha256=version,
+                archive_sha256="c" * 64,
+            )
+            db.add(snap)
+            db.flush()
+            run = ExperimentRun(
+                space_id=space,
+                op_slug="demo",
+                snapshot_id=snap.id,
+                strategy_tag="probe_only:custom" if diagnostic else "experiment",
+            )
+            db.add(run)
+            db.flush()
+            sub = JudgeSubmission(
+                space_id=space,
+                op_slug="demo",
+                submitter_id=actor_id,
+                submission_id="main-" + str(i),
+                snapshot_id=snap.id,
+                run_id=run.id,
+                queue_status="completed",
+                target_kind="main",
+                action="rollback_main" if restore else "promote_main",
+                status="Pass",
+                score=60 + i,
+                vis_times_json={"one": 3},
+                best_times_json={"one": 2},
+                dispatched_at=now(),
+                reported_at=now(),
+            )
+            db.add(sub)
+            db.flush()
+            assert probe_budget.reserve_dispatch(db, sub, actor, now()) == "reserved"
+            probe_budget.settle_dispatch(db, sub, now())
+            return str(sub.id)
+
+    def ref(k, sid):
+        return item(
+            k,
+            "snapshot",
+            dict(judge_submission_id=sid, rule_id="r", testset_id="panel"),
+            at=now().isoformat(),
+            depends_on=["r"],
+        )
+
+    raw = handoff()
+    for dry in (True, False, False):
+        resp = client.post(
+            URL + "handoff", headers=headers, json=dict(raw, dry_run=dry)
+        )
+        assert resp.status_code == 200, resp.text
+    assert resp.json()["new"] == 0
+    src = panel()
+    a, b = "a" * 64, "b" * 64
+    src[1] = ref("base", receipt(1, a))
+    src[2]["data"]["version_hash"] = a
+    src[3]["data"]["version_hash"] = b
+    res = post(client, headers, src)
+    assert res.status_code == 200, res.text
+    p = prediction()
+    p["available_at"] = now().isoformat()
+    p["data"].update(
+        kind="prospective",
+        data_cutoff=p["available_at"],
+        baseline_hash=a,
+        candidate_hash=b,
+    )
+    res = post(client, headers, [p])
+    assert (
+        res.status_code == 200 and res.json()["results"]["p"]["candidate_hash"] == b
+    ), res.text
+    bad = ref("diagnostic", receipt(2, b, diagnostic=True))
+    assert post(client, headers, [bad]).status_code == 422
+    good = ref("cand", receipt(3, b))
+    forged = deepcopy(good)
+    forged["data"]["actual_score"] = 100
+    assert post(client, headers, [forged]).status_code == 422
+
+    def feedback(k, v):
+        return calc(
+            k,
+            "feedback",
+            dict(prediction="p", baseline="base", candidate=v),
+            at=now().isoformat(),
+        )
+
+    restored = ref("restored", receipt(4, b, restore=True))
+    res = post(
+        client,
+        headers,
+        [good, feedback("f", "cand"), restored, feedback("rf", "restored")],
+    )
+    assert res.status_code == 200, res.text
+    out = res.json()["results"]
+    assert out["f"]["actual_delta"] == 2 and out["f"]["receipt_basis"] == "native", out
+    assert out["rf"]["missing"]
+    correction = item(
+        "fix",
+        "revision",
+        {"action": "withdraw"},
+        at=now().isoformat(),
+        supersedes="cand",
+        reason="wrong reference",
+    )
+    assert post(client, headers, [correction]).status_code == 200
+    assert post(client, headers, [feedback("again", "cand")]).json()["results"][
+        "again"
+    ]["missing"]
+    assert read(client, headers, view="prediction_review")["items"]

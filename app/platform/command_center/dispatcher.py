@@ -32,44 +32,25 @@ from app.platform.models import (
 
 logger = logging.getLogger(__name__)
 
-PROBE_KINDS = frozenset(
-    {
-        "request_probe",
-        "probe",
-        "hidden_score",
-        "shape_bisect",
-        "cold_scalar",
-        "node_noise",
-        "ab_verify",
-    }
-)
-EXPERIMENT_KINDS = frozenset(
-    {
+
+def classify_task_kind(task_kind: str, title: str = "", goal: str = "") -> str:
+    """V1 routes only explicit types. Descriptions never authorize execution."""
+    from app.platform.probe_protocol import kind, legacy_mode
+
+    mode = legacy_mode(task_kind)
+    if mode == "device_measurement":
+        return "probe"
+    if mode in {"review_only", "plan_only", "local_analysis", "historical_import"}:
+        return "collect_evidence"
+    if mode == "verification":
+        return "verify"
+    if kind(task_kind) in {
         "run_experiment",
         "experiment",
         "candidate",
         "submit_candidate",
-    }
-)
-
-
-def classify_task_kind(task_kind: str, title: str = "", goal: str = "") -> str:
-    """Map free-form task labels onto one of the durable execution adapters."""
-    raw = (
-        " ".join((str(task_kind or ""), str(title or ""), str(goal or "")))
-        .strip()
-        .lower()
-    )
-    normalized = raw.replace("-", "_").replace(" ", "_")
-    explicit = str(task_kind or "").strip().lower().replace("-", "_").replace(" ", "_")
-    if explicit == "collect_evidence":
-        return "collect_evidence"
-    if explicit in PROBE_KINDS or (explicit in {"", "work"} and "探针" in raw):
-        return "probe"
-    if explicit in EXPERIMENT_KINDS:
+    }:
         return "experiment"
-    if "verify" in normalized or "验收" in raw:
-        return "verify"
     return "manual"
 
 
@@ -209,6 +190,7 @@ def _finish_probe_task(
     result = {
         "probe_id": str(record.id),
         "probe_status": record.status,
+        "acceptance": "pending",
         "distillation_report_id": report["id"],
     }
     evidence_refs = [str(record.id), report["id"]]
@@ -236,17 +218,6 @@ def _finish_probe_task(
         evidence_refs=evidence_refs,
         failure_reason=summary if not measured else "",
     )
-    if measured:
-        cc.verify_task(
-            session,
-            task.space_id,
-            task.id,
-            passed=True,
-            actor_id=agent_id,
-            op_slug=task.op_slug,
-            summary=summary,
-            evidence_refs=evidence_refs,
-        )
     cc._set_presence(
         session,
         task.space_id,
@@ -314,6 +285,7 @@ def _reconcile_one_probe_task(session: Session) -> bool:
                 ("queued", "acknowledged", "running", "waiting_evidence")
             ),
             CommandCenterTask.approval_status.in_(("approved", "not_required")),
+            CommandCenterTask.result_json["acceptance"].as_string().is_(None),
             ProbeRecord.status.in_(("completed", "failed", "cancelled")),
         )
         .order_by(CommandCenterTask.updated_at.asc())
@@ -423,6 +395,7 @@ def list_probe_work(
             CommandCenterTask.result_json["handoff"].as_string()
             == "awaiting_probe_executor",
             ProbeRecord.status == "reserved",
+            probes._active_in_flight_clause(cc._now()),
             or_(
                 CommandCenterTask.expires_at.is_(None),
                 CommandCenterTask.expires_at > cc._now(),
@@ -459,9 +432,27 @@ def claim_probe_execution(
         )
         .with_for_update()
     )
-    if record is None or record.status != "reserved":
+    if record is None or record.status != "reserved" or record.run_id is not None:
         raise ApiError(409, "PROBE_NOT_CLAIMABLE", "探针已领取、结束或不存在")
     task = cc._load_task(session, space_id, task_id)
+    if (
+        classify_task_kind(task.task_kind) != "probe"
+        or task.target_agent_id not in ("", actor_id, probe_agent_id(task.op_slug))
+        or (task.source_report_id and task.target_path.startswith("stagnation_diag:"))
+        or task.approval_status not in ("approved", "not_required")
+        or not probes._is_in_flight_record(record, cc._now())
+    ):
+        raise ApiError(409, "PROBE_NOT_CLAIMABLE", "探针授权或预约已失效")
+    directive_id = (task.result_json or {}).get("legacy_directive_id")
+    if directive_id:
+        directive = session.get(CommanderDirective, UUID(str(directive_id)))
+        if (
+            not directive
+            or directive.space_id != space_id
+            or directive.op_slug != task.op_slug
+            or directive.status != "active"
+        ):
+            raise ApiError(409, "PROBE_NOT_CLAIMABLE", "关联授权已撤销")
     if task.status != "waiting_evidence" or (
         task.expires_at is not None and task.expires_at <= cc._now()
     ):
@@ -475,6 +466,10 @@ def claim_probe_execution(
         raise ApiError(409, "PROBE_NOT_CLAIMABLE", "本题已暂停等待人工处理")
     record.status = "running"
     record.author_name = actor_id[:80]
+    record.raw_metrics_json = {
+        **(record.raw_metrics_json or {}),
+        "_author_agent_id": actor_id,
+    }
     task.target_agent_id = actor_id
     return cc.report_task_result(
         session,
@@ -537,7 +532,7 @@ def distill_probe_report(
         summary=summary,
         facts=facts,
         evidence_refs=[str(record.id)],
-        confidence="medium" if record.is_noise_only else "high",
+        confidence="medium",
         priority=60,
         agent_status="reporting",
         metadata={
@@ -590,6 +585,8 @@ def close_linked_command_task(
     if task is None:
         return False
     agent = task.target_agent_id or run.agent_id or actor_id
+    if classify_task_kind(task.task_kind) != "experiment":
+        return False
     if task.status == "queued":
         cc.ack_task(session, space_id, task.id, agent_id=agent, op_slug=task.op_slug)
     passed = run.decision in _RUN_VERIFIED_DECISIONS
@@ -742,6 +739,7 @@ def _reap_one_stale_active_task(session: Session) -> bool:
                     ProbeRecord.space_id == stale.space_id,
                     ProbeRecord.id == UUID(str(linked_probe_id)),
                     ProbeRecord.status == "reserved",
+                    ProbeRecord.run_id.is_(None),
                 )
                 .with_for_update(skip_locked=True)
             )
@@ -819,6 +817,9 @@ def dispatch_one_command_center_task(engine, *, task_id: UUID | None = None) -> 
             )
             return True
         kind = classify_task_kind(task.task_kind, task.title, task.goal)
+        # Old, queued stagnation advice carries an explicit read-only target.
+        if task.source_report_id and task.target_path.startswith("stagnation_diag:"):
+            kind = "collect_evidence"
         agent_id = task.target_agent_id or (
             probe_agent_id(task.op_slug) if kind == "probe" else "dispatcher"
         )

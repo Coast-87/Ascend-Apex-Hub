@@ -38,38 +38,27 @@ RESERVED_TTL_MINUTES = 15
 
 
 def _active_in_flight_clause(now: datetime):
-    """SQL predicate matching active in-flight probes (reserved<=15m unstarted, running<=45m)."""
-    reserved_cutoff = now - timedelta(minutes=RESERVED_TTL_MINUTES)
-    running_cutoff = now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    """Only unstarted reservations expire. An uncertain dispatch stays in flight."""
     return or_(
+        ProbeRecord.status == "running",
         and_(
             ProbeRecord.status == "reserved",
-            ProbeRecord.run_id.is_(None),
-            ProbeRecord.created_at >= reserved_cutoff,
-        ),
-        and_(
-            ProbeRecord.status == "reserved",
-            ProbeRecord.run_id.is_not(None),
-            ProbeRecord.created_at >= running_cutoff,
-        ),
-        and_(
-            ProbeRecord.status == "running",
-            ProbeRecord.created_at >= running_cutoff,
+            or_(
+                ProbeRecord.run_id.is_not(None),
+                ProbeRecord.created_at >= now - timedelta(minutes=RESERVED_TTL_MINUTES),
+            ),
         ),
     )
 
 
 def _is_in_flight_record(rec: ProbeRecord, now: datetime) -> bool:
-    if rec.status not in {"reserved", "running"} or rec.created_at is None:
+    if rec.status == "running" or (rec.status == "reserved" and rec.run_id is not None):
+        return True
+    if rec.status != "reserved" or rec.created_at is None:
         return False
-    created = (
-        rec.created_at.astimezone(UTC)
-        if rec.created_at.tzinfo is not None
-        else rec.created_at.replace(tzinfo=UTC)
-    )
-    if rec.status == "reserved" and rec.run_id is None:
-        return created >= now - timedelta(minutes=RESERVED_TTL_MINUTES)
-    return created >= now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
+    return (
+        rec.created_at if rec.created_at.tzinfo else rec.created_at.replace(tzinfo=UTC)
+    ) >= now - timedelta(minutes=RESERVED_TTL_MINUTES)
 
 
 def _utcnow() -> datetime:
@@ -126,6 +115,9 @@ def _reusable_probe_conditions():
         ProbeRecord.status == "completed",
         ProbeRecord.is_noise_only.is_(False),
         ~ProbeRecord.raw_metrics_json.has_key("_judge_sample"),
+        ProbeRecord.raw_metrics_json["_origin"]
+        .as_string()
+        .is_distinct_from("historical_import"),
     )
 
 
@@ -270,6 +262,72 @@ def query_probes(
     }
 
 
+def soft_limit(session, space_id, clean_op, now):
+    """Legacy UX cap. Explicit retries never bypass the independent hard limits."""
+    from app.platform.models import OpConfig, ProbeAttempt
+    from app.platform.ranking import default_soft_probe_cap
+
+    op_cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+        )
+    )
+    if op_cfg is not None:
+        cfg_prof = (
+            op_cfg.bench_profile_json
+            if isinstance(op_cfg.bench_profile_json, dict)
+            else {}
+        )
+        soft_cap = cfg_prof.get("soft_probe_cap")
+        if not isinstance(soft_cap, int) or isinstance(soft_cap, bool):
+            soft_cap = default_soft_probe_cap(op_cfg.difficulty_weight)
+        if isinstance(soft_cap, int) and soft_cap > 0:
+            used_count = int(
+                session.scalar(
+                    select(func.count(ProbeRecord.id)).where(
+                        ProbeRecord.space_id == space_id,
+                        ProbeRecord.op_slug == clean_op,
+                        ProbeRecord.is_noise_only.is_(False),
+                        or_(
+                            ProbeRecord.status == "completed",
+                            and_(
+                                ProbeRecord.status.in_(("reserved", "running")),
+                                _active_in_flight_clause(now),
+                            ),
+                        ),
+                        ~ProbeRecord.raw_metrics_json.has_key("_judge_sample"),
+                    )
+                )
+                or 0
+            )
+            used_count += int(
+                session.scalar(
+                    select(func.count(ProbeAttempt.id)).where(
+                        ProbeAttempt.space_id == space_id,
+                        ProbeAttempt.op_slug == clean_op,
+                        ProbeAttempt.state != "released",
+                        ProbeAttempt.origin == "protocol",
+                    )
+                )
+                or 0
+            )
+            if used_count >= soft_cap:
+                return {
+                    "ok": False,
+                    "action": "SOFT_PROBE_CAP_REACHED",
+                    "reused": False,
+                    "error_code": "SOFT_PROBE_CAP_REACHED",
+                    "probe_count": used_count,
+                    "soft_probe_cap": soft_cap,
+                    "message": (
+                        f"{clean_op} 已触及探针软上限（{used_count}/{soft_cap}），"
+                        "请优先将配额留给 ×3/×2 高权重题；若确需突破请传 force=true。"
+                    ),
+                }
+
+    return None
+
+
 def reserve_probe(
     session: Session,
     space_id: UUID,
@@ -301,43 +359,39 @@ def reserve_probe(
     clean_tags = [
         str(t).strip().lower()[:40] for t in (mechanism_tags or []) if str(t).strip()
     ][:6]
-    from app.platform.brain_tools import is_xray_probe
+    from app.platform import commander as commander_svc
 
-    is_xray_probe_flag = is_xray_probe(kind, sig)
-    if not is_xray_probe_flag:
-        from app.platform import commander as commander_svc
-
-        banned = commander_svc.check_banned_hypothesis(
-            session,
-            space_id,
-            clean_op,
-            target_signature=sig,
-            hypothesis=hypothesis,
-            mechanism_tags=clean_tags,
-        )
-        if banned is not None:
-            if not override_ban:
-                raise ApiError(
-                    409,
-                    "HYPOTHESIS_BANNED",
-                    f"已被生效中的 BAN_HYPOTHESIS 指令拦截（{banned['title']}，"
-                    f"命中标签={','.join(banned['matched_tags'])}）。"
-                    f"若确有全新证据需复验，请显式传 override_ban=true。",
-                )
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=clean_op,
-                actor_name=(author_name or "Agent").strip()[:80],
-                kind="probe.ban_overridden",
-                severity="warn",
-                summary=f"覆盖 BAN_HYPOTHESIS 预约探针 {clean_op} · {sig}（原禁令：{banned['title']}）",
-                payload={
-                    "directive_id": banned["directive_id"],
-                    "target_signature": sig,
-                    "matched_tags": banned["matched_tags"],
-                },
+    banned = commander_svc.check_banned_hypothesis(
+        session,
+        space_id,
+        clean_op,
+        target_signature=sig,
+        hypothesis=hypothesis,
+        mechanism_tags=clean_tags,
+    )
+    if banned is not None:
+        if not override_ban:
+            raise ApiError(
+                409,
+                "HYPOTHESIS_BANNED",
+                f"已被生效中的 BAN_HYPOTHESIS 指令拦截（{banned['title']}，"
+                f"命中标签={','.join(banned['matched_tags'])}）。"
+                f"若确有全新证据需复验，请显式传 override_ban=true。",
             )
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=clean_op,
+            actor_name=(author_name or "Agent").strip()[:80],
+            kind="probe.ban_overridden",
+            severity="warn",
+            summary=f"覆盖 BAN_HYPOTHESIS 预约探针 {clean_op} · {sig}（原禁令：{banned['title']}）",
+            payload={
+                "directive_id": banned["directive_id"],
+                "target_signature": sig,
+                "matched_tags": banned["matched_tags"],
+            },
+        )
     if directive_id is not None:
         from app.platform.models import CommanderDirective
 
@@ -363,8 +417,6 @@ def reserve_probe(
         {"lock_key": f"probe:{space_id}:{clean_op}:{kind}:{environment_key}:{sig}"},
     )
     now = _utcnow()
-    cutoff = now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
-    reserved_cutoff = now - timedelta(minutes=RESERVED_TTL_MINUTES)
     clean_author = (author_name or "Agent").strip()[:80]
     clean_agent_id = (agent_id or "").strip()[:120]
     scope_conditions = (
@@ -374,39 +426,7 @@ def reserve_probe(
         ProbeRecord.target_signature == sig,
         _probe_environment_matches(environment_key),
     )
-    # Expire stale in-flight reservations: unstarted reserved probes expire in 15m, running in 45m
-    stale_recs = list(
-        session.scalars(
-            select(ProbeRecord)
-            .where(
-                *scope_conditions,
-                or_(
-                    and_(
-                        ProbeRecord.status == "reserved",
-                        ProbeRecord.run_id.is_(None),
-                        ProbeRecord.created_at < reserved_cutoff,
-                    ),
-                    and_(
-                        ProbeRecord.status.in_(("reserved", "running")),
-                        ProbeRecord.created_at < cutoff,
-                    ),
-                ),
-            )
-            .with_for_update()
-        ).all()
-    )
-    for sr in stale_recs:
-        was_unstarted = sr.status == "reserved" and sr.run_id is None
-        sr.status = "cancelled"
-        if not sr.conclusion:
-            sr.conclusion = (
-                f"未启动的探针预约超过 {RESERVED_TTL_MINUTES} 分钟未提交，已自动释放"
-                if was_unstarted
-                else f"探针预约超过 {IN_FLIGHT_TTL_MINUTES} 分钟未回流，已自动释放"
-            )
-        sr.updated_at = now
-    if stale_recs:
-        session.flush()
+    _release_unstarted(session, now, *scope_conditions)
 
     if not force:
         completed_rec = session.scalar(
@@ -415,6 +435,66 @@ def reserve_probe(
             .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
             .limit(1)
         )
+    in_flight = session.scalar(
+        select(ProbeRecord)
+        .where(
+            *scope_conditions,
+            ProbeRecord.status.in_(("reserved", "running")),
+            _active_in_flight_clause(now),
+        )
+        .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    if in_flight is not None:
+        stored_agent_id = str(
+            (in_flight.raw_metrics_json or {}).get("_author_agent_id") or ""
+        ).strip()
+        is_owner = (bool(clean_agent_id) and stored_agent_id == clean_agent_id) or (
+            not stored_agent_id
+            and bool(clean_author)
+            and (in_flight.author_name or "").strip() == clean_author
+        )
+        probe_id_matches = probe_id is None or in_flight.id == probe_id
+        own_reservation = (
+            claim_own_reserved
+            and in_flight.status == "reserved"
+            and in_flight.run_id is None
+            and is_owner
+            and probe_id_matches
+        )
+        if own_reservation:
+            in_flight.status = "running"
+            if hypothesis and not in_flight.hypothesis:
+                in_flight.hypothesis = (hypothesis or "").strip()[:400]
+            merged_rm = dict(in_flight.raw_metrics_json or {})
+            if clean_agent_id and not stored_agent_id:
+                merged_rm["_author_agent_id"] = clean_agent_id
+            if directive_id is not None:
+                wo_box = dict(merged_rm.get("_work_order") or {})
+                wo_box.setdefault("directive_id", str(directive_id))
+                merged_rm["_work_order"] = wo_box
+            in_flight.raw_metrics_json = merged_rm
+            in_flight.updated_at = now
+            session.flush()
+            return {
+                "action": "RESERVED",
+                "reused": False,
+                "claimed_existing_reservation": True,
+                "probe": _serialize_record(in_flight),
+                "message": "已接管本人刚预约的探针并推进至执行队列，无需重复预约。",
+            }
+        return {
+            "action": "IN_FLIGHT_WAIT",
+            "reused": True,
+            "message": (
+                f"队友/Agent（{in_flight.author_name or '未知'}）正在执行相同探针「{sig}」，"
+                "请等待共享结果，避免撞车浪费。"
+            ),
+            "in_flight_record": _serialize_record(in_flight),
+        }
+
+    if not force:
         existing_facts = list(
             session.scalars(
                 select(ProbeFact)
@@ -442,116 +522,10 @@ def reserve_probe(
                 "existing_facts": [_serialize_fact(f) for f in existing_facts],
             }
 
-        in_flight = session.scalar(
-            select(ProbeRecord)
-            .where(
-                *scope_conditions,
-                ProbeRecord.status.in_(("reserved", "running")),
-                ProbeRecord.created_at >= cutoff,
-            )
-            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
-            .limit(1)
-            .with_for_update()
-        )
-        if in_flight is not None:
-            stored_agent_id = str(
-                (in_flight.raw_metrics_json or {}).get("_author_agent_id") or ""
-            ).strip()
-            is_owner = (bool(clean_agent_id) and stored_agent_id == clean_agent_id) or (
-                not stored_agent_id
-                and bool(clean_author)
-                and (in_flight.author_name or "").strip() == clean_author
-            )
-            probe_id_matches = probe_id is None or in_flight.id == probe_id
-            own_reservation = (
-                claim_own_reserved
-                and in_flight.status == "reserved"
-                and in_flight.run_id is None
-                and is_owner
-                and probe_id_matches
-            )
-            if own_reservation:
-                in_flight.status = "running"
-                if hypothesis and not in_flight.hypothesis:
-                    in_flight.hypothesis = (hypothesis or "").strip()[:400]
-                merged_rm = dict(in_flight.raw_metrics_json or {})
-                if clean_agent_id and not stored_agent_id:
-                    merged_rm["_author_agent_id"] = clean_agent_id
-                if directive_id is not None:
-                    wo_box = dict(merged_rm.get("_work_order") or {})
-                    wo_box.setdefault("directive_id", str(directive_id))
-                    merged_rm["_work_order"] = wo_box
-                in_flight.raw_metrics_json = merged_rm
-                in_flight.updated_at = now
-                session.flush()
-                return {
-                    "action": "RESERVED",
-                    "reused": False,
-                    "claimed_existing_reservation": True,
-                    "probe": _serialize_record(in_flight),
-                    "message": "已接管本人刚预约的探针并推进至执行队列，无需重复预约。",
-                }
-            return {
-                "action": "IN_FLIGHT_WAIT",
-                "reused": True,
-                "message": (
-                    f"队友/Agent（{in_flight.author_name or '未知'}）正在执行相同探针「{sig}」，"
-                    "请等待共享结果，避免撞车浪费。"
-                ),
-                "in_flight_record": _serialize_record(in_flight),
-            }
-
-    # Advantage 1 (Round-2 fix HIGH #1): Enforce soft_probe_cap AFTER dedup/in-flight reuse and stale expiry
-    if not force and not is_xray_probe_flag:
-        from app.platform.models import OpConfig
-        from app.platform.ranking import default_soft_probe_cap
-
-        op_cfg = session.scalar(
-            select(OpConfig).where(
-                OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
-            )
-        )
-        if op_cfg is not None:
-            cfg_prof = (
-                op_cfg.bench_profile_json
-                if isinstance(op_cfg.bench_profile_json, dict)
-                else {}
-            )
-            soft_cap = cfg_prof.get("soft_probe_cap")
-            if not isinstance(soft_cap, int) or isinstance(soft_cap, bool):
-                soft_cap = default_soft_probe_cap(op_cfg.difficulty_weight)
-            if isinstance(soft_cap, int) and soft_cap > 0:
-                used_count = int(
-                    session.scalar(
-                        select(func.count(ProbeRecord.id)).where(
-                            ProbeRecord.space_id == space_id,
-                            ProbeRecord.op_slug == clean_op,
-                            ProbeRecord.is_noise_only.is_(False),
-                            or_(
-                                ProbeRecord.status == "completed",
-                                and_(
-                                    ProbeRecord.status.in_(("reserved", "running")),
-                                    ProbeRecord.created_at >= cutoff,
-                                ),
-                            ),
-                            ~ProbeRecord.raw_metrics_json.has_key("_judge_sample"),
-                        )
-                    )
-                    or 0
-                )
-                if used_count >= soft_cap:
-                    return {
-                        "ok": False,
-                        "action": "SOFT_PROBE_CAP_REACHED",
-                        "reused": False,
-                        "error_code": "SOFT_PROBE_CAP_REACHED",
-                        "probe_count": used_count,
-                        "soft_probe_cap": soft_cap,
-                        "message": (
-                            f"{clean_op} 已触及探针软上限（{used_count}/{soft_cap}），"
-                            "请优先将配额留给 ×3/×2 高权重题；若确需突破请传 force=true。"
-                        ),
-                    }
+    if not force:
+        capped = soft_limit(session, space_id, clean_op, now)
+        if capped:
+            return capped
 
     wo_meta: dict[str, Any] = {}
     if directive_id is not None:
@@ -757,8 +731,10 @@ def complete_probe(
     baseline_score: float | None = None,
     baseline_hv: float | None = None,
     node_id: str | None = None,
+    reporting_agent: str | None = None,
+    judge_source: bool = False,
 ) -> dict[str, Any]:
-    """Record probe outcome and distill permanent shared facts into probe_facts."""
+    """Record an execution outcome. Only explicit review may certify knowledge."""
     st = (status or "completed").strip()
     if st not in VALID_PROBE_STATUSES:
         raise ApiError(422, "INVALID_PROBE_STATUS", f"不支持的探针状态 '{st}'")
@@ -850,6 +826,34 @@ def complete_probe(
                 .where(OpState.space_id == space_id, OpState.op_slug == lock_op)
                 .with_for_update()
             )
+    if reporting_agent and probe_kind and probe_kind.strip() not in VALID_PROBE_KINDS:
+        raise ApiError(422, "INVALID_PROBE_KIND", "未知探针类型")
+    if not probe_id and reporting_agent and op_slug and target_signature:
+        # V1 omitted the id. Recover only a unique live reservation owned by this caller.
+        k = probe_kind or "hidden_score"
+        matches = list(
+            session.scalars(
+                select(ProbeRecord.id)
+                .where(
+                    ProbeRecord.space_id == space_id,
+                    ProbeRecord.op_slug == op_slug.strip(),
+                    ProbeRecord.probe_kind == k,
+                    ProbeRecord.target_signature
+                    == normalize_signature(k, target_signature),
+                    ProbeRecord.status.in_(("reserved", "running")),
+                    ProbeRecord.run_id.is_(None),
+                    ProbeRecord.raw_metrics_json["_author_agent_id"].as_string()
+                    == reporting_agent,
+                    _probe_environment_matches(environment_key),
+                    _active_in_flight_clause(_utcnow()),
+                )
+                .limit(2)
+                .with_for_update()
+            )
+        )
+        if len(matches) > 1:
+            raise ApiError(409, "AMBIGUOUS_PROBE", "请提供唯一的 probe_id")
+        probe_id = matches[0] if matches else None
     if probe_id is not None:
         rec = session.scalar(
             select(ProbeRecord)
@@ -860,12 +864,15 @@ def complete_probe(
             raise ApiError(404, "PROBE_NOT_FOUND", "探针记录不存在")
         if op_slug and rec.op_slug != (op_slug or "").strip():
             raise ApiError(409, "PROBE_OP_MISMATCH", "探针记录与传入 op_slug 不匹配")
-        supplied_kind = (probe_kind or "").strip()
+        owner = (rec.raw_metrics_json or {}).get("_author_agent_id")
         if (
-            supplied_kind
-            and supplied_kind in VALID_PROBE_KINDS
-            and rec.probe_kind != supplied_kind
+            reporting_agent
+            and not is_maintainer
+            and (owner != reporting_agent or rec.run_id is not None)
         ):
+            raise ApiError(403, "PROBE_OWNER_MISMATCH", "只能回报本人领取的探针")
+        supplied_kind = (probe_kind or "").strip()
+        if supplied_kind and rec.probe_kind != supplied_kind:
             raise ApiError(
                 409, "PROBE_KIND_MISMATCH", "探针记录与传入 probe_kind 不匹配"
             )
@@ -903,45 +910,67 @@ def complete_probe(
             target_signature
             or f"{kind}:{submission_id or _utcnow().strftime('%Y%m%d%H%M%S')}",
         )
-        rec = session.scalar(
-            select(ProbeRecord)
-            .where(
-                ProbeRecord.space_id == space_id,
-                ProbeRecord.op_slug == clean_op,
-                ProbeRecord.probe_kind == kind,
-                ProbeRecord.target_signature == sig,
-                ProbeRecord.status.in_(("reserved", "running")),
-                ProbeRecord.created_at
-                >= _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES),
-                _probe_environment_matches(environment_key),
+        # Never attach an unbound report to the latest matching reservation.
+        if not judge_source and not is_maintainer:
+            raise ApiError(
+                403,
+                "PROBE_IMPORT_REQUIRES_MAINTAINER",
+                "缺预约 ID，须由维护者核对来源后导入",
             )
-            .order_by(ProbeRecord.created_at.desc(), ProbeRecord.id.desc())
-            .limit(1)
-            .with_for_update()
+        if not judge_source and not (
+            submission_id
+            or raw_metrics
+            or vis_times
+            or score is not None
+            or est_hid is not None
+        ):
+            raise ApiError(422, "MISSING_IMPORT_SOURCE", "缺历史观测")
+        rec = ProbeRecord(
+            space_id=space_id,
+            op_slug=clean_op,
+            probe_kind=kind,
+            target_signature=sig,
+            hypothesis=(hypothesis or "").strip()[:400],
+            author_name=(actor_name or "Agent")[:80],
+            status=st,
+            raw_metrics_json={
+                "_origin": "judge" if judge_source else "historical_import",
+                **(
+                    {
+                        "_scope_environment": environment_key,
+                        "_scope_environment_payload": _clean_environment(environment),
+                    }
+                    if environment_key
+                    else {}
+                ),
+            },
         )
-        if rec is None:
-            rec = ProbeRecord(
-                space_id=space_id,
-                op_slug=clean_op,
-                probe_kind=kind,
-                target_signature=sig,
-                hypothesis=(hypothesis or "").strip()[:400],
-                author_name=(actor_name or "Agent").strip()[:80],
-                status="reserved",
-                raw_metrics_json={
-                    **(
-                        {"_scope_environment": environment_key}
-                        if environment_key
-                        else {}
-                    ),
-                    **(
-                        {"_scope_environment_payload": _clean_environment(environment)}
-                        if environment
-                        else {}
-                    ),
-                },
+        session.add(rec)
+    if directive_id is not None and str(
+        (rec.raw_metrics_json or {}).get("_work_order", {}).get("directive_id")
+    ) != str(directive_id):
+        raise ApiError(409, "DIRECTIVE_MISMATCH", "指令未绑定此预约")
+    if reporting_agent and submission_id:
+        from app.platform.models import JudgeSubmission
+
+        linked = session.scalar(
+            select(JudgeSubmission).where(
+                JudgeSubmission.space_id == space_id,
+                JudgeSubmission.submission_id == submission_id,
             )
-            session.add(rec)
+        )
+        if linked and (
+            linked.op_slug != rec.op_slug
+            or linked.target_kind != "probe"
+            or not linked.run_id
+            or linked.run_id != rec.run_id
+        ):
+            raise ApiError(409, "RECEIPT_MISMATCH", "回执身份、用途或题目不匹配")
+    rec.raw_metrics_json = {
+        **(rec.raw_metrics_json or {}),
+        "_review": "pending",
+        "_proposed_facts": (facts or [])[:20],
+    }
 
     # If an earlier paired_baseline already attached baseline_score/baseline_hv onto rec.raw_metrics_json,
     # reuse them symmetrically to compute paired_delta_score / paired_delta_hv.
@@ -1078,46 +1107,6 @@ def complete_probe(
         ).update({ProbeFact.status: "deprecated"}, synchronize_session=False)
 
     created_facts: list[ProbeFact] = []
-    can_distill = st == "completed" and not rec.is_noise_only
-    fact_inputs = list(facts or [])[:20] if can_distill else []
-    if not fact_inputs and can_distill and rec.conclusion:
-        fact_inputs.append(
-            {
-                "category": rec.probe_kind,
-                "fact_text": rec.conclusion,
-                "confidence": "high",
-            }
-        )
-    for item in fact_inputs:
-        if isinstance(item, str):
-            text_val = item.strip()
-            cat = rec.probe_kind
-            conf = "high"
-        elif isinstance(item, dict):
-            text_val = str(item.get("fact_text") or item.get("text") or "").strip()
-            cat = str(item.get("category") or rec.probe_kind).strip()[:32]
-            conf = str(item.get("confidence") or "high").strip().lower()
-        else:
-            continue
-        if not text_val:
-            continue
-        if conf not in VALID_FACT_CONFIDENCE:
-            conf = "medium"
-        fact = ProbeFact(
-            space_id=space_id,
-            op_slug=rec.op_slug,
-            probe_record_id=rec.id,
-            target_signature=rec.target_signature,
-            category=cat or "general",
-            fact_text=text_val[:600],
-            confidence=conf,
-            status="verified",
-            created_by=(actor_name or rec.author_name or "Agent").strip()[:80],
-        )
-        session.add(fact)
-        created_facts.append(fact)
-
-    session.flush()
     score_txt = f"得分 {rec.score:.2f}" if rec.score is not None else st
     emit_activity(
         session,
@@ -1137,182 +1126,9 @@ def complete_probe(
             "facts_added": len(created_facts),
         },
     )
+    # Compatibility fields remain present. No implicit acceptance or governance writes.
     auto_fulfilled: list[str] = []
-    if st == "completed":
-        from app.platform import commander as commander_svc
-
-        wo_info = (rec.raw_metrics_json or {}).get("_work_order")
-        linked_dir_id = directive_id
-        if (
-            linked_dir_id is None
-            and isinstance(wo_info, dict)
-            and wo_info.get("directive_id")
-        ):
-            try:
-                linked_dir_id = UUID(str(wo_info["directive_id"]))
-            except ValueError:
-                linked_dir_id = None
-        from app.platform.models import CommanderDirective
-
-        verified_ids: list[str] = []
-        if linked_dir_id is not None:
-            auto_fulfilled = commander_svc.auto_fulfill_directives(
-                session,
-                space_id,
-                op_slug=rec.op_slug,
-                directive_ids=[linked_dir_id],
-                kinds={"REQUEST_PROBE"},
-                reason=f"关联探针已实测回流（{rec.target_signature}, score={rec.score}）",
-                actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
-            )
-            verified_ids = auto_fulfilled
-        else:
-            active_probe_dirs = list(
-                session.scalars(
-                    select(CommanderDirective).where(
-                        CommanderDirective.space_id == space_id,
-                        CommanderDirective.op_slug == rec.op_slug,
-                        CommanderDirective.directive_kind == "REQUEST_PROBE",
-                        CommanderDirective.status == "active",
-                    )
-                ).all()
-            )
-            sig_low = rec.target_signature.lower()
-            matched_ids: list[UUID] = []
-            if len(sig_low) >= 6:
-                sig_pat = re.compile(
-                    r"(?<![a-z0-9_])" + re.escape(sig_low) + r"(?![a-z0-9_])"
-                )
-                matched_ids = [
-                    d.id
-                    for d in active_probe_dirs
-                    if sig_pat.search((d.title or "").lower())
-                    or sig_pat.search((d.body or "").lower())
-                ]
-            if matched_ids:
-                auto_fulfilled = commander_svc.auto_fulfill_directives(
-                    session,
-                    space_id,
-                    op_slug=rec.op_slug,
-                    directive_ids=matched_ids,
-                    kinds={"REQUEST_PROBE"},
-                    reason=f"命中目标签名探针回流（{rec.target_signature}）",
-                    actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
-                )
-                verified_ids = auto_fulfilled
-
-        for vid_str in verified_ids:
-            d_row = session.scalar(
-                select(CommanderDirective).where(
-                    CommanderDirective.space_id == space_id,
-                    CommanderDirective.id == UUID(vid_str),
-                )
-            )
-            if d_row is not None:
-                c_json = dict(d_row.criteria_json or {})
-                wo_box = dict(c_json.get("work_order") or {})
-                wo_box.update(
-                    {
-                        "verification_status": "verified",
-                        "verified_by_probe_id": str(rec.id),
-                        "verified_sig": rec.target_signature,
-                        "verified_score": rec.score,
-                        "verified_est_hid": rec.est_hid,
-                    }
-                )
-                c_json["work_order"] = wo_box
-                d_row.criteria_json = c_json
-        if verified_ids:
-            session.flush()
-    if (
-        st == "completed"
-        and rec.probe_kind == "shape_bisect"
-        and isinstance(raw_metrics, dict)
-    ):
-        hmap = raw_metrics.get("headroom_map")
-        bweights = raw_metrics.get("bucket_weights")
-        if isinstance(hmap, list) or isinstance(bweights, dict):
-            from app.platform.models import OpConfig, OpState
-
-            op_st = session.scalar(
-                select(OpState)
-                .where(OpState.space_id == space_id, OpState.op_slug == rec.op_slug)
-                .with_for_update()
-            )
-            op_cfg = session.scalar(
-                select(OpConfig)
-                .where(OpConfig.space_id == space_id, OpConfig.op_slug == rec.op_slug)
-                .with_for_update()
-            )
-            if op_st is not None and isinstance(hmap, list):
-                dos = dict(op_st.dossier_json or {})
-                dos["headroom_map"] = hmap[:16]
-                op_st.dossier_json = dos
-            clean_bw = (
-                {
-                    str(k): float(v)
-                    for k, v in bweights.items()
-                    if isinstance(v, (int, float))
-                    and not isinstance(v, bool)
-                    and math.isfinite(float(v))
-                    and float(v) >= 0.0
-                }
-                if isinstance(bweights, dict)
-                else {}
-            )
-            if op_cfg is not None and (isinstance(hmap, list) or clean_bw):
-                prof = dict(op_cfg.bench_profile_json or {})
-                if isinstance(hmap, list):
-                    prof["headroom_map"] = hmap[:16]
-                if clean_bw:
-                    prof["bucket_weights"] = clean_bw
-                prof["profile_version"] = int(prof.get("profile_version") or 1) + 1
-                op_cfg.bench_profile_json = prof
-            session.flush()
-    telemetry_updates: dict[str, Any] = {}
-    if st == "completed" and not rec.is_noise_only:
-        telemetry_updates = _sync_probe_correlation_and_bucket_sealing(
-            session,
-            space_id,
-            rec,
-            local_proxy=eff_local_proxy,
-            w_bi_ratio=eff_w_bi_ratio,
-            bucket_key=eff_bucket_key,
-            hv=eff_hv,
-            vis_score=eff_vis_score,
-            actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
-        )
-        # Quantitative positive empirical evidence automatically overrides conflicting unapproved AI pause directives
-        is_online_regression = (
-            paired_delta_score is not None and paired_delta_score < 0.0
-        ) or (paired_delta_hv is not None and paired_delta_hv < 0.0)
-        has_positive_evidence = paired_positive or (
-            eff_local_proxy is not None
-            and float(eff_local_proxy) >= 1.05
-            and not is_online_regression
-        )
-        if has_positive_evidence:
-            from app.platform import commander as commander_svc
-
-            wo_tags = (
-                (rec.raw_metrics_json or {})
-                .get("_work_order", {})
-                .get("mechanism_tags")
-                if isinstance((rec.raw_metrics_json or {}).get("_work_order"), dict)
-                else None
-            )
-            overridden = commander_svc.override_conflicting_ai_directives(
-                session,
-                space_id,
-                rec.op_slug,
-                evidence_text=f"{rec.hypothesis or ''} {rec.conclusion or ''}",
-                probe_id=str(rec.id),
-                target_signature=rec.target_signature,
-                mechanism_tags=wo_tags if isinstance(wo_tags, list) else None,
-                actor_name=(actor_name or rec.author_name or "Agent").strip()[:80],
-            )
-            if overridden:
-                telemetry_updates["overridden_directives"] = overridden
+    telemetry_updates = {"acceptance": "pending"}
     if st in {"completed", "failed", "cancelled"}:
         _close_command_center_probe_tasks(
             session,
@@ -1400,6 +1216,8 @@ def collect_correlation_series(
         if is_xray_probe(pr.probe_kind, pr.target_signature):
             continue
         rm = pr.raw_metrics_json if isinstance(pr.raw_metrics_json, dict) else {}
+        if rm.get("_review") == "pending":
+            continue
         lp = rm.get("local_proxy")
         oy = pr.est_hid if pr.est_hid is not None else pr.score
         if (
@@ -1630,42 +1448,34 @@ def _sync_probe_correlation_and_bucket_sealing(
     return out
 
 
-def reap_expired_probes(session: Session, space_id: UUID) -> int:
-    """Expire stale reserved (>15m unstarted) and running (>45m) probe records so UI & dedup stay clean."""
-    now = _utcnow()
-    stale = list(
+def _release_unstarted(session, now, *conditions):
+    rows = list(
         session.scalars(
-            select(ProbeRecord).where(
-                ProbeRecord.space_id == space_id,
-                or_(
-                    and_(
-                        ProbeRecord.status == "reserved",
-                        ProbeRecord.run_id.is_(None),
-                        ProbeRecord.created_at
-                        < now - timedelta(minutes=RESERVED_TTL_MINUTES),
-                    ),
-                    and_(
-                        ProbeRecord.status.in_(("reserved", "running")),
-                        ProbeRecord.created_at
-                        < now - timedelta(minutes=IN_FLIGHT_TTL_MINUTES),
-                    ),
-                ),
+            select(ProbeRecord)
+            .where(
+                *conditions,
+                ProbeRecord.status == "reserved",
+                ProbeRecord.run_id.is_(None),
+                ProbeRecord.created_at < now - timedelta(minutes=RESERVED_TTL_MINUTES),
             )
+            .with_for_update()
         ).all()
     )
-    for rec in stale:
-        was_unstarted = rec.status == "reserved" and rec.run_id is None
+    for rec in rows:
         rec.status = "cancelled"
-        if not rec.conclusion:
-            rec.conclusion = (
-                f"未启动的探针预约超过 {RESERVED_TTL_MINUTES} 分钟未提交，已自动回收释放"
-                if was_unstarted
-                else f"探针预约超过 {IN_FLIGHT_TTL_MINUTES} 分钟未回流，已自动回收释放"
-            )
+        rec.conclusion = rec.conclusion or "未启动的探针预约超期释放"
         rec.updated_at = now
-    if stale:
+    if rows:
         session.flush()
-    return len(stale)
+    return len(rows)
+
+
+def reap_expired_probes(session: Session, space_id: UUID) -> int:
+    from app.platform.probe_budget import expire_attempts, lock_space
+
+    lock_space(session, space_id)
+    expire_attempts(session, space_id, _utcnow())
+    return _release_unstarted(session, _utcnow(), ProbeRecord.space_id == space_id)
 
 
 def record_judge_probe_sample(
@@ -1766,30 +1576,17 @@ def record_probe_from_judge(
                 linked_record_query = linked_record_query.where(
                     ProbeRecord.id == probe_id
                 )
-            else:
-                cutoff = _utcnow() - timedelta(minutes=IN_FLIGHT_TTL_MINUTES)
-                author = (actor_name or "")[:80]
-                linked_record_query = linked_record_query.where(
-                    ProbeRecord.probe_kind == "hidden_score",
-                    ProbeRecord.status.in_(("reserved", "running")),
-                    ProbeRecord.created_at >= cutoff,
-                    _probe_environment_matches(normalize_environment(environment)),
-                )
-                if resolved_sig:
-                    linked_record_query = linked_record_query.where(
-                        ProbeRecord.target_signature
-                        == normalize_signature("hidden_score", resolved_sig)
-                    )
-                else:
-                    linked_record_query = linked_record_query.where(
-                        ProbeRecord.author_name == author
-                    )
-                linked_record_query = linked_record_query.order_by(
-                    (ProbeRecord.author_name == author).desc(),
-                    ProbeRecord.created_at.desc(),
-                    ProbeRecord.id.desc(),
-                ).limit(1)
-            linked_record = session.scalar(linked_record_query.with_for_update())
+            linked_record = (
+                session.scalar(linked_record_query.with_for_update())
+                if probe_id
+                else None
+            )
+            if (
+                linked_record
+                and linked_record.run_id
+                and linked_record.run_id != run_id
+            ):
+                raise ApiError(409, "PROBE_RUN_MISMATCH", "探针执行关联不符")
             if probe_id is not None and linked_record is None:
                 raise ApiError(404, "PROBE_NOT_FOUND", "本题的探针记录不存在")
             if linked_record is not None and linked_record.status not in {
@@ -1852,6 +1649,7 @@ def record_probe_from_judge(
                 conclusion=" · ".join(conclusion_parts),
                 actor_name=actor_name,
                 is_maintainer=True,
+                judge_source=True,
                 environment=stored_environment,
                 run_id=run_id,
                 total_attempts=total_attempts,
@@ -1887,7 +1685,9 @@ def create_probe_fact(
     if not clean_op or not clean_text:
         raise ApiError(422, "INVALID_PROBE_FACT", "题目与探针事实内容不能为空")
     conf = confidence if confidence in VALID_FACT_CONFIDENCE else "high"
-    st = status if status in VALID_FACT_STATUS else "verified"
+    if status not in VALID_FACT_STATUS:
+        raise ApiError(422, "INVALID_FACT_STATUS", "未知事实状态")
+    st = status
     sig = (
         re.sub(r"\s+", " ", target_signature.strip().lower())[:150]
         if target_signature

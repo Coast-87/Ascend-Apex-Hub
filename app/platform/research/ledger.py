@@ -12,9 +12,12 @@ from sqlalchemy.orm import Session
 from app.auth import Principal
 from app.errors import ApiError
 from app.platform.models import (
+    ExperimentRun,
     JudgeSubmission,
+    JudgeSubmitter,
     OpConfig,
     OpSnapshot,
+    ProbeAttempt,
     ProbeRecord,
     ResearchEntry,
 )
@@ -77,24 +80,85 @@ def _attach_receipt(session, space_id, scope, e):
     )
     if configured != scope.problem_id:
         _invalid("unbound problem")
-    r = session.scalar(
-        select(ProbeRecord).where(
-            ProbeRecord.space_id == space_id,
-            ProbeRecord.op_slug == scope.op_slug,
-            ProbeRecord.id == UUID(e.data["probe_record_id"]),
+    d = e.data
+    if "judge_submission_id" in d:
+        if set(d) - {"judge_submission_id", "rule_id", "testset_id"}:
+            _invalid("use only a native receipt reference, testset and rule")
+        sub = session.scalar(
+            select(JudgeSubmission).where(
+                JudgeSubmission.space_id == space_id,
+                JudgeSubmission.op_slug == scope.op_slug,
+                JudgeSubmission.id == UUID(d["judge_submission_id"]),
+            )
         )
-    )
-    if not r or _source_state(r) not in ("completed", "attempt"):
-        _invalid("no matching probe")
-    sub = session.scalar(
-        select(JudgeSubmission).where(
-            JudgeSubmission.space_id == space_id,
-            JudgeSubmission.op_slug == scope.op_slug,
-            JudgeSubmission.submission_id == r.submission_id,
+        if (
+            not sub
+            or sub.target_kind != "main"
+            or sub.action not in ("promote_main", "rollback_main")
+            or sub.queue_status != "completed"
+            or (sub.status or "").lower() not in ("pass", "accepted")
+            or not (sub.submission_id or "").strip()
+            or sub.score is None
+            or not 0 <= sub.score <= 100
+            or not sub.snapshot_id
+            or not sub.submitter_id
+            or not sub.reported_at
+            or not sub.dispatched_at
+            or not sub.created_at
+            <= sub.dispatched_at
+            <= sub.reported_at
+            <= e.available_at
+        ):
+            _invalid("ineligible main receipt")
+        actor = session.get(JudgeSubmitter, sub.submitter_id)
+        attempt = session.get(ProbeAttempt, sub.id)
+        from app.platform.probe_plans import digest
+
+        if (
+            not actor
+            or actor.space_id != space_id
+            or actor.kind != "main"
+            or not attempt
+            or attempt.space_id != space_id
+            or attempt.op_slug != scope.op_slug
+            or attempt.origin != "judge"
+            or attempt.state != "consumed"
+            or attempt.actor_id != actor.id
+            or attempt.receipt_key != digest("judge", sub.submission_id)
+        ):
+            _invalid("unverified dispatch identity")
+        if sub.action == "promote_main":
+            run = session.get(ExperimentRun, sub.run_id) if sub.run_id else None
+            if (
+                not run
+                or run.space_id != space_id
+                or run.op_slug != scope.op_slug
+                or run.snapshot_id != sub.snapshot_id
+                or run.strategy_tag.startswith("probe_only")
+                or (run.pmu_summary_json or {}).get("_probe_only")
+            ):
+                _invalid("invalid candidate purpose or material")
+        source = "ordinary" if sub.action == "promote_main" else "restore"
+    else:
+        source = "diagnostic"
+        r = session.scalar(
+            select(ProbeRecord).where(
+                ProbeRecord.space_id == space_id,
+                ProbeRecord.op_slug == scope.op_slug,
+                ProbeRecord.id == UUID(e.data["probe_record_id"]),
+            )
         )
-    )
-    if _receipt(r, sub) or not sub.reported_at or sub.reported_at > e.available_at:
-        _invalid("ineligible probe receipt")
+        if not r or _source_state(r) not in ("completed", "attempt"):
+            _invalid("no matching probe")
+        sub = session.scalar(
+            select(JudgeSubmission).where(
+                JudgeSubmission.space_id == space_id,
+                JudgeSubmission.op_slug == scope.op_slug,
+                JudgeSubmission.submission_id == r.submission_id,
+            )
+        )
+        if _receipt(r, sub) or not sub.reported_at or sub.reported_at > e.available_at:
+            _invalid("ineligible probe receipt")
     d = e.data
     if d.get("submission_id", sub.submission_id) != sub.submission_id:
         _invalid("conflicting submission identity")
@@ -123,12 +187,16 @@ def _attach_receipt(session, space_id, scope, e):
         )
         if snap.materialized_sha256:
             d["version_hash"] = snap.materialized_sha256
+    if source != "diagnostic" and not re.fullmatch(
+        "[a-f0-9]{64}", d.get("version_hash", "")
+    ):
+        _invalid("missing materialized version")
     times, best = sub.vis_times_json, sub.best_times_json
     d.update(
         submission_id=sub.submission_id,
         actual_score=sub.score,
         observed_at=sub.reported_at.isoformat(),
-        submission_type="diagnostic",
+        submission_type=source,
         points=[
             {"id": k, "latency_us": v, "tbest_us": best.get(k)}
             for k, v in times.items()
@@ -191,7 +259,11 @@ def _prepare(e, session, principal, batch, rows, now):
     if e.kind == "rule" and d.get("rule_id", e.id) != e.id:
         _invalid("rule identity mismatch")
     if e.kind == "snapshot":
-        if "probe_record_id" in d:
+        if "judge_submission_id" in d and "maintainer:write" not in principal.scopes:
+            raise ApiError(
+                403, "FORBIDDEN", "Native main receipts require maintainer review"
+            )
+        if "probe_record_id" in d or "judge_submission_id" in d:
             _attach_receipt(session, principal.space_id, batch.scope, e)
         elif (
             not d.get("submission_id")
@@ -201,6 +273,13 @@ def _prepare(e, session, principal, batch, rows, now):
             _invalid("snapshot requires a dated receipt")
         else:
             d.pop("hub_receipt_id", None)
+            if session.scalar(
+                select(JudgeSubmission.id).where(
+                    JudgeSubmission.space_id == principal.space_id,
+                    JudgeSubmission.submission_id == d["submission_id"],
+                )
+            ):
+                _invalid("known Hub receipt needs native provenance")
         if (
             not d.get("tbest_snapshot_id")
             or not d.get("rule_id")

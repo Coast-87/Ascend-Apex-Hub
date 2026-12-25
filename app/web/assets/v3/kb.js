@@ -13,8 +13,13 @@ import {
   showToast,
   state,
   tagEl,
-} from './api.js';
+} from './api.js?v=10';
 import { renderMarkdown } from '../markdown.js';
+import {
+  queryResearchView,
+  renderResearchDetail,
+  renderResearchToolbar,
+} from './research.js?v=10';
 
 let stageUserPicked = false;
 const collapsedProbeOps = new Set();
@@ -312,6 +317,26 @@ function collectStageRows(stage) {
       });
     }
   } else if (stage === 'probes') {
+    const rItems = Array.isArray(state.researchCache.data?.items)
+      ? state.researchCache.data.items
+      : [];
+    const activeScope = state.researchCache.scopes[state.researchCache.scopeIdx]?.scope || null;
+    for (const ri of rItems) {
+      if (!ri) continue;
+      rows.push({
+        key: `res:${ri.id}`,
+        source: 'research_entry',
+        id: ri.id,
+        opSlug: activeScope?.op_slug || '研究索引',
+        isXray: false,
+        kind: `研究·${ri.kind}`,
+        tagCls: ri.acceptance === 'accepted' ? 'c-green' : ri.conflicts?.length ? 'c-red' : 'c-purple',
+        title: `${ri.subject || ri.id}${ri.attribute ? ` · ${ri.attribute}` : ''}`,
+        op: `${ri.grade || 'UNKNOWN'} · ${ri.verdict || 'unknown'} · ${ri.acceptance || 'pending'}`,
+        status: ri.acceptance || 'pending',
+        raw: ri,
+      });
+    }
     const probesData = currentProbesData();
     const facts = Array.isArray(probesData.facts) ? probesData.facts : [];
     const records = Array.isArray(probesData.records) ? probesData.records : [];
@@ -669,6 +694,18 @@ function renderDetail(item) {
     return;
   }
 
+  if (item.source === 'research_entry') {
+    renderResearchDetail(body, raw, {
+      onTraceEntry: async (entryId) => {
+        state.researchCache.view = 'evidence_trace';
+        state.researchCache.entryId = entryId;
+        state.researchCache.offset = 0;
+        await refreshResearchForKb();
+      },
+    });
+    return;
+  }
+
   if (item.source === 'probe_fact') {
     const fm = factCategoryMeta(raw);
     const grid = el('div', 'two-col');
@@ -676,7 +713,7 @@ function renderDetail(item) {
     m1.appendChild(el('span', 'lbl', '所属算子'));
     m1.appendChild(el('b', 'mono', raw.op_slug || '—'));
     const m2 = el('div', 'soft-box');
-    m2.appendChild(el('span', 'lbl', '分类与状态'));
+    m2.appendChild(el('span', 'lbl', '分类与状态（置顶仅影响排序，不提升证据等级）'));
     m2.appendChild(el('b', '', `${fm.label} · ${raw.confidence || 'medium'}`));
     grid.appendChild(m1);
     grid.appendChild(m2);
@@ -994,7 +1031,105 @@ async function fetchAllPublishedKbEntries() {
   return { releaseSeq, total: Math.max(total, all.length), items: all };
 }
 
-export async function loadKbView() {
+async function refreshResearchForKb() {
+  const epoch = state.workspaceEpoch;
+  const tb = byId('kb-research-toolbar');
+  if (tb) tb.hidden = state.kbStage !== 'probes';
+  if (state.kbStage !== 'probes') return;
+  const scopes = state.researchCache.scopes || [];
+  if (state.researchCache.scopesError) {
+    clear(tb);
+    const errBox = el('div', 'soft-box');
+    errBox.appendChild(el('b', '', '研究索引十视图加载失败'));
+    errBox.appendChild(el('span', 'lbl', state.researchCache.scopesError));
+    tb.appendChild(errBox);
+    renderKbList();
+    return;
+  }
+  if (!scopes.length) {
+    state.researchCache.data = null;
+    renderResearchToolbar(tb, {
+      scopes: [],
+      selectedIdx: 0,
+      view: state.researchCache.view,
+      role: state.researchCache.role,
+      offset: 0,
+      total: 0,
+      limit: state.researchCache.limit,
+      onChange: () => {},
+    });
+    renderKbList();
+    return;
+  }
+  const idx = Math.min(state.researchCache.scopeIdx, scopes.length - 1);
+  state.researchCache.scopeIdx = Math.max(0, idx);
+  const scope = scopes[state.researchCache.scopeIdx].scope;
+  // evidence_trace requires entry_id; resolve from current selection or prompt cleanly without firing 422
+  let traceEntryId = state.researchCache.entryId;
+  if (state.researchCache.view === 'evidence_trace' && !traceEntryId) {
+    if (state.kbSelectedKey && state.kbSelectedKey.startsWith('res:')) {
+      traceEntryId = state.kbSelectedKey.slice(4);
+      state.researchCache.entryId = traceEntryId;
+    } else if (Array.isArray(state.researchCache.data?.items) && state.researchCache.data.items[0]?.id) {
+      traceEntryId = state.researchCache.data.items[0].id;
+      state.researchCache.entryId = traceEntryId;
+    }
+  }
+  if (state.researchCache.view === 'evidence_trace' && !traceEntryId) {
+    state.researchCache.error = '请先在左侧选择一条研究条目，再切换到证据溯源视图';
+  } else {
+    try {
+      const res = await queryResearchView({
+        scope,
+        view: state.researchCache.view,
+        role: state.researchCache.role,
+        level: 2,
+        entryId: state.researchCache.view === 'evidence_trace' ? traceEntryId : null,
+        offset: state.researchCache.offset,
+        limit: state.researchCache.limit,
+      });
+      if (epoch !== state.workspaceEpoch) return;
+      state.researchCache.data = res;
+      state.researchCache.error = null;
+    } catch (err) {
+      if (epoch !== state.workspaceEpoch) return;
+      state.researchCache.error = err.message;
+    }
+  }
+  renderResearchToolbar(tb, {
+    scopes,
+    selectedIdx: state.researchCache.scopeIdx,
+    view: state.researchCache.view,
+    role: state.researchCache.role,
+    offset: state.researchCache.offset,
+    total: Number(state.researchCache.data?.total || 0),
+    limit: state.researchCache.limit,
+    onChange: async (patch) => {
+      if (patch.scopeIdx !== undefined) state.researchCache.scopeIdx = patch.scopeIdx;
+      if (patch.view !== undefined) {
+        state.researchCache.view = patch.view;
+        if (patch.view !== 'evidence_trace') state.researchCache.entryId = null;
+      }
+      if (patch.role !== undefined) state.researchCache.role = patch.role;
+      if (patch.offset !== undefined) state.researchCache.offset = patch.offset;
+      await refreshResearchForKb();
+    },
+  });
+  renderKbList();
+}
+
+export async function loadKbView(opts = {}) {
+  const epoch = state.workspaceEpoch;
+  if (opts.stage) {
+    stageUserPicked = true;
+    state.kbStage = opts.stage;
+    document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
+      x.classList.toggle('active', x.dataset.stage === opts.stage);
+    });
+  }
+  if (opts.opSlug !== undefined) {
+    state.kbProbeOp = opts.opSlug || '';
+  }
   byId('btn-kb-scan').hidden = !state.isCaptain;
   if (byId('btn-kb-llm-propose')) byId('btn-kb-llm-propose').hidden = !state.isCaptain;
   byId('btn-kb-evolve').hidden = !state.isCaptain;
@@ -1011,21 +1146,39 @@ export async function loadKbView() {
     if (prevOp) propOpSel.value = prevOp;
   }
 
-  const [cur, skills, kbRes, probesRes] = await Promise.all([
+  const [cur, skills, kbRes, probesRes, scopesRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
     fetchAllPublishedKbEntries(),
     apiGetOptional('/api/v1/probes'),
+    apiGetOptional('/api/v1/probes/research/scopes'),
   ]);
-  state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
-  state.kbCache.skills = skills || {};
+  if (epoch !== state.workspaceEpoch) return;
+  if (cur !== null) state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
+  if (skills !== null) state.kbCache.skills = skills || {};
   state.kbCache.entries = kbRes.items;
   state.kbCache.entriesTotal = kbRes.total;
   state.kbCache.releaseSeq = kbRes.releaseSeq;
-  state.kbCache.probes = probesRes || { records: [], facts: [], stats_by_op: {} };
+  if (probesRes !== null) {
+    state.kbCache.probes = probesRes;
+    state.kbCache.probesError = null;
+  } else {
+    state.kbCache.probesError = '探针池加载失败，保留上次数据';
+  }
   state.kbCache.probesByOp = {};
+  if (scopesRes === null) {
+    state.researchCache.scopesError = '研究范围接口暂不可用，保留上次状态';
+  } else if (Array.isArray(scopesRes.scopes)) {
+    state.researchCache.scopesError = null;
+    state.researchCache.scopes = scopesRes.scopes;
+    if (state.kbProbeOp) {
+      const matchIdx = scopesRes.scopes.findIndex((s) => s.scope?.op_slug === state.kbProbeOp);
+      if (matchIdx >= 0) state.researchCache.scopeIdx = matchIdx;
+    }
+  }
   if (state.kbProbeOp) {
     const opRes = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(state.kbProbeOp)}`);
+    if (epoch !== state.workspaceEpoch) return;
     if (opRes) state.kbCache.probesByOp[state.kbProbeOp] = opRes;
   }
 
@@ -1045,7 +1198,8 @@ export async function loadKbView() {
     x.classList.toggle('active', x.dataset.stage === state.kbStage);
   });
 
-  renderKbList();
+  await refreshResearchForKb();
+  if (state.kbStage !== 'probes') renderKbList();
 }
 
 export function initKb() {
@@ -1055,7 +1209,12 @@ export function initKb() {
       state.kbStage = b.dataset.stage;
       state.kbSelectedKey = null;
       document.querySelectorAll('#kb-stage-seg button').forEach((x) => x.classList.toggle('active', x === b));
-      renderKbList();
+      if (state.kbStage === 'probes') {
+        refreshResearchForKb();
+      } else {
+        if (byId('kb-research-toolbar')) byId('kb-research-toolbar').hidden = true;
+        renderKbList();
+      }
     });
   });
 

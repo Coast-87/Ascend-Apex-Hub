@@ -1,0 +1,2 @@
+observation_id,source_id,observed_at,execution,validity,scope,unit,value
+obs1,s1,2025-01-01T00:00:00Z,成功,有效,sample-a,axes,2

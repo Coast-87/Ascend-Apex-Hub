@@ -191,6 +191,96 @@ def get_principal(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     session: Annotated[Session, Depends(get_session)],
 ) -> Principal:
+    from app.platform.material_policy import response_guard
+
+    principal = _authenticated(request, credentials, session)
+    endpoint = request.scope.get("endpoint")
+    private = getattr(endpoint, "__module__", "") in {
+        "app.api.command_center_routes",
+        "app.api.commander_routes",
+        "app.api.council_routes",
+        "app.api.platform_routes",
+    }
+    guard = response_guard(
+        principal,
+        getattr(endpoint, "__name__", ""),
+        "private" if private else "rest",
+        request.scope["state"],
+    )
+    if private:
+        raw = (
+            credentials.credentials
+            if credentials
+            else request.cookies.get(SESSION_COOKIE_NAME, "")
+        )
+        request.state.material_guard = credential_guard(
+            request.app.state.database_engine, principal, token_digest(raw), guard
+        )
+    return principal
+
+
+def credential_guard(engine, principal, digest, check_policy):
+    """Re-resolve the original identity in a fresh transaction for sensitive responses."""
+
+    def allowed():
+        if not check_policy():
+            return False
+        try:
+            with Session(engine) as db:
+                if principal.auth_method == "token":
+                    db.execute(
+                        text("SELECT set_config('apex.token_hash',:digest,true)"),
+                        {"digest": digest},
+                    )
+                    cred = db.scalar(
+                        select(AgentCredential).where(
+                            AgentCredential.id == principal.agent_id,
+                            AgentCredential.token_hash == digest,
+                            AgentCredential.revoked_at.is_(None),
+                            AgentCredential.expires_at > func.now(),
+                        )
+                    )
+                    valid = bool(
+                        cred
+                        and cred.owner_user_id == principal.user_id
+                        and cred.space_id == principal.space_id
+                        and cred.team_id == principal.team_id
+                        and frozenset(cred.scopes) == principal.scopes
+                    )
+                else:
+                    data = db.execute(
+                        text("SELECT hub_auth_resolve_session(:digest)"),
+                        {"digest": digest},
+                    ).scalar_one()
+                    valid = bool(
+                        data
+                        and str(data["user_id"]) == str(principal.user_id)
+                        and str(data["active_space_id"]) == str(principal.space_id)
+                        and str(data["active_team_id"]) == str(principal.team_id)
+                        and ROLE_SCOPES.get(data["active_role"]) == principal.scopes
+                    )
+        except Exception:
+            valid = False
+        if not valid:
+            from app.platform.material_policy import audit
+
+            audit(
+                principal.space_id,
+                "response",
+                "IDENTITY_CHANGED",
+                actor=principal.agent_id,
+            )
+        # A grant can expire or be revoked while waiting for the database.
+        return valid and check_policy()
+
+    return allowed
+
+
+def _authenticated(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+    session: Annotated[Session, Depends(get_session)],
+) -> Principal:
     error = ApiError(401, "UNAUTHENTICATED", "A valid agent credential is required")
     token = credentials.credentials if credentials else ""
 

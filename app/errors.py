@@ -2,6 +2,7 @@ from uuid import UUID, uuid4
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 
 class ApiError(Exception):
@@ -92,8 +93,23 @@ class ApiRequestMiddleware:
         else:
             receive_body = receive
 
+        blocked = False
+        sensitive = False
+
         async def send_identified(message):
+            nonlocal blocked, sensitive
+            if blocked:
+                return
+            guard = scope["state"].get("material_guard")
             if message["type"] == "http.response.start":
+                sensitive = guard is not None and 200 <= message["status"] < 300
+                if sensitive and not await run_in_threadpool(guard):
+                    blocked = True
+                    await error_response(
+                        ApiError(403, "MATERIAL_AUTH_CHANGED", "Authorization changed"),
+                        identifier,
+                    )(scope, receive, send)
+                    return
                 headers = message.setdefault("headers", [])
                 if not any(name.lower() == b"x-request-id" for name, _ in headers):
                     headers.append((b"x-request-id", str(identifier).encode("ascii")))
@@ -101,6 +117,22 @@ class ApiRequestMiddleware:
                     name.lower() == b"cache-control" for name, _ in headers
                 ):
                     headers.append((b"cache-control", b"no-store"))
+            elif (
+                message["type"] == "http.response.body"
+                and sensitive
+                and not await run_in_threadpool(guard)
+            ):
+                # Headers may already be on the wire. Never send the pending payload.
+                blocked = True
+                await send(
+                    {"type": "http.response.body", "body": b"", "more_body": False}
+                )
+                return
             await send(message)
 
-        await self.app(scope, receive_body, send_identified)
+        async def receive_authorized():
+            if blocked:
+                return {"type": "http.disconnect"}
+            return await receive_body()
+
+        await self.app(scope, receive_authorized, send_identified)

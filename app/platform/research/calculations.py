@@ -191,6 +191,13 @@ def _feedback(e, inputs, scope, rows):
         or a["submission_id"] == b["submission_id"]
     ):
         return s.unavailable("version or receipt mismatch")
+    native = bool(a.get("hub_receipt_id") and b.get("hub_receipt_id"))
+    if p["kind"] == "prospective" and not native:
+        return s.unavailable("unverified ordinary receipt")
+    if b.get("submission_type") == "restore":
+        return s.unavailable(
+            "restoration recorded separately from independent candidates"
+        )
     if any(
         not a.get(k) or a[k] != b.get(k)
         for k in ("rule_id", "tbest_snapshot_id", "testset_id")
@@ -217,6 +224,7 @@ def _feedback(e, inputs, scope, rows):
     out.update(
         scope=scope,
         rule_id=a["rule_id"],
+        receipt_basis="native" if native else "historical_replay",
         prediction_id=pred.entry_id,
         kind=p["kind"],
         baseline_hash=p["baseline_hash"],
@@ -253,6 +261,10 @@ def compute(e: Entry, rows: dict[str, ResearchEntry], scope: str, now: datetime)
             x.kind != "feedback"
             or "actual_delta" not in x.result_json
             or x.result_json["kind"] == "scenario"
+            or (
+                x.result_json["kind"] == "prospective"
+                and x.result_json.get("receipt_basis") != "native"
+            )
             for x in inputs.values()
         ):
             return s.unavailable("unverified training data")

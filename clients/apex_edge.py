@@ -44,6 +44,8 @@ MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 DEFAULT_SESSION_PATH = "~/.cannjudge/session.json"
 DEFAULT_SKILL_TARGET = "~/.gemini/config/skills/ascend-apex-thin/SKILL.md"
 DEFAULT_CONTEST_KIT_DIR = "~/.gemini/config/skills/ascendc-op-contest-kit"
+PROBE_NAME = "ascend-apex-probe"
+DEFAULT_PROBE_DIR = "~/.gemini/config/skills/" + PROBE_NAME
 SKILL_META_FILENAME = ".apex_skill_meta.json"
 DEFAULT_SKILL_SYNC_INTERVAL_SEC = 300.0
 DEFAULT_STATE_DIR = "~/.apex-edge"
@@ -1782,6 +1784,15 @@ def _apply_patch_chain(
             )
 
 
+def _hold_judge_channel() -> None:
+    # This distribution has no independently attested submitter process. A local
+    # account file, server reply, --kind or custom command cannot grant egress.
+    raise EdgeError(
+        "EXTERNAL_GATE_DISABLED",
+        "Judge dispatch disabled pending isolated account review",
+    )
+
+
 def _builtin_cannjudge_submit(
     *,
     code_dir: Path,
@@ -1790,6 +1801,7 @@ def _builtin_cannjudge_submit(
     timeout_sec: float = 900.0,
 ) -> dict[str, Any]:
     """Built-in local CANNJudge submitter using stdlib urllib + local session.json (cookies stay local)."""
+    _hold_judge_channel()
     sess_file = session_path.expanduser()
     if not sess_file.is_file():
         raise EdgeError(
@@ -2889,6 +2901,7 @@ def _execute_judge_job(
     session_path: Path,
     submit_cmd: str | None,
 ) -> None:
+    _hold_judge_channel()
     submission_record_id = str(
         job.get("submission_row_id")
         or job.get("id")
@@ -3153,6 +3166,8 @@ def _stop_pid(pid: int, timeout_s: float = 3.0) -> bool:
 
 
 def _spawn_daemon(args: argparse.Namespace) -> int:
+    if args.role in {"submitter", "both"}:
+        _hold_judge_channel()
     # Validate hub_url and token BEFORE touching any running old daemon
     hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
     tok = args.token or os.environ.get("APEX_HUB_TOKEN", "")
@@ -3391,6 +3406,8 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 def run_edge_loop(args: argparse.Namespace) -> int:
+    if args.role in {"submitter", "both"}:
+        _hold_judge_channel()
     if getattr(args, "daemon", False) and not getattr(args, "daemon_child", False):
         return _spawn_daemon(args)
 
@@ -3420,7 +3437,7 @@ def run_edge_loop(args: argparse.Namespace) -> int:
     want_submitter = args.role in {"submitter", "both"}
     probe_adapters_path = getattr(args, "probe_adapters", None) or ""
     want_probe = args.role == "probe" or bool(str(probe_adapters_path).strip())
-    probe_adapters: dict[tuple[str, str], list[str]] = {}
+    probe_adapters: dict[tuple[str, str], list[str] | dict] = {}
     if want_probe:
         if not str(probe_adapters_path).strip():
             raise EdgeError(
@@ -3910,7 +3927,9 @@ def verify_ed25519_signature(
         ) from exc
 
 
-def _compute_dir_content_sha256(target_dir: Path) -> tuple[str, list[str]]:
+def _compute_dir_content_sha256(
+    target_dir: Path, *, portable_order: bool = False
+) -> tuple[str, list[str]]:
     """Compute deterministic content SHA256 matching skill_engine.compute_contest_kit_content_sha256."""
     if not target_dir.is_dir():
         return ("", [])
@@ -3936,6 +3955,8 @@ def _compute_dir_content_sha256(target_dir: Path) -> tuple[str, list[str]]:
         rels.append(rel.as_posix())
     if not rels:
         return ("", [])
+    if portable_order:
+        rels.sort()  # Windows Path order is case-insensitive. Probe manifests sort POSIX strings.
     hasher = hashlib.sha256()
     for rel in rels:
         hasher.update(rel.encode("utf-8"))
@@ -4121,14 +4142,214 @@ def ensure_contest_kit_synced(
     }
 
 
+def _probe_manifest(client: EdgeHubClient, pubkey_b64: str) -> dict[str, Any]:
+    manifest = client.request_json("GET", "/api/v1/skills/probe/manifest")
+    if not isinstance(manifest, dict):
+        raise EdgeError("INVALID_PROBE_MANIFEST", "Expected a probe manifest")
+    if pubkey_b64:
+        signed = {
+            k: v
+            for k, v in manifest.items()
+            if k not in ("signature_ed25519", "key_id")
+        }
+        sig = manifest.get("signature_ed25519")
+        if not isinstance(sig, str) or not sig:
+            raise EdgeError("SIGNATURE_MISSING", "Missing probe manifest signature")
+        verify_ed25519_signature(
+            json.dumps(signed, sort_keys=True, separators=(",", ":")).encode(),
+            sig,
+            pubkey_b64,
+        )
+    files = manifest.get("file_sha256")
+    if (
+        manifest.get("name") != PROBE_NAME
+        or not isinstance(files, dict)
+        or not re.fullmatch(r"\d+\.\d+\.\d+", str(manifest.get("version", "")))
+        or "SKILL.md" not in files
+        or len(files) > 256
+        or sorted(files) != manifest.get("files")
+        or len(files) != manifest.get("file_count")
+        or not all(
+            isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h)
+            for h in [
+                *files.values(),
+                manifest.get("sha256"),
+                manifest.get("zip_sha256"),
+            ]
+        )
+    ):
+        raise EdgeError("INVALID_PROBE_MANIFEST", "Invalid probe package metadata")
+    if (
+        manifest.get("min_protocol") != 1
+        or not re.fullmatch(
+            r"[0-9]{1,3}\.[0-9]{1,3}", str(manifest.get("min_python", ""))
+        )
+        or tuple(map(int, str(manifest["min_python"]).split(".")))
+        > sys.version_info[:2]
+        or manifest.get("required_capabilities") != ["probe-bundle-v1"]
+        or manifest.get("handoff_protocol") != "1"
+    ):
+        raise EdgeError(
+            "UNSUPPORTED_PROBE_PROTOCOL",
+            "Upgrade Edge before installing this probe package",
+        )
+    if len({rel.lower() for rel in files}) != len(files):
+        raise EdgeError("UNSAFE_ZIP_PATH", "Duplicate probe file")
+    for rel in files:
+        if not all(
+            re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", part)
+            and not part.endswith(".")
+            and not re.fullmatch(
+                r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", part.split(".")[0]
+            )
+            for part in rel.split("/")
+        ):
+            raise EdgeError("UNSAFE_ZIP_PATH", "Invalid probe file path")
+    return manifest
+
+
+def _stage_probe(raw: bytes, manifest: dict[str, Any], stage: Path) -> None:
+    if hashlib.sha256(raw).hexdigest() != manifest["zip_sha256"]:
+        raise EdgeError(
+            "ZIP_SHA256_MISMATCH", "Probe ZIP does not match the requested release"
+        )
+    files = manifest["file_sha256"]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        members = zf.infolist()
+        if (
+            sorted(m.filename for m in members)
+            != [f"{PROBE_NAME}/{rel}" for rel in sorted(files)]
+            or sum(m.file_size for m in members) > 16 * 1024 * 1024
+        ):
+            raise EdgeError("INVALID_PROBE_ARCHIVE", "Unexpected entries or size")
+        for member in members:
+            if ((member.external_attr >> 16) & 0o170000) not in (0, 0o100000):
+                raise EdgeError("UNSAFE_ZIP_PATH", "Expected regular files")
+            rel = member.filename.split("/", 1)[1]
+            data = zf.read(member)
+            if hashlib.sha256(data).hexdigest() != files[rel]:
+                raise EdgeError("FILE_SHA256_MISMATCH", "Invalid probe file digest")
+            dest = stage / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+    if _compute_dir_content_sha256(stage, portable_order=True)[0] != manifest["sha256"]:
+        raise EdgeError("CONTENT_SHA256_MISMATCH", "Invalid probe content digest")
+    _write_skill_meta(stage, dict(manifest, synced_at=datetime.now(UTC).isoformat()))
+
+
+def _probe_install_state(target: Path) -> dict[str, Any]:
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise EdgeError("INVALID_SKILL_TARGET", "Use a dedicated probe directory")
+    if not target.is_dir() or not any(target.iterdir()):
+        return {}
+    meta = _read_skill_meta(target)
+    digest, files = _compute_dir_content_sha256(target, portable_order=True)
+    if (
+        meta.get("name") != PROBE_NAME
+        or meta.get("sha256") != digest
+        or meta.get("files") != sorted(files)
+        or any(
+            p.is_symlink()
+            or (
+                p.is_file()
+                and p.relative_to(target).as_posix()
+                not in {*files, SKILL_META_FILENAME}
+                and not (
+                    "__pycache__" in p.relative_to(target).parts
+                    and p.suffix in {".pyc", ".pyo"}
+                )
+            )
+            for p in target.rglob("*")
+        )
+    ):
+        raise EdgeError(
+            "UNMANAGED_SKILL_TARGET",
+            "Local changes detected. Use a separate target",
+        )
+    return meta
+
+
+def ensure_probe_synced(
+    client: EdgeHubClient,
+    target_dir: Path,
+    *,
+    pubkey_b64: str = "",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Prepare a full sibling tree before replacing a managed installation."""
+    manifest = _probe_manifest(client, pubkey_b64)
+    target = target_dir.expanduser().absolute()
+    meta = _probe_install_state(target)
+    installed = bool(meta)
+    result = dict(
+        bundle="probe",
+        target=str(target),
+        version=manifest["version"],
+        sha256=manifest["sha256"],
+        file_count=manifest["file_count"],
+        signature_verified=bool(pubkey_b64),
+    )
+    if installed:
+        if (
+            not force
+            and meta["sha256"] == manifest["sha256"]
+            and meta.get("file_sha256") == manifest["file_sha256"]
+            and meta.get("version") == manifest["version"]
+        ):
+            return dict(result, status="up_to_date", downloaded=False)
+    raw, _ = client.request_bytes(
+        "GET", "/api/v1/skills/probe.zip", accept="application/zip"
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".probe-stage-", dir=target.parent) as tmp:
+        stage = Path(tmp) / "new"
+        stage.mkdir()
+        try:
+            _stage_probe(raw, manifest, stage)
+        except zipfile.BadZipFile as exc:
+            raise EdgeError("INVALID_PROBE_ARCHIVE", "Invalid probe ZIP") from exc
+        # Keep the prior installation outside the cleanup tree until the switch succeeds.
+        backup = Path(tmp + ".previous")
+        if target.exists():
+            os.replace(target, backup)
+        try:
+            # A concurrent edit or sync during the download must survive.
+            previous = _probe_install_state(backup) if backup.exists() else {}
+            if previous != meta:
+                raise EdgeError(
+                    "SKILL_CHANGED", "Probe installation changed during sync"
+                )
+            os.replace(stage, target)
+        except BaseException:
+            if backup.exists() and not target.exists():
+                os.replace(backup, target)
+            raise
+        if backup.exists():
+            os.replace(backup, Path(tmp) / "old")
+    return dict(result, status="updated" if installed else "installed", downloaded=True)
+
+
 def sync_skill(args: argparse.Namespace) -> int:
-    """Fetch thin core SKILL.md or full primary contest-kit ZIP and update atomically."""
+    """Fetch the selected skill bundle."""
     hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
     token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
     pubkey_b64 = args.pubkey_b64 or os.environ.get("APEX_SKILL_PUBKEY_B64") or ""
     bundle = str(getattr(args, "bundle", "core") or "core").strip().lower()
 
     client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    if bundle == "probe":
+        result = ensure_probe_synced(
+            client,
+            Path(
+                DEFAULT_PROBE_DIR
+                if args.target == DEFAULT_SKILL_TARGET
+                else args.target
+            ),
+            pubkey_b64=pubkey_b64,
+            force=not bool(getattr(args, "if_needed", False)),
+        )
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
     if bundle == "contest-kit":
         target_dir = (
             Path(
@@ -4234,6 +4455,14 @@ def report_local(args: argparse.Namespace) -> int:
         )
 
     payload = _strip_secret_fields(dict(raw))
+    if (
+        payload.get("kind", args.kind) != args.kind
+        or payload.get("run_id", run_id) != run_id
+        or (args.kind == "main" and not payload.get("submission_row_id"))
+    ):
+        raise EdgeError(
+            "LOCAL_PURPOSE_MISMATCH", "Require original dispatch and matching purpose"
+        )
     payload["run_id"] = run_id
     payload["kind"] = args.kind
 
@@ -4351,6 +4580,8 @@ def report_direct(args: argparse.Namespace) -> int:
         "raw_metrics": raw_metrics,
     }
     client = EdgeHubClient(hub_url, token, timeout=args.timeout)
+    if getattr(args, "probe_id", None):
+        payload["probe_id"] = args.probe_id
     resp = client.request_json("POST", "/api/v1/probes/complete", payload)
     print(
         json.dumps(
@@ -4516,13 +4747,13 @@ def build_parser() -> argparse.ArgumentParser:
     # sync-skill
     p_sync = subparsers.add_parser(
         "sync-skill",
-        help="Download and atomically update local thin SKILL.md or full contest-kit.",
+        help="Install core, contest kit or probe evidence guide.",
     )
     p_sync.add_argument(
         "--bundle",
-        choices=["core", "contest-kit"],
+        choices=["core", "contest-kit", "probe"],
         default="core",
-        help="Skill bundle to sync: 'contest-kit' (full ZIP) or 'core' (thin SKILL.md).",
+        help="Sync 'probe' or 'contest-kit' (ZIP), or 'core' (thin SKILL.md).",
     )
     p_sync.add_argument(
         "--if-needed",
@@ -4542,7 +4773,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--target",
         default=DEFAULT_SKILL_TARGET,
-        help="Target path for SKILL.md.",
+        help="Target file for core, dedicated directory for ZIP bundles.",
     )
     p_sync.add_argument(
         "--pubkey-b64",
@@ -4574,8 +4805,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument(
         "--kind",
         choices=["probe", "main"],
-        default="probe",
-        help="Judge submission kind.",
+        required=True,
+        help="Original Judge submission kind.",
     )
     p_rep.add_argument(
         "--timeout", type=float, default=30.0, help="HTTP timeout in seconds."
@@ -4585,6 +4816,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dir = subparsers.add_parser(
         "report-direct",
         help="Report direct SSH test/log results to Hub probe ledger without a run_id.",
+    )
+    p_dir.add_argument(
+        "--probe-id",
+        help="Existing Hub reservation. Unbound imports require maintainer review.",
     )
     p_dir.add_argument("--hub-url", "--hub", dest="hub_url", default="")
     p_dir.add_argument("--token", default="")

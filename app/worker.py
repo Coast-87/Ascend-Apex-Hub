@@ -427,6 +427,7 @@ def run_platform_maintenance(
                     elif isinstance(stale_subs, dict):
                         summary["stale_submissions_reaped"] += int(
                             stale_subs.get("requeued_submissions", 0)
+                            + stale_subs.get("uncertain_submissions", 0)
                         )
 
                 reap_probes_fn = getattr(probes, "reap_expired_probes", None)

@@ -24,6 +24,7 @@ def convert(bundle: Handoff):
     meta = bundle.summary
     batch = meta.get("batch_id")
     question = meta.get("question_id")
+    questions = meta.get("question_ids", [question])
     supplied = bundle.scope.model_dump()
 
     def quarantine(reason):
@@ -48,7 +49,11 @@ def convert(bundle: Handoff):
 
     if (
         not batch
-        or not question
+        or not isinstance(questions, list)
+        or not questions
+        or not all(isinstance(q, str) and q.strip() for q in questions)
+        or len(set(questions)) != len(questions)
+        or (question and question not in questions)
         or not meta.get("operator")
         or any(meta.get(k, v) != v for k, v in supplied.items())
     ):
@@ -64,6 +69,7 @@ def convert(bundle: Handoff):
         for row in table
     ):
         return quarantine("ambiguous batch alias")
+    question = question or (questions[0] if len(questions) == 1 else None)
     entries = []
 
     def key(kind, alias):
@@ -77,16 +83,17 @@ def convert(bundle: Handoff):
                 id=key(kind, alias),
                 kind=kind,
                 batch_id=batch,
-                question_id=question,
+                question_id=kw.pop("qid", question),
                 available_at=bundle.available_at,
                 data=d,
                 **kw,
             )
         )
 
-    add("question", question, {"goal": meta.get("goal")})
-    add("batch", batch, meta, depends_on=[entries[0].id])
-    parent = [entries[1].id]
+    for qid in questions:
+        add("question", qid, {"goal": meta.get("goal")}, qid=qid)
+    add("batch", batch, meta, depends_on=[e.id for e in entries])
+    parent = [entries[-1].id]
     for alias, ref in meta.get("source_map", {}).items():
         add("evidence", alias, {"alias": alias, "source_ref": ref}, depends_on=parent)
     for kind, table, field in [
@@ -100,6 +107,26 @@ def convert(bundle: Handoff):
                 return quarantine("missing row identity")
             alias = row[field]
             raw = dict(row)
+            qid = row.get("question_id", question)
+            if qid is not None and qid not in questions:
+                return quarantine("unknown question reference")
+            if kind == "claim" and (
+                not qid or (len(questions) > 1 and "question_id" not in row)
+            ):
+                return quarantine("missing atomic question")
+            if kind == "observation" and len(questions) > 1:
+                linked = _links(row.get("question_ids") or row.get("question_id"))
+                if not linked or not set(linked) <= set(questions):
+                    return quarantine("unknown observation scope")
+                raw["question_ids"] = linked
+            if kind == "claim" and len(questions) > 1:
+                for x in _links(row.get("observation_ids")):
+                    if not any(
+                        e.id == key("observation", x)
+                        and qid in e.data.get("question_ids", [])
+                        for e in entries
+                    ):
+                        return quarantine("observation outside claim scope")
             kw = {
                 "depends_on": parent.copy(),
                 "execution": {
@@ -171,7 +198,7 @@ def convert(bundle: Handoff):
                 kw["depends_on"] += [
                     key("claim", x) for x in _links(row.get("conclusion_ids"))
                 ]
-            add(kind, alias, raw, **kw)
+            add(kind, alias, raw, qid=qid, **kw)
     ids = {e.id for e in entries}
     if len(ids) != len(entries) or any(e.links - ids for e in entries):
         return quarantine("incomplete or duplicated handoff references")

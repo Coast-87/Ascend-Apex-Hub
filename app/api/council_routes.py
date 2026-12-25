@@ -268,8 +268,12 @@ def promote_round_to_task(
         (body.task_kind or card.get("task_kind") or "RUN_EXPERIMENT").strip().upper()
     )
     is_maintainer = "maintainer:write" in p.scopes
-    low_risk_auto = task_kind == "REQUEST_PROBE"
-    can_auto_queue = is_maintainer or low_risk_auto
+    from app.platform.probe_protocol import legacy_mode
+
+    mode = legacy_mode(task_kind)
+    can_auto_queue = mode == "review_only" or (
+        is_maintainer and mode == "implementation"
+    )
     actor = p.display_name or p.username or str(p.agent_id)[:8]
     created = cc.create_task(
         s,

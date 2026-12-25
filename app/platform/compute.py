@@ -11,6 +11,7 @@ from sqlalchemy import case, or_, select, text
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
+from app.platform import material_policy as policy
 from app.platform.events import emit_activity
 from app.platform.models import (
     EvalJob,
@@ -2054,7 +2055,13 @@ def report_eval_job(
                     run.hv = float(fp_meta["hv"])
                 if run.est_hid is None and fp_row.est_hid is not None:
                     run.est_hid = float(fp_row.est_hid)
-            if approved:
+            if approved and not policy.external(
+                space_id, "fast_lane", "promote_main", protected=("snapshot",)
+            ):
+                run.decision = "material_review"
+                run.next_action = "halt"
+                run.fail_reason = "material_review_required"
+            elif approved:
                 from app.platform.models import JudgeSubmission
 
                 promote_sub = JudgeSubmission(
@@ -2090,49 +2097,83 @@ def report_eval_job(
             else:
                 verified_fast_lane = False
         if not verified_fast_lane:
+            should_auto_fulfill = False
             if iso_cfg.block_candidate_to_probe:
                 approved_direct, direct_reasons = judge_svc.evaluate_auto_promote_main(
                     session, space_id, run
                 )
                 if approved_direct:
+                    from app.platform import material_policy as policy
                     from app.platform.models import JudgeSubmission
 
-                    promote_sub = JudgeSubmission(
-                        space_id=space_id,
-                        op_slug=run.op_slug,
-                        run_id=run.id,
-                        action="promote_main",
-                        target_kind="main",
-                        snapshot_id=run.snapshot_id,
-                        queue_status="queued",
-                        attempt_no=1,
-                        total_attempts=1,
-                    )
-                    session.add(promote_sub)
-                    run.decision = "queued_main"
-                    run.fail_reason = ""
-                    emit_activity(
-                        session,
-                        space_id=space_id,
-                        op_slug=run.op_slug,
-                        actor_name=run.author_name or "算力调度",
-                        kind="judge.direct_main_promote_queued",
-                        severity="success",
-                        summary=(
-                            f"{run.op_slug} 探针严格隔离生效，候选过本地四门禁并满足主号直通条件，"
-                            f"已直入主号晋升队列（weighted_proxy={effective_proxy:.4f}）"
-                        ),
-                        payload={
-                            "run_id": str(run.id),
-                            "job_id": str(job.id),
-                            "weighted_proxy": effective_proxy,
-                            "direct_main_lane": True,
-                            "isolation_mode": iso_cfg.mode,
-                        },
-                    )
+                    if policy.external(
+                        space_id,
+                        "direct_main_promote",
+                        "promote_main",
+                        protected=("snapshot",),
+                        unresolved=() if run.snapshot_id else ("snapshot",),
+                    ):
+                        promote_sub = JudgeSubmission(
+                            space_id=space_id,
+                            op_slug=run.op_slug,
+                            run_id=run.id,
+                            action="promote_main",
+                            target_kind="main",
+                            snapshot_id=run.snapshot_id,
+                            queue_status="queued",
+                            attempt_no=1,
+                            total_attempts=1,
+                        )
+                        session.add(promote_sub)
+                        run.decision = "queued_main"
+                        run.fail_reason = ""
+                        should_auto_fulfill = True
+                        emit_activity(
+                            session,
+                            space_id=space_id,
+                            op_slug=run.op_slug,
+                            actor_name=run.author_name or "算力调度",
+                            kind="judge.direct_main_promote_queued",
+                            severity="success",
+                            summary=(
+                                f"{run.op_slug} 探针严格隔离生效，候选过本地四门禁并满足主号直通条件，"
+                                f"已直入主号晋升队列（weighted_proxy={effective_proxy:.4f}）"
+                            ),
+                            payload={
+                                "run_id": str(run.id),
+                                "job_id": str(job.id),
+                                "weighted_proxy": effective_proxy,
+                                "direct_main_lane": True,
+                                "isolation_mode": iso_cfg.mode,
+                            },
+                        )
+                    else:
+                        run.decision = "material_review"
+                        run.next_action = "halt"
+                        run.fail_reason = "material_review_required"
+                        emit_activity(
+                            session,
+                            space_id=space_id,
+                            op_slug=run.op_slug,
+                            actor_name=run.author_name or "算力调度",
+                            kind="eval.passed",
+                            severity="info",
+                            summary=(
+                                f"{run.op_slug} 满足主号直通条件（weighted_proxy={effective_proxy:.4f}），"
+                                "但外发关闭，等待材料复核"
+                            ),
+                            payload={
+                                "run_id": str(run.id),
+                                "job_id": str(job.id),
+                                "weighted_proxy": effective_proxy,
+                                "direct_main_lane": True,
+                                "isolation_mode": iso_cfg.mode,
+                            },
+                        )
                 else:
                     run.decision = "ready_for_manual_main"
                     run.fail_reason = "; ".join(direct_reasons)[:500]
+                    should_auto_fulfill = True
                     emit_activity(
                         session,
                         space_id=space_id,
@@ -2165,6 +2206,12 @@ def report_eval_job(
                     and not isinstance(expected_gain, bool)
                     else None,
                 )
+                if not probe_rows:
+                    run.decision = "material_review"
+                    run.next_action = "halt"
+                    run.fail_reason = "material_review_required"
+                else:
+                    should_auto_fulfill = True
                 emit_activity(
                     session,
                     space_id=space_id,
@@ -2174,7 +2221,12 @@ def report_eval_job(
                     severity="success",
                     summary=(
                         f"{run.op_slug} 本地评测通过（weighted_proxy={effective_proxy:.4f}，"
-                        f"阈值={proxy_threshold:.2f}），已入队 {len(probe_rows)} 次探针提测"
+                        f"阈值={proxy_threshold:.2f}）"
+                        + (
+                            f"，已入队 {len(probe_rows)} 次探针提测"
+                            if probe_rows
+                            else "，外发关闭，等待材料复核"
+                        )
                     ),
                     payload={
                         "run_id": str(run.id),
@@ -2186,17 +2238,18 @@ def report_eval_job(
                         "probe_attempts": len(probe_rows),
                     },
                 )
-            from app.platform import commander as commander_svc
+            if should_auto_fulfill:
+                from app.platform import commander as commander_svc
 
-            commander_svc.auto_fulfill_directives(
-                session,
-                space_id,
-                op_slug=run.op_slug,
-                kinds={"REDIRECT"},
-                bucket_key=bucket.bucket_key if bucket is not None else None,
-                reason=f"候选评测通过并获正收益（proxy={effective_proxy:.3f}）",
-                actor_name=run.author_name or "算力调度",
-            )
+                commander_svc.auto_fulfill_directives(
+                    session,
+                    space_id,
+                    op_slug=run.op_slug,
+                    kinds={"REDIRECT"},
+                    bucket_key=bucket.bucket_key if bucket is not None else None,
+                    reason=f"候选评测通过并获正收益（proxy={effective_proxy:.3f}）",
+                    actor_name=run.author_name or "算力调度",
+                )
     else:
         fail_reason = (
             "No valid measurement or significant local speedup "
