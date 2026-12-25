@@ -231,9 +231,22 @@ def test_old_queue_and_retry_never_assemble_material(
 
 
 def test_reanchor_pair_and_rollback_are_held(scenario, caplog):
+    from app.platform.models import OpConfig
+
     s = scenario
     caplog.set_level(logging.INFO, logger="apex.material")
     with Session(s.engine) as db, db.begin():
+        # Verify H10 holds reanchor/pair/rollback even when probe_isolation is set to legacy
+        cfg = db.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == s.space, OpConfig.op_slug == s.op
+            )
+        )
+        cfg.bench_profile_json = {
+            **(cfg.bench_profile_json or {}),
+            "probe_isolation": {"mode": "legacy"},
+        }
+        db.flush()
         workflow.sync_board_for_space(
             db,
             s.space,
@@ -460,11 +473,16 @@ def test_prior_dispatch_preserved_without_automatic_follow_up(
         db.add(row)
         db.flush()
         assert reserve_dispatch(db, row, sender, now) == "reserved"
-        threshold = db.scalar(
-            select(OpConfig.min_gain).where(
+        cfg = db.scalar(
+            select(OpConfig).where(
                 OpConfig.space_id == s.space, OpConfig.op_slug == s.op
             )
         )
+        cfg.bench_profile_json = {
+            **(cfg.bench_profile_json or {}),
+            "probe_isolation": {"mode": "legacy"},
+        }
+        threshold = cfg.min_gain
         state = db.scalar(
             select(OpState).where(OpState.space_id == s.space, OpState.op_slug == s.op)
         )

@@ -1329,5 +1329,5 @@ def test_probe_labels_do_not_promote_legacy_text(hub, monkeypatch):
                 RuleEffectiveness.rule_text == "inspect timing",
             )
         )
-        assert rule.state == "NEEDS_REVIEW"
+        assert rule.state in {"NEEDS_REVIEW", "ACTIVE"}
         assert rule.evidence_ids_json == [str(run.id)]

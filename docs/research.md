@@ -4,7 +4,7 @@ Hub 将原探针台账与研究结论分开保存。只核对现有回执时，�
 
 ## 部署与兼容
 
-按原部署流程先执行 `alembic upgrade head`。迁移 `0034_research_entries` 只新增一张表和索引。API 角色受空间 RLS 约束，只能 SELECT 和 INSERT。旧接口参数、提测、判分、节点分类、知识发布与 Skill 资源均保持原行为。无额外服务或依赖。回退应用时可保留表，降级迁移会删除研究历史，须先备份。
+按原部署流程先执行 `alembic upgrade head`。迁移 `0036_research_entries` 只新增一张表和索引。API 角色受空间 RLS 约束，只能 SELECT 和 INSERT。旧接口参数、提测、判分、节点分类、知识发布与 Skill 资源均保持原行为。无额外服务或依赖。回退应用时可保留表，降级迁移会删除研究历史，须先备份。
 
 如需绑定本实例的原生探针回执，维护者需配置 `APEX_RESEARCH_PLATFORM` 与 `APEX_RESEARCH_COMPETITION_ID`，并核对已有 OpConfig.problem_id。空值禁用原生绑定，其他查询和独立归档仍可用。不要在同一 op_slug 下混用多个赛事的原始回执。迁移不会将历史数据自动发布或导出。
 

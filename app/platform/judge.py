@@ -1514,6 +1514,19 @@ def poll_judge_submission(
                 )
                 continue
 
+        from app.platform.probe_budget import reserve_dispatch
+
+        # Recheck H10 external policy BEFORE materializing or mutating queued rows.
+        if not policy.external(
+            space_id,
+            "pickup",
+            sub.action,
+            protected=("snapshot",) if sub.snapshot_id else (),
+            unresolved=() if sub.snapshot_id else ("snapshot",),
+            actor=submitter.id,
+        ):
+            return None
+
         probe_gate_meta: dict[str, Any] = {}
         if submitter.kind == "probe" or sub.target_kind == "probe":
             gate_cfg = session.scalar(
@@ -1534,18 +1547,6 @@ def poll_judge_submission(
             if not allowed:
                 continue
 
-        from app.platform.probe_budget import reserve_dispatch
-
-        # Recheck old, retried and derived rows before reserving or assembling any bytes.
-        if not policy.external(
-            space_id,
-            "pickup",
-            sub.action,
-            protected=("snapshot",) if sub.snapshot_id else (),
-            unresolved=() if sub.snapshot_id else ("snapshot",),
-            actor=submitter.id,
-        ):
-            return None
         decision = reserve_dispatch(session, sub, submitter, now)
         if decision == "skip_operator":
             skipped_ops.add(sub.op_slug)
@@ -2985,7 +2986,9 @@ def report_judge_submission(
                     op_cfg.rollback_locked = True
                     op_cfg.updated_at = now
                 if run is not None:
-                    run.decision = "rolled_back" if rollback_allowed else "material_review"
+                    run.decision = (
+                        "rolled_back" if rollback_allowed else "material_review"
+                    )
                     run.next_action = "halt"
                     run.fail_reason = (
                         f"Main judge failed/regressed (status={sub.status}, score={sub.score}, "
@@ -3023,7 +3026,11 @@ def report_judge_submission(
                     severity="error",
                     summary=(
                         f"{sub.op_slug} {trigger_desc}，已开启保护锁，"
-                        + ("已自动下发金快照回滚指令" if rollback_allowed else "外发关闭，回滚需人工复核")
+                        + (
+                            "已自动下发金快照回滚指令"
+                            if rollback_allowed
+                            else "外发关闭，回滚需人工复核"
+                        )
                     ),
                     payload={
                         "submission_row_id": str(sub.id),

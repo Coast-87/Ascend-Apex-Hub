@@ -312,7 +312,10 @@ def _probe_asset(name: str) -> bytes:
 
 
 def read_probe_markdown() -> tuple[str, str]:
-    return _probe_asset("SKILL.md").decode("utf-8"), PROBE_VERSION
+    return (
+        _probe_asset("SKILL.md").decode("utf-8").replace("\r\n", "\n"),
+        PROBE_VERSION,
+    )
 
 
 def build_probe_bundle() -> tuple[bytes, dict[str, Any]]:

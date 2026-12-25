@@ -2103,7 +2103,6 @@ def report_eval_job(
                     session, space_id, run
                 )
                 if approved_direct:
-                    from app.platform import material_policy as policy
                     from app.platform.models import JudgeSubmission
 
                     if policy.external(

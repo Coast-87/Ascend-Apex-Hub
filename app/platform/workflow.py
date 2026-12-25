@@ -4137,6 +4137,11 @@ def submit_probe_only(
     }:
         kind = "custom"
 
+    if session is None and not (diff_patch or "").strip() and not file_overrides:
+        raise ApiError(
+            422, "EMPTY_DIFF_PATCH", "必须提供显式材料，不再从空补丁生成模板"
+        )
+
     op_state = session.scalar(
         select(OpState).where(OpState.space_id == space_id, OpState.op_slug == clean_op)
     )

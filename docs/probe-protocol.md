@@ -82,6 +82,6 @@
 
 ## 迁移与复现
 
-先在隔离 PostgreSQL 上执行 `uv run --locked alembic upgrade head` 和 `uv run --locked alembic check`。0035 在 0034 之上增加 probe_events 和 probe_attempts，按现有 API 角色和空间启用行级隔离。事件只追加，尝试只准更新状态、租约和回执键。已有业务表不重写。回退时先停新增并对账、归档流水，再切回兼容服务。仅在可丢弃库验证 downgrade 0034_research_entries，降级会删除两张新表。
+先在隔离 PostgreSQL 上执行 `uv run --locked alembic upgrade head` 和 `uv run --locked alembic check`。0037 在 0036 之上增加 probe_events 和 probe_attempts，按现有 API 角色和空间启用行级隔离。事件只追加，尝试只准更新状态、租约和回执键。已有业务表不重写。回退时先停新增并对账、归档流水，再切回兼容服务。仅在可丢弃库验证 downgrade 0036_research_entries，降级会删除两张新表。
 
 按原测试环境设置 APEX_TEST_DB_URL 和非属主 APEX_TEST_API_DB_URL，执行 `uv run --locked python -m pytest -q tests/test_probe_protocol.py`。并发用例同时发出两个同目标请求或争用最后一个单位，分别检查单一有效尝试和额度冲突。另测迟到回执、跨日、撤销、旧队列及历史部分覆盖。无需连接真实平台。

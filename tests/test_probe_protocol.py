@@ -396,12 +396,20 @@ def test_coder_excludes_information_work(kind):
 def test_judge_timeout_holds_quota_until_evidence(env, monkeypatch):
     simulated_judge(monkeypatch)
     from app.platform import compute, judge
-    from app.platform.models import JudgeSubmission, JudgeSubmitter
+    from app.platform.models import JudgeSubmission, JudgeSubmitter, OpConfig
 
     c, post, h, engine, space, runner, clock = env
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
     monkeypatch.setattr(compute, "resolve_base_tarball_and_patches", lambda *a: {})
     with Session(engine) as db, db.begin():
+        db.add(
+            OpConfig(
+                space_id=space,
+                op_slug="demo",
+                display_name="Demo",
+                bench_profile_json={"probe_isolation": {"mode": "legacy"}},
+            )
+        )
         sub = JudgeSubmitter(
             space_id=space, label="synthetic", kind="probe", daily_limit=1
         )
@@ -580,7 +588,7 @@ def test_same_execution_across_tasks_and_utc_rollover(env):
 def test_legacy_judge_and_plan_share_actual_space_capacity(env, monkeypatch):
     simulated_judge(monkeypatch)
     from app.platform import judge
-    from app.platform.models import JudgeSubmission, JudgeSubmitter
+    from app.platform.models import JudgeSubmission, JudgeSubmitter, OpConfig
 
     _, post, _, engine, space, runner, clock = env
     d = plan()
@@ -589,6 +597,14 @@ def test_legacy_judge_and_plan_share_actual_space_capacity(env, monkeypatch):
     post(request(d), 1)
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
     with Session(engine) as db, db.begin():
+        db.add(
+            OpConfig(
+                space_id=space,
+                op_slug="other",
+                display_name="Other",
+                bench_profile_json={"probe_isolation": {"mode": "legacy"}},
+            )
+        )
         sub = JudgeSubmitter(space_id=space, label="test", kind="probe", daily_limit=10)
         db.add(sub)
         for attempt in range(1, 4):
@@ -635,7 +651,7 @@ def test_targeted_legacy_probe_cannot_be_claimed_by_another_agent(env):
 def test_judge_skips_only_operator_that_exhausted_its_limit(env, monkeypatch):
     simulated_judge(monkeypatch)
     from app.platform import compute, judge
-    from app.platform.models import JudgeSubmission, JudgeSubmitter
+    from app.platform.models import JudgeSubmission, JudgeSubmitter, OpConfig
 
     _, post, _, engine, space, runner, clock = env
     d = plan()
@@ -646,6 +662,15 @@ def test_judge_skips_only_operator_that_exhausted_its_limit(env, monkeypatch):
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
     monkeypatch.setattr(compute, "resolve_base_tarball_and_patches", lambda *a: {})
     with Session(engine) as db, db.begin():
+        for slug in ("demo", "other"):
+            db.add(
+                OpConfig(
+                    space_id=space,
+                    op_slug=slug,
+                    display_name=slug.title(),
+                    bench_profile_json={"probe_isolation": {"mode": "legacy"}},
+                )
+            )
         sub = JudgeSubmitter(space_id=space, label="test", kind="probe", daily_limit=10)
         db.add(sub)
         for i, slug in enumerate(("demo", "other")):

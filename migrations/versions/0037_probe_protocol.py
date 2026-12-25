@@ -4,8 +4,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
-revision = "0035_probe_protocol"
-down_revision = "0034_research_entries"
+revision = "0037_probe_protocol"
+down_revision = "0036_research_entries"
 branch_labels = None
 depends_on = None
 
