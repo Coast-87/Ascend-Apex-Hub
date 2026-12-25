@@ -8,6 +8,8 @@ PostgreSQL 是 Hub 共享知识的权威数据源。REST 和 MCP 共用应用服
 | Layer 1 | Hub PostgreSQL 和已发布快照。默认私有，跨队共享受空间策略与成员授权约束。 |
 | Layer 2 | 各团队本地算子工作区。提交到 Hub 的内容由团队显式选择并脱敏。 |
 
+[探针证据复核](probe-review.md)支持按回执核对同源引用。[研究记录和计分](research.md)使用同一空间中的追加式 PostgreSQL 表，保存可追溯的观测、结论与预测。它不参与自动发布、派单或晋升。
+
 ## 开发版链路
 
 ```mermaid

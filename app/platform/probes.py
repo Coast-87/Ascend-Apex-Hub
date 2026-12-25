@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.errors import ApiError
 from app.platform.events import emit_activity
 from app.platform.models import JudgeSubmission, ProbeFact, ProbeRecord
+from app.platform.probe_review import ReviewMode, build_review
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +211,7 @@ def query_probes(
     op_slug: str | None = None,
     include_deprecated: bool = False,
     limit: int = 80,
+    review: ReviewMode | None = None,
 ) -> dict[str, Any]:
     """List shared probe records, distilled facts, and per-op counts."""
     rec_stmt = select(ProbeRecord).where(ProbeRecord.space_id == space_id)
@@ -259,6 +261,11 @@ def query_probes(
         "records": [_serialize_record(r) for r in records],
         "facts": [_serialize_fact(f) for f in facts],
         "stats_by_op": stats_by_op,
+        **(
+            {"review": build_review(session, space_id, records, facts, review)}
+            if review
+            else {}
+        ),
         "limit_policy": "unlimited_with_dedup",
     }
 

@@ -15,6 +15,8 @@ from app.auth import Principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
 from app.platform import commander, probes
+from app.platform.research import handoff, ledger
+from app.platform.research.schema import Batch, Handoff, Lookup
 
 router = APIRouter(prefix="/api/v1", tags=["commander"])
 Database = Annotated[Session, Depends(get_session)]
@@ -618,12 +620,39 @@ def probes_list(
     principal: Reader,
     op_slug: str | None = Query(default=None),
     include_deprecated: bool = Query(default=False),
+    review: probes.ReviewMode | None = Query(default=None),
 ):
     return probes.query_probes(
         session,
         principal.space_id,
         op_slug=op_slug,
         include_deprecated=include_deprecated,
+        review=review,
+    )
+
+
+@router.post("/probes/research/query")
+def research_query(body: Lookup, session: Database, principal: Reader):
+    return ledger.query(session, principal.space_id, body)
+
+
+@router.post("/probes/research/entries")
+def research_entries(body: Batch, session: Database, principal: Contributor):
+    return _run(
+        session, ledger.ingest, session, principal, body, commit=not body.dry_run
+    )
+
+
+@router.post("/probes/research/handoff")
+def research_handoff(body: Handoff, session: Database, principal: Contributor):
+    try:
+        batch = handoff.convert(body)
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise ApiError(
+            422, "INVALID_HANDOFF", "Invalid decoded handoff tables"
+        ) from exc
+    return _run(
+        session, ledger.ingest, session, principal, batch, commit=not batch.dry_run
     )
 
 

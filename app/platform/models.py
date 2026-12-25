@@ -1304,3 +1304,28 @@ class CouncilRound(CouncilOwner, Base):
     result: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = created_timestamp()
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ResearchEntry(Base):
+    """Append-only, scoped research history. Never a published knowledge item."""
+
+    __tablename__ = "research_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id", "scope_hash", "entry_id", name="uq_research_entry"
+        ),
+        Index("ix_research_history", "space_id", "scope_hash", "available_at"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    scope_hash: Mapped[str] = mapped_column(String(64))
+    scope_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    entry_id: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(24))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[UUID]
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_timestamp()
+    record_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSONB)

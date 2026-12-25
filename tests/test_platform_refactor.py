@@ -35,9 +35,11 @@ from app.platform.correlation import (
 from app.platform.models import (
     ActivityEvent,
     EvalJob,
+    JudgeSubmission,
     JudgeSubmitter,
     NpuNode,
     OpState,
+    ProbeFact,
     ProbeRecord,
     SkillRelease,
 )
@@ -1255,6 +1257,99 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
     cal_res = good_cal.json()
     assert cal_res["bench_mode"] == "NORMAL"
     assert cal_res["corr_rho"] == pytest.approx(0.72)
+
+
+def test_probe_review_is_scoped_read_only_and_opt_in(platform_hub, monkeypatch) -> None:
+    client, admin, identities = platform_hub
+    space_id, _, headers, token = identities[0]
+    slug = "demo-synthetic"
+    times = {f"case_{i}": 3.0 for i in range(1, 6)}
+    with Session(admin) as db, db.begin():
+        sub = JudgeSubmission(
+            space_id=space_id,
+            op_slug=slug,
+            submission_id="example-123",
+            queue_status="completed",
+            status="Pass",
+            action="probe",
+            target_kind="probe",
+            score=68,
+            vis_times_json=times,
+            best_times_json=dict.fromkeys(times, 2),
+        )
+        db.add(sub)
+        db.flush()
+        row = ProbeRecord(
+            space_id=space_id,
+            op_slug=slug,
+            judge_submission_id=sub.id,
+            submission_id=sub.submission_id,
+            status="completed",
+            score=68,
+            vis_times_json=times,
+            target_signature="example",
+            raw_metrics_json={"_judge_sample": True},
+        )
+        db.add(row)
+        db.flush()
+        for i in range(2):
+            db.add(
+                ProbeFact(
+                    space_id=space_id,
+                    op_slug=slug,
+                    probe_record_id=row.id,
+                    fact_text=f"observation {i}",
+                    target_signature="example",
+                )
+            )
+    url = f"/api/v1/probes?op_slug={slug}"
+    original = client.get(url, headers=headers).json()
+    assert "review" not in original
+    assert client.get(url + "&review=invalid", headers=headers).status_code == 422
+    url += "&review=log1p5_5_of_50"
+    payload = client.get(url, headers=headers).json()
+    review = payload.pop("review")
+    assert payload == original
+    touches = []
+    monkeypatch.setattr(
+        "app.mcp_remote._best_effort_touch_leases",
+        lambda *args, **kwargs: touches.append(kwargs["op_slug"]),
+    )
+
+    def query(**extra):
+        response = client.post(
+            "/api/mcp",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wf_query_probes",
+                    "arguments": {"op_slug": slug, **extra},
+                },
+            },
+        )
+        return _extract_mcp_tool_payload(_parse_mcp_rpc_response(response))
+
+    assert query(review="log1p5_5_of_50")["review"] == review
+    assert query(review="evidence")["review"]["linked_receipt_count"] == 1
+    assert not touches
+    assert "review" not in query()
+    assert touches == [slug]
+    assert review["linked_receipt_count"] == 1
+    assert review["sources"][0]["scenario"]["hidden_mean"] == 70
+    assert len(review["sources"][0]["records"][0]["fact_ids"]) == 2
+    assert client.get(url, headers=identities[1][2]).json()["review"]["sources"] == []
+    assert (
+        client.get(url.replace(slug, "other"), headers=headers).json()["review"][
+            "sources"
+        ]
+        == []
+    )
 
 
 def test_probe_reservation_matches_environment_before_limiting(platform_hub) -> None:

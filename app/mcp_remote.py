@@ -29,6 +29,8 @@ from app.auth import Principal, token_digest
 from app.errors import ApiError
 from app.models import AgentCredential
 from app.platform import commander, probes, workflow
+from app.platform.research import ledger
+from app.platform.research.schema import Lookup
 from app.platform.skill_engine import (
     get_active_overlay,
     read_contest_kit_markdown,
@@ -1025,14 +1027,31 @@ def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
 
 
 @mcp_server.tool()
-def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
-    """Query team-wide shared probe facts, recent probe records, and in-flight probes to avoid redundant probing."""
+def wf_query_probes(
+    op_slug: str | None = None,
+    review: probes.ReviewMode | None = None,
+    research: Lookup | None = None,
+) -> dict[str, Any]:
+    """Query shared probe facts and recent records. Optional review='evidence' groups by linked receipt, not fact count.
+    'log1p5_5_of_50' also models 5/50 equal-weight points under a historical log rule, not live scoring or hit evidence.
+    Alternatively supply research with a scope to read the evidence index or frozen calculations without renewing leases.
+    """
     with _scoped_session("knowledge:read") as (session, principal):
-        if op_slug:
+        if research is not None:
+            if review or (op_slug and research.scope.op_slug != op_slug):
+                raise ToolError("INVALID_REQUEST: conflicting review mode or scope")
+            return _normalize_wf_response(
+                _call_workflow(ledger.query, session, principal.space_id, research)
+            )
+        if op_slug and review is None:
             _best_effort_touch_leases(session, principal, op_slug=op_slug)
         return _normalize_wf_response(
             _call_workflow(
-                probes.query_probes, session, principal.space_id, op_slug=op_slug
+                probes.query_probes,
+                session,
+                principal.space_id,
+                op_slug=op_slug,
+                review=review,
             )
         )
 
