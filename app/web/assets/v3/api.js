@@ -16,7 +16,7 @@ export const state = {
   aiRailTab: 'orders',
   councilData: null,
   councilThreadId: null,
-  kbStage: 'pending',
+  kbStage: 'active',
   kbQuery: '',
   kbProbeOp: '',
   kbSelectedKey: null,

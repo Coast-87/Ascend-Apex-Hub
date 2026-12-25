@@ -1,10 +1,10 @@
-"""KB Curator: automated knowledge structuring, deduplication, generalization & lifecycle proposals.
+"""KB Curator: automated knowledge structuring, deduplication, generalization & auto-publication.
 
-Strictly adheres to the two-stage governance boundary:
-- AI / deterministic curation ONLY generates structured ``kb_curation_items`` proposals.
-- Formal publication into immutable Layer 1 Releases ALWAYS flows through
-  ``app.intake`` + ``app.governance.rules`` + ``app.governance.scope``.
-- ``hard_ban`` and ``protected_rule`` entries are strictly read-only for automatic deprecation.
+Automated Layer 1 publication guardrails:
+- Deterministic curation structures, deduplicates, and auto-publishes non-protected
+  knowledge entries directly into immutable Layer 1 Releases via ``publish_entry``.
+- ``hard_ban`` and ``protected_rule`` entries are strictly protected and never
+  overwritten or deprecated automatically.
 """
 
 from __future__ import annotations
@@ -19,13 +19,15 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import select
+from sqlalchemy import case, or_, select
 from sqlalchemy.orm import Session
 
 from app.auth import Principal
 from app.errors import ApiError
+from app.governance.rules import claim_fingerprint
 from app.governance.scope import Overlap, scope_overlap
 from app.intake import add_evidence, add_proposal
+from app.models import AuditEvent, Job, Proposal, ProposalEvent, ProposalEvidence, Space
 from app.platform.events import emit_activity
 from app.platform.models import (
     ExperimentRun,
@@ -35,7 +37,8 @@ from app.platform.models import (
     ProbeRecord,
     RuleEffectiveness,
 )
-from app.publisher.service import get_head, load_snapshot
+from app.publisher.schemas import ReleaseEntry
+from app.publisher.service import PublisherError, get_head, load_snapshot, publish_entry
 from app.schemas import CandidateInput, EvidenceInput
 
 MAX_REGEX_LEN = 200
@@ -333,6 +336,8 @@ def enqueue_from_mcp_propose(
     mechanism_tags: list[str] | None = None,
     q1_q4: dict[str, str] | None = None,
     actor_name: str = "agent",
+    principal: Principal | None = None,
+    auto_publish: bool = False,
 ) -> dict[str, Any]:
     """Queue a structured KB proposal submitted by an IDE/CLI/Coder agent via ``wf_propose_kb``."""
     clean_op = str(op_slug or "").strip()[:80]
@@ -474,11 +479,19 @@ def enqueue_from_mcp_propose(
         summary=f"已接收 {clean_op} 的 KB 整理候选（{clean_pred}）",
         payload={"item_id": str(item.id), "source_kind": "mcp_propose"},
     )
+    if auto_publish and _auto_publish_enabled():
+        _structurize_item(session, item, actor_name=actor_name, principal=principal)
     return {**_serialize_item(item), "replayed": False}
 
 
-def _structurize_item(session: Session, item: KbCurationItem) -> None:
-    """Enrich a pending curation item deterministically and link potential duplicates."""
+def _structurize_item(
+    session: Session,
+    item: KbCurationItem,
+    *,
+    actor_name: str = "kb_auto_publish",
+    principal: Principal | None = None,
+) -> None:
+    """Enrich a pending curation item deterministically and auto-publish when enabled."""
     draft = dict(item.draft_payload_json or {})
     claim = draft.get("claim") if isinstance(draft.get("claim"), dict) else {}
     stmt = str(claim.get("statement") or item.title or "")
@@ -535,10 +548,26 @@ def _structurize_item(session: Session, item: KbCurationItem) -> None:
             }
 
     item.draft_payload_json = draft
-    item.status = "ready_review"
+    if item.status == "pending_curate":
+        item.status = "ready_review"
     item.updated_at = _utcnow()
     session.flush()
+    if _auto_publish_enabled():
+        published = _auto_publish_curation_item(
+            session, item, principal=principal, actor_name=actor_name
+        )
+        if published or (item.draft_payload_json or {}).get("auto_publish_blocked"):
+            return
     _maybe_auto_submit_curation_item(session, item)
+
+
+def _auto_publish_enabled() -> bool:
+    return os.getenv("APEX_KB_CURATOR_AUTO_PUBLISH", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
 
 
 def _auto_submit_enabled() -> bool:
@@ -548,6 +577,545 @@ def _auto_submit_enabled() -> bool:
         "no",
         "off",
     }
+
+
+def _normalize_curation_fields(
+    item: KbCurationItem, draft: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], str, str, str, str]:
+    """Return normalized (claim, scope, category, full_boundary, grade, enforcement)."""
+    claim = dict(draft.get("claim") or {})
+    claim.setdefault("subject", item.op_slug or "general")
+    claim.setdefault("predicate", str(draft.get("strategy_tag") or "curated_rule"))
+    claim.setdefault("metric", "score")
+    claim.setdefault("direction", "higher_is_better")
+    claim.setdefault("effect", "improvement")
+    claim.setdefault("statement", item.title)
+
+    clean_claim = {
+        "subject": str(claim.get("subject") or item.op_slug or "general")[:96],
+        "predicate": str(claim.get("predicate") or "curated_rule")[:96],
+        "metric": str(claim.get("metric") or "score")[:96],
+        "direction": str(claim.get("direction") or "higher_is_better"),
+        "effect": str(claim.get("effect") or "improvement"),
+        "statement": str(claim.get("statement") or item.title)[:500],
+    }
+
+    scope = dict(draft.get("scope") or {})
+    scope.setdefault("soc", "Ascend910B")
+    scope.setdefault("arch", "dav_c220")
+    scope.setdefault("cann", "9.1.0")
+    if item.op_slug and "operator" not in scope:
+        scope["operator"] = item.op_slug
+
+    category = str(draft.get("category") or "optimization")[:96]
+    boundary_parts = [
+        str(draft.get("boundary") or draft.get("when_to_apply") or "").strip(),
+    ]
+    if draft.get("when_not_to_apply"):
+        boundary_parts.append(f"禁用：{str(draft['when_not_to_apply']).strip()}")
+    if draft.get("code_fingerprint"):
+        boundary_parts.append(
+            f"指纹：{json.dumps(draft['code_fingerprint'], ensure_ascii=False)}"
+        )
+    full_boundary = " | ".join(p for p in boundary_parts if p)[:500] or (
+        "源自 KB 自动入库"
+    )
+
+    req_grade = str(draft.get("requested_grade") or "L1")
+    if item.curation_kind == "GENERALIZE_CROSS_OP" or req_grade == "L2":
+        grade = "L2"
+    else:
+        grade = "L1"
+
+    is_negative = category.lower() in {
+        "anti_pattern",
+        "pitfall",
+        "negative_blacklist",
+    } or clean_claim["effect"] in {"regression", "unsupported"}
+    enforcement = "conditional_warn" if is_negative else "advice"
+    return clean_claim, scope, category, full_boundary, grade, enforcement
+
+
+def _hits_protected_entry(
+    entries: list[ReleaseEntry],
+    *,
+    target_ids: set[str],
+    claim: dict[str, Any],
+    scope: dict[str, Any],
+) -> ReleaseEntry | None:
+    subject = str(claim.get("subject") or "").strip()
+    for entry in entries:
+        if entry.enforcement not in _PROTECTED_ENFORCEMENTS:
+            continue
+        if str(entry.entry_id) in target_ids:
+            return entry
+        prior_claim = (
+            entry.payload.get("claim")
+            if isinstance(entry.payload.get("claim"), dict)
+            else {}
+        )
+        prior_scope = (
+            entry.payload.get("scope")
+            if isinstance(entry.payload.get("scope"), dict)
+            else {}
+        )
+        if (
+            subject
+            and subject == str(prior_claim.get("subject") or "").strip()
+            and scope_overlap(scope, prior_scope) != Overlap.DISJOINT
+        ):
+            return entry
+    return None
+
+
+def _find_duplicate_entry(
+    entries: list[ReleaseEntry],
+    *,
+    src_hash: str,
+    category: str,
+    claim: dict[str, Any],
+    scope: dict[str, Any],
+) -> ReleaseEntry | None:
+    stmt_tokens = _tokenize_text(
+        str(claim.get("statement") or "") + " " + str(claim.get("predicate") or "")
+    )
+    effect = str(claim.get("effect") or "")
+    for entry in entries:
+        payload = entry.payload if isinstance(entry.payload, dict) else {}
+        if payload.get("source_claim_hash") == src_hash:
+            return entry
+        if str(payload.get("category") or "") != category:
+            continue
+        prior_claim = (
+            payload.get("claim") if isinstance(payload.get("claim"), dict) else {}
+        )
+        if str(prior_claim.get("effect") or "") != effect:
+            continue
+        prior_tokens = _tokenize_text(
+            str(prior_claim.get("statement") or "")
+            + " "
+            + str(prior_claim.get("predicate") or "")
+        )
+        if _jaccard(stmt_tokens, prior_tokens) >= 0.85:
+            prior_scope = (
+                payload.get("scope") if isinstance(payload.get("scope"), dict) else {}
+            )
+            if scope_overlap(scope, prior_scope) == Overlap.OVERLAP:
+                return entry
+    return None
+
+
+def _mark_linked_proposal_accepted(
+    session: Session,
+    item: KbCurationItem,
+    *,
+    release_seq: int,
+    reason_code: str,
+    actor_name: str,
+) -> None:
+    if item.proposal_id is None:
+        return
+    prop = session.scalar(
+        select(Proposal)
+        .where(Proposal.space_id == item.space_id, Proposal.id == item.proposal_id)
+        .with_for_update()
+    )
+    if prop is None:
+        return
+    job = session.scalar(
+        select(Job)
+        .where(Job.space_id == item.space_id, Job.proposal_id == prop.id)
+        .with_for_update()
+    )
+    if job is not None and job.status != "completed":
+        job.status = "completed"
+        job.last_error = None
+    prop.status = "accepted"
+    prop.published_release = release_seq
+    session.add(
+        ProposalEvent(
+            space_id=prop.space_id,
+            team_id=prop.team_id,
+            proposal_id=prop.id,
+            state="accepted",
+            reason_code=reason_code,
+        )
+    )
+    session.add(
+        AuditEvent(
+            space_id=prop.space_id,
+            team_id=prop.team_id,
+            action="kb.auto_published",
+            entity_id=prop.id,
+            details={
+                "item_id": str(item.id),
+                "published_release": release_seq,
+                "actor": actor_name,
+            },
+        )
+    )
+
+
+def _ensure_audit_proposal(
+    session: Session,
+    item: KbCurationItem,
+    *,
+    principal: Principal | None,
+    claim: dict[str, Any],
+    scope: dict[str, Any],
+    category: str,
+    full_boundary: str,
+    grade: str,
+    req_uuid: UUID,
+) -> list[UUID]:
+    """Best-effort create Evidence + Proposal audit records when role/credentials permit."""
+    if item.proposal_id is not None:
+        ev_rows = list(
+            session.scalars(
+                select(ProposalEvidence.evidence_id).where(
+                    ProposalEvidence.space_id == item.space_id,
+                    ProposalEvidence.proposal_id == item.proposal_id,
+                )
+            ).all()
+        )
+        return list(ev_rows)
+
+    resolved = principal
+    if resolved is None:
+        try:
+            with session.begin_nested():
+                resolved = _resolve_auto_submit_principal(session, item)
+        except Exception:
+            resolved = None
+    if resolved is None:
+        return []
+
+    ev_ids: list[UUID] = []
+    ev_src = dict(item.evidence_payload_json or {})
+    round_tag = f"curate-{str(item.id)[:8]}"
+    exp_tag = f"run-{str(item.source_run_id)[:8]}" if item.source_run_id else round_tag
+    artifact_digest = hashlib.sha256(
+        json.dumps(
+            {"item": str(item.id), "evidence": ev_src, "claim": claim},
+            sort_keys=True,
+            default=str,
+        ).encode("utf-8")
+    ).hexdigest()
+    ev_source_type = (
+        "direct_measurement"
+        if ev_src.get("source_type") == "direct_measurement"
+        else "derived"
+    )
+    ev_payload_dict: dict[str, Any] = {
+        "schema_version": 2,
+        "idempotency_key": f"curator-ev-{item.id}",
+        "workspace_id": str(resolved.space_id),
+        "round_id": round_tag,
+        "experiment_id": exp_tag,
+        "problem_id": str(item.op_slug or "general")[:96],
+        "operator": str(scope.get("operator") or item.op_slug or "general")[:96],
+        "source_type": ev_source_type,
+        "artifact_sha256": artifact_digest,
+        "soc": str(scope.get("soc") or "Ascend910B")[:96],
+        "arch": str(scope.get("arch") or "dav_c220")[:96],
+        "cann": str(scope.get("cann") or "9.1.0")[:96],
+    }
+    if item.source_run_id is not None:
+        ev_payload_dict["run_id"] = str(item.source_run_id)
+
+    try:
+        with session.begin_nested():
+            ev_input = EvidenceInput.model_validate(ev_payload_dict)
+            ev_id, _ = add_evidence(session, resolved, ev_input, req_uuid)
+            ev_ids.append(ev_id)
+    except Exception:
+        ev_ids = []
+
+    proposal_body: dict[str, Any] = {
+        "schema_version": 2,
+        "idempotency_key": f"curator-prop-{item.id}",
+        "workspace_id": str(resolved.space_id),
+        "round_id": round_tag,
+        "operation": "propose_claim",
+        "category": category,
+        "claim": claim,
+        "scope": scope,
+        "boundary": full_boundary,
+        "requested_grade": grade,
+        "evidence_ids": [str(eid) for eid in ev_ids],
+    }
+    try:
+        with session.begin_nested():
+            cand = _CANDIDATE_ADAPTER.validate_python(proposal_body)
+            prop_id, _ = add_proposal(session, resolved, cand, req_uuid)
+            item.team_id = resolved.team_id
+            item.proposal_id = prop_id
+    except Exception:
+        pass
+    return ev_ids
+
+
+def _auto_publish_curation_item(
+    session: Session,
+    item: KbCurationItem,
+    *,
+    principal: Principal | None = None,
+    actor_name: str = "kb_auto_publish",
+    note: str = "",
+    request_id: UUID | None = None,
+) -> bool:
+    """Directly publish a non-protected curation item into Layer 1 Release without manual approval."""
+    if item.status == "dismissed":
+        return False
+    draft = dict(item.draft_payload_json or {})
+    if item.status == "approved" and draft.get("published_release"):
+        return True
+    if draft.get("auto_publish_blocked"):
+        return False
+
+    now = _utcnow()
+    # 0. Merge/Split suggestions require dedicated multi-entry reconciliation; do not silent-dedupe
+    if item.curation_kind in {"MERGE_DUPLICATES", "SPLIT_CONFLICT_SCOPE"}:
+        draft["auto_publish_blocked"] = True
+        draft["auto_publish_block_reason"] = "MANUAL_RECONCILIATION_REQUIRED"
+        item.draft_payload_json = draft
+        if not (item.status == "approved" and item.proposal_id is not None):
+            item.status = "ready_review"
+        item.review_note = (
+            note or "合并/拆域建议需针对多条现行知识做显式修订，不走自动新增发布"
+        )[:500]
+        item.updated_at = now
+        session.flush()
+        return False
+
+    # 1. Stale dynamic rule deprecation: demote non-protected dynamic rule directly
+    if item.curation_kind == "DEPRECATE_STALE":
+        ev_src = dict(item.evidence_payload_json or {})
+        rule_id = str(
+            ev_src.get("rule_id") or (draft.get("claim") or {}).get("predicate") or ""
+        ).strip()
+        if rule_id:
+            rule = session.get(RuleEffectiveness, (item.space_id, rule_id))
+            if rule is not None and rule.state in {"CANARY", "ACTIVE"}:
+                from app.platform import skill_engine
+
+                rule.state = "DEMOTED"
+                rule.updated_at = now
+                session.flush()
+                skill_engine._publish_skill_release(
+                    session, item.space_id, actor_name=actor_name
+                )
+                item.status = "approved"
+                item.reviewed_by = actor_name[:120]
+                item.review_note = (note or f"已自动降级失效规则 {rule_id}")[:500]
+                item.updated_at = now
+                session.flush()
+                emit_activity(
+                    session,
+                    space_id=item.space_id,
+                    op_slug=item.op_slug or None,
+                    actor_name=actor_name,
+                    kind="kb.auto_deprecated",
+                    severity="warn",
+                    summary=f"已自动降级连续反例规则 {rule_id}",
+                    payload={"item_id": str(item.id), "rule_id": rule_id},
+                )
+                return True
+        item.status = "dismissed"
+        item.reviewed_by = actor_name[:120]
+        item.review_note = (note or "目标动态规则已失效或不可自动删除受保护条目")[:500]
+        item.updated_at = now
+        session.flush()
+        return True
+
+    claim, scope, category, full_boundary, grade, enforcement = (
+        _normalize_curation_fields(item, draft)
+    )
+    head = get_head(session, item.space_id)
+    entries = (
+        load_snapshot(session, item.space_id, release_seq=head.head_seq)
+        if head.head_seq > 0
+        else []
+    )
+
+    # 2. Hard guardrail: never overwrite or deprecate hard_ban / protected_rule
+    target_ids = {str(x) for x in (item.target_entry_ids_json or []) if x}
+    protected_hit = _hits_protected_entry(
+        entries, target_ids=target_ids, claim=claim, scope=scope
+    )
+    if protected_hit is not None:
+        draft["auto_publish_blocked"] = True
+        draft["auto_publish_block_reason"] = "PROTECTED_RULE"
+        item.draft_payload_json = draft
+        if not (item.status == "approved" and item.proposal_id is not None):
+            item.status = "ready_review"
+        item.review_note = "命中受保护铁律（hard_ban/protected_rule），需维护者人工确认"
+        item.updated_at = now
+        session.flush()
+        return False
+
+    # 3. Deduplicate against already published Layer 1 entries
+    src_hash = claim_fingerprint({"claim": claim, "boundary": full_boundary})
+    dup_entry = _find_duplicate_entry(
+        entries,
+        src_hash=src_hash,
+        category=category,
+        claim=claim,
+        scope=scope,
+    )
+    if dup_entry is not None:
+        draft["published_release"] = int(head.head_seq)
+        draft["published_entry_id"] = str(dup_entry.entry_id)
+        item.draft_payload_json = draft
+        item.status = "approved"
+        item.reviewed_by = actor_name[:120]
+        item.review_note = (
+            note or f"已与生效知识条目 {str(dup_entry.entry_id)[:8]} 去重归档"
+        )[:500]
+        item.updated_at = now
+        _mark_linked_proposal_accepted(
+            session,
+            item,
+            release_seq=int(head.head_seq),
+            reason_code="KB_AUTO_DEDUPED",
+            actor_name=actor_name,
+        )
+        session.flush()
+        emit_activity(
+            session,
+            space_id=item.space_id,
+            op_slug=item.op_slug or None,
+            actor_name=actor_name,
+            kind="kb.auto_deduped",
+            severity="info",
+            summary=f"知识条目「{item.title}」已与现行知识去重归档",
+            payload={
+                "item_id": str(item.id),
+                "entry_id": str(dup_entry.entry_id),
+                "release_seq": int(head.head_seq),
+            },
+        )
+        return True
+
+    # 4. Best-effort audit proposal + direct immutable Layer 1 publication
+    req_uuid = request_id or uuid4()
+    ev_ids = _ensure_audit_proposal(
+        session,
+        item,
+        principal=principal,
+        claim=claim,
+        scope=scope,
+        category=category,
+        full_boundary=full_boundary,
+        grade=grade,
+        req_uuid=req_uuid,
+    )
+    entry_payload: dict[str, Any] = {
+        "category": category,
+        "claim": claim,
+        "scope": scope,
+        "boundary": full_boundary,
+        "source_claim_hash": src_hash,
+        "evidence_fingerprints": [],
+    }
+    if draft.get("when_to_apply"):
+        entry_payload["when_to_apply"] = str(draft["when_to_apply"])[:400]
+    if draft.get("when_not_to_apply"):
+        entry_payload["when_not_to_apply"] = str(draft["when_not_to_apply"])[:400]
+    if draft.get("code_fingerprint"):
+        entry_payload["code_fingerprint"] = draft["code_fingerprint"]
+    if draft.get("mechanism_tags"):
+        entry_payload["mechanism_tags"] = list(draft["mechanism_tags"])[:10]
+    if draft.get("archetype"):
+        entry_payload["archetype"] = str(draft["archetype"])[:80]
+    if item.title:
+        entry_payload["title"] = item.title[:200]
+
+    policy_version = (
+        session.scalar(select(Space.policy_version).where(Space.id == item.space_id))
+        or 1
+    )
+    entry = ReleaseEntry(
+        entry_id=uuid4(),
+        revision=1,
+        payload=entry_payload,
+        grade=grade,
+        enforcement=enforcement,
+        evidence_ids=sorted(set(ev_ids)),
+    )
+    actual = None
+    last_err: PublisherError | None = None
+    cur_head = head
+    for attempt in range(3):
+        try:
+            with session.begin_nested():
+                actual = publish_entry(
+                    session,
+                    item.space_id,
+                    expected_head=cur_head.head_seq,
+                    expected_epoch=cur_head.invalidation_epoch,
+                    entry=entry,
+                    policy_version=int(policy_version),
+                )
+            break
+        except PublisherError as exc:
+            last_err = exc
+            if exc.code == "STALE_DECISION" and attempt < 2:
+                cur_head = get_head(session, item.space_id)
+                policy_version = (
+                    session.scalar(
+                        select(Space.policy_version).where(Space.id == item.space_id)
+                    )
+                    or 1
+                )
+                continue
+            break
+
+    if actual is None:
+        err_code = last_err.code if last_err is not None else "PUBLISH_FAILED"
+        err_msg = last_err.message if last_err is not None else "自动发布失败"
+        draft["auto_publish_blocked"] = True
+        draft["auto_publish_block_reason"] = err_code
+        item.draft_payload_json = draft
+        if not (item.status == "approved" and item.proposal_id is not None):
+            item.status = "ready_review"
+        item.review_note = f"自动发布受阻（{err_code}）：{err_msg}"[:500]
+        item.updated_at = now
+        session.flush()
+        return False
+
+    draft["published_release"] = int(actual.release_seq)
+    draft["published_entry_id"] = str(entry.entry_id)
+    item.draft_payload_json = draft
+    item.status = "approved"
+    item.reviewed_by = actor_name[:120]
+    item.review_note = (note or f"全自动核验并发布生效（v{actual.release_seq}）")[:500]
+    item.updated_at = now
+    _mark_linked_proposal_accepted(
+        session,
+        item,
+        release_seq=int(actual.release_seq),
+        reason_code="KB_AUTO_PUBLISHED",
+        actor_name=actor_name,
+    )
+    session.flush()
+    emit_activity(
+        session,
+        space_id=item.space_id,
+        op_slug=item.op_slug or None,
+        actor_name=actor_name,
+        kind="kb.published",
+        severity="success",
+        summary=f"知识库已自动发布生效（v{actual.release_seq}）：{item.title}",
+        payload={
+            "item_id": str(item.id),
+            "entry_id": str(entry.entry_id),
+            "release_seq": int(actual.release_seq),
+            "enforcement": enforcement,
+            "grade": grade,
+        },
+    )
+    return True
 
 
 def _resolve_run_team_id(
@@ -687,14 +1255,33 @@ def _maybe_auto_submit_curation_item(session: Session, item: KbCurationItem) -> 
 
 
 def process_one_curation_cycle(engine) -> bool:
-    """Process one ``pending_curate`` item deterministically (safe for multi-worker)."""
+    """Process one queued curation item deterministically and auto-publish when enabled."""
     from sqlalchemy.orm import Session as _Session
 
+    eligible_statuses = (
+        ("pending_curate", "ready_review", "auto_submitted")
+        if _auto_publish_enabled()
+        else ("pending_curate",)
+    )
+    priority_order = case(
+        (KbCurationItem.status == "pending_curate", 0),
+        (KbCurationItem.status == "ready_review", 1),
+        else_=2,
+    )
     with _Session(engine) as session, session.begin():
         item = session.scalar(
             select(KbCurationItem)
-            .where(KbCurationItem.status == "pending_curate")
-            .order_by(KbCurationItem.created_at.asc())
+            .where(
+                KbCurationItem.status.in_(eligible_statuses),
+                or_(
+                    KbCurationItem.draft_payload_json[
+                        "auto_publish_blocked"
+                    ].astext.is_(None),
+                    KbCurationItem.draft_payload_json["auto_publish_blocked"].astext
+                    != "true",
+                ),
+            )
+            .order_by(priority_order.asc(), KbCurationItem.created_at.asc())
             .with_for_update(skip_locked=True)
             .limit(1)
         )
@@ -750,6 +1337,16 @@ def dismiss_curation_item(
     item.review_note = (note or "")[:500]
     item.updated_at = _utcnow()
     session.flush()
+    emit_activity(
+        session,
+        space_id=space_id,
+        op_slug=item.op_slug or None,
+        actor_name=reviewer_name,
+        kind="kb.curation_dismissed",
+        severity="info",
+        summary=f"已归档忽略 KB 整理项「{item.title}」",
+        payload={"item_id": str(item.id)},
+    )
     return _serialize_item(item)
 
 
@@ -805,17 +1402,49 @@ def approve_curation_item(
                 "CURATION_ALREADY_SUBMITTED",
                 "该条目已自动提交至治理队列，不能静默覆写已提交提案；请直接确认归档或在正式提案中修订",
             )
-        if final_status == "approved" and item.status == "auto_submitted":
-            item.status = "approved"
-            item.reviewed_by = (
-                principal.display_name
-                or principal.username
-                or str(principal.agent_id)[:8]
-            )[:120]
+        draft_cur = dict(item.draft_payload_json or {})
+        if item.status == "approved" and has_edits:
+            if code_fingerprint is not None:
+                draft_cur["code_fingerprint"] = validate_code_fingerprint(
+                    code_fingerprint
+                )
+            if when_to_apply is not None:
+                draft_cur["when_to_apply"] = when_to_apply.strip()[:400]
+            if when_not_to_apply is not None:
+                draft_cur["when_not_to_apply"] = when_not_to_apply.strip()[:400]
+            if boundary is not None:
+                draft_cur["boundary"] = boundary.strip()[:400]
+            if statement is not None and statement.strip():
+                cl = dict(draft_cur.get("claim") or {})
+                cl["statement"] = statement.strip()[:600]
+                draft_cur["claim"] = cl
+            item.draft_payload_json = draft_cur
             if note:
                 item.review_note = note[:500]
             item.updated_at = _utcnow()
             session.flush()
+        if final_status == "approved" and item.status == "auto_submitted":
+            actor_label = (
+                principal.display_name
+                or principal.username
+                or str(principal.agent_id)[:8]
+            )[:120]
+            if _auto_publish_enabled() and not draft_cur.get("published_release"):
+                _auto_publish_curation_item(
+                    session,
+                    item,
+                    principal=principal,
+                    actor_name=actor_label,
+                    note=note,
+                    request_id=req_uuid,
+                )
+            else:
+                item.status = "approved"
+                item.reviewed_by = actor_label
+                if note:
+                    item.review_note = note[:500]
+                item.updated_at = _utcnow()
+                session.flush()
         return {**_serialize_item(item), "replayed": True}
     if item.status == "dismissed":
         raise ApiError(409, "CURATION_ITEM_DISMISSED", "该整理项已归档忽略")
@@ -976,6 +1605,21 @@ def approve_curation_item(
     item.review_note = (note or "")[:500]
     item.updated_at = _utcnow()
     session.flush()
+    if final_status == "approved" and _auto_publish_enabled():
+        published_ok = _auto_publish_curation_item(
+            session,
+            item,
+            principal=principal,
+            actor_name=item.reviewed_by,
+            note=note,
+            request_id=req_uuid,
+        )
+        if published_ok:
+            return {
+                **_serialize_item(item),
+                "proposal_id": str(prop_id),
+                "replayed": False,
+            }
     is_auto = item.status == "auto_submitted"
     emit_activity(
         session,
@@ -1040,6 +1684,8 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
         )
         session.add(row)
         session.flush()
+        if _auto_publish_enabled():
+            _auto_publish_curation_item(session, row, actor_name="kb_auto_publish")
         created.append(_serialize_item(row))
         counts[kind] += 1
 
@@ -1244,8 +1890,21 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
             confidence="medium",
         )
 
+    if created and not _auto_publish_enabled():
+        emit_activity(
+            session,
+            space_id=space_id,
+            actor_name="kb_curator",
+            kind="kb.curation_scanned",
+            severity="info",
+            summary=f"KB 全空间扫描新增 {len(created)} 条待审策划建议",
+            payload={"created_count": len(created), "by_kind": dict(counts)},
+        )
     return {
         "created_count": len(created),
+        "auto_published_count": sum(
+            1 for item in created if item.get("status") == "approved"
+        ),
         "by_kind": dict(counts),
         "items": created,
     }

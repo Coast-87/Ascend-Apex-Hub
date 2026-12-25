@@ -240,6 +240,32 @@ def _decide(
         )
         proposal.published_release = actual.release_seq
         state = "accepted"
+        try:
+            from app.platform.events import emit_activity
+
+            stmt_preview = str(
+                (proposal.payload.get("claim") or {}).get("statement") or ""
+            )[:120]
+            with session.begin_nested():
+                emit_activity(
+                    session,
+                    space_id=proposal.space_id,
+                    op_slug=str(
+                        (proposal.payload.get("scope") or {}).get("operator") or ""
+                    )[:80]
+                    or None,
+                    actor_name="governor",
+                    kind="kb.published",
+                    severity="success",
+                    summary=f"治理引擎已自动发布知识条目（v{actual.release_seq}）：{stmt_preview or proposal.id}",
+                    payload={
+                        "proposal_id": str(proposal.id),
+                        "entry_id": str(entry.entry_id),
+                        "release_seq": int(actual.release_seq),
+                    },
+                )
+        except Exception:
+            pass
     elif decision.action in PUBLISHABLE:
         reason = "SHADOW_REVIEW"
 
@@ -307,7 +333,7 @@ def process_one(
 BOARD_SYNC_INTERVAL_SEC = 150.0
 SKILL_EVOLVE_INTERVAL_SEC = 60.0
 COMMANDER_SCAN_INTERVAL_SEC = 60.0
-KB_CURATION_SCAN_INTERVAL_SEC = 6 * 3600.0
+KB_CURATION_SCAN_INTERVAL_SEC = 300.0
 
 
 def _kb_curator_enabled() -> bool:

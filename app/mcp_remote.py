@@ -1199,6 +1199,8 @@ def wf_propose_kb(
             mechanism_tags=mechanism_tags,
             q1_q4=q1_q4,
             actor_name=_actor_label(principal),
+            principal=principal,
+            auto_publish=True,
         )
         return _normalize_wf_response(
             {

@@ -12,8 +12,8 @@ import {
 } from './api.js';
 import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=9';
 import { initCompute, loadComputeView } from './compute.js?v=6';
-import { initHome, loadHomeView } from './home.js?v=9';
-import { initKb, loadKbView } from './kb.js?v=6';
+import { initHome, loadHomeView } from './home.js?v=10';
+import { initKb, loadKbView } from './kb.js?v=7';
 import { initModals } from './modals.js';
 import { initSettings, loadSettingsView } from './settings.js';
 
@@ -28,6 +28,8 @@ const VIEW_TITLES = {
 let sseSource = null;
 let sseRefreshTimer = null;
 let sseReadyAt = 0;
+let ssePendingRefresh = false;
+let sseHasOpened = false;
 
 function applyTheme(theme) {
   const mode = theme === 'dark' ? 'dark' : 'light';
@@ -144,18 +146,28 @@ function isUserEditing() {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
-function scheduleLiveRefresh() {
-  if (Date.now() < sseReadyAt) return;
-  if (state.activeView === 'settings' || isUserEditing()) return;
+function scheduleLiveRefresh(force = false) {
+  if (!force && Date.now() < sseReadyAt) return;
+  if (state.activeView === 'settings') return;
+  if (document.hidden || isUserEditing()) {
+    ssePendingRefresh = true;
+    return;
+  }
+  ssePendingRefresh = false;
   clearTimeout(sseRefreshTimer);
   sseRefreshTimer = setTimeout(() => {
-    if (document.hidden || state.activeView === 'settings' || isUserEditing()) return;
+    if (state.activeView === 'settings') return;
+    if (document.hidden || isUserEditing()) {
+      ssePendingRefresh = true;
+      return;
+    }
+    ssePendingRefresh = false;
     if (state.activeView === 'ai') {
       loadAiRail().catch(() => {});
     } else {
       activateView(state.activeView);
     }
-  }, 1600);
+  }, 1000);
 }
 
 function connectEventStream() {
@@ -168,8 +180,11 @@ function connectEventStream() {
   sseReadyAt = Date.now() + 2500;
   sseSource = new EventSource('/api/v1/events/stream');
   sseSource.addEventListener('open', () => {
+    const isReconnect = sseHasOpened;
+    sseHasOpened = true;
     sseReadyAt = Date.now() + 2000;
     setSseState('ok', '已连接');
+    if (isReconnect) scheduleLiveRefresh(true);
   });
   sseSource.addEventListener('activity', () => scheduleLiveRefresh());
   sseSource.addEventListener('error', () => setSseState('wait', '重连中'));
@@ -194,6 +209,20 @@ async function init() {
   });
 
   byId('btn-global-refresh').addEventListener('click', () => activateView(state.activeView));
+
+  document.addEventListener('focusout', () => {
+    if (!ssePendingRefresh) return;
+    setTimeout(() => {
+      if (ssePendingRefresh && !isUserEditing()) {
+        scheduleLiveRefresh(true);
+      }
+    }, 150);
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && ssePendingRefresh) {
+      scheduleLiveRefresh(true);
+    }
+  });
 
   byId('team-switcher').addEventListener('change', async (e) => {
     const [spaceId, teamId] = String(e.target.value || '').split('::');
