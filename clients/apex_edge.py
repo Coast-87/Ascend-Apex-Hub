@@ -2902,6 +2902,15 @@ def _execute_judge_job(
         Path(tempfile.gettempdir()) / f"{EDGE_TMP_PREFIX}judge_{submission_record_id}"
     )
     try:
+        if kind == "probe":
+            if (
+                job.get("snapshot_track") != "probe_shell"
+                or job.get("probe_gate_verified") is not True
+            ):
+                raise EdgeError(
+                    "EDGE_PROBE_ISOLATION_REJECTED",
+                    "Missing snapshot_track='probe_shell' or probe_gate_verified=true from Hub",
+                )
         code_dir = work_root / "code"
         code_dir.mkdir(parents=True, exist_ok=True)
         base_url = job.get("base_snapshot_url") or (
@@ -2949,6 +2958,23 @@ def _execute_judge_job(
                         patch_chain,
                         fallback_patch_file=code_dir / "candidate.patch",
                     )
+
+        if kind == "probe":
+            marker_root = code_dir / ".probe-shell-only"
+            has_marker = marker_root.is_file() and not marker_root.is_symlink()
+            if not has_marker:
+                children = [
+                    p for p in code_dir.iterdir() if p.is_dir() and not p.is_symlink()
+                ]
+                if len(children) == 1:
+                    marker_child = children[0] / ".probe-shell-only"
+                    if marker_child.is_file() and not marker_child.is_symlink():
+                        has_marker = True
+            if not has_marker:
+                raise EdgeError(
+                    "EDGE_PROBE_ISOLATION_REJECTED",
+                    "Unpacked probe project is missing required .probe-shell-only marker file",
+                )
 
         if not submit_cmd:
             parsed = _builtin_cannjudge_submit(

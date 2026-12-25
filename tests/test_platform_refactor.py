@@ -929,8 +929,23 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
     client, administrator, identities = platform_hub
     space_a, _, headers_a, _ = identities[0]
 
-    # Seed ops
+    # Seed ops and opt this legacy probe-calibration test into legacy mode
     assert client.get("/api/v1/workflow/overview", headers=headers_a).status_code == 200
+    assert (
+        client.patch(
+            "/api/v1/workflow/ops/03-ctclossv2/config",
+            headers=headers_a,
+            json={
+                "bench_profile_patch": {
+                    "probe_isolation": {
+                        "mode": "legacy",
+                        "allow_candidate_to_probe": True,
+                    }
+                }
+            },
+        ).status_code
+        == 200
+    )
 
     # 1. Register team_shared & personal_only NPU nodes
     shared_node = client.post(
@@ -1313,8 +1328,23 @@ def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
     client, administrator, identities = platform_hub
     space_a, _, headers_a, _ = identities[0]
 
-    # Seed ops
+    # Seed ops and opt this legacy closed-loop test into legacy probe-to-promote mode
     assert client.get("/api/v1/workflow/overview", headers=headers_a).status_code == 200
+    assert (
+        client.patch(
+            "/api/v1/workflow/ops/01-concatd/config",
+            headers=headers_a,
+            json={
+                "bench_profile_patch": {
+                    "probe_isolation": {
+                        "mode": "legacy",
+                        "allow_candidate_to_probe": True,
+                    }
+                }
+            },
+        ).status_code
+        == 200
+    )
 
     # 1. Register probe submitter (cookie expiring in 12h -> warning event!) & main submitter
     soon_expiry = (datetime.now(UTC) + timedelta(hours=12)).isoformat()
@@ -2207,7 +2237,22 @@ def test_review_fixes_regression(platform_hub) -> None:
     assert bob_job["snapshot_id"] == sub_res["snapshot_id"]
     assert bob_job["download_path"]
 
-    # H2.2 & C2.5: Report eval pass -> probe poll -> duplicate report is idempotent, SUBMIT_ERROR doesn't rollback
+    # H2.2 & C2.5: Opt into legacy probe flow to verify probe poll idempotency + SUBMIT_ERROR non-rollback
+    assert (
+        client.patch(
+            "/api/v1/workflow/ops/01-concatd/config",
+            headers=cap_headers,
+            json={
+                "bench_profile_patch": {
+                    "probe_isolation": {
+                        "mode": "legacy",
+                        "allow_candidate_to_probe": True,
+                    }
+                }
+            },
+        ).status_code
+        == 200
+    )
     client.post(
         f"/api/v1/compute/jobs/{bob_job['job_id']}/report",
         headers=bob_headers,

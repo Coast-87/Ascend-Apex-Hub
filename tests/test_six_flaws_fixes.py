@@ -249,7 +249,10 @@ def test_evaluate_auto_promote_main_trusts_same_node_paired_delta_hv(
         daily_reserve_count=1,
         auto_promote_main=True,
         rollback_locked=False,
-        bench_profile_json={"min_hv_gain": 0.0},
+        bench_profile_json={
+            "min_hv_gain": 0.0,
+            "probe_isolation": {"mode": "legacy", "allow_candidate_to_probe": True},
+        },
     )
     # Cross-node main_best_hv is higher (1.02) than raw run.hv (0.99),
     # but same-node paired_delta_hv is +0.025 (genuine gain on slower node).

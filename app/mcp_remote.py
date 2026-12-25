@@ -912,7 +912,7 @@ def wf_submit_probe_only(
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Submit a lightweight probe/X-Ray patch (or file_overrides / incremental parent_rev) directly to the probe queue, skipping NPU rmit_bench. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
+    """Submit a lightweight probe/X-Ray patch strictly rooted on `probe_shell_rev` (skipping NPU rmit_bench). Under strict probe isolation, mainline `base_rev`/`parent_rev`, `ab_verify`, and patches exceeding `max_probe_added_lines` are rejected; pass `probe_shell_rev` from `commander_block.probe_isolation`. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
