@@ -97,6 +97,9 @@ class OpConfig(Base):
     )
     daily_reserve_count: Mapped[int] = mapped_column(Integer, server_default=text("3"))
     rollback_locked: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    probe_shell_snapshot_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("op_snapshots.id", ondelete="SET NULL")
+    )
     created_at: Mapped[datetime] = created_timestamp()
     updated_at: Mapped[datetime] = _updated_timestamp()
 
@@ -105,8 +108,14 @@ class OpSnapshot(Base):
     __tablename__ = "op_snapshots"
     __table_args__ = (
         CheckConstraint("rev >= 0", name="ck_op_snapshots_rev"),
+        CheckConstraint(
+            "track IN ('main','probe_shell')", name="ck_op_snapshots_track"
+        ),
         UniqueConstraint(
             "space_id", "op_slug", "rev", name="uq_op_snapshots_space_op_rev"
+        ),
+        Index(
+            "ix_op_snapshots_space_op_track_rev", "space_id", "op_slug", "track", "rev"
         ),
     )
 
@@ -122,6 +131,7 @@ class OpSnapshot(Base):
         ForeignKey("users.id", ondelete="SET NULL")
     )
     is_golden: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    track: Mapped[str] = mapped_column(String(16), server_default=text("'main'"))
     materialized_sha256: Mapped[str | None] = mapped_column(String(64))
     summary: Mapped[str] = mapped_column(String(500), server_default=text("''"))
     created_at: Mapped[datetime] = created_timestamp()

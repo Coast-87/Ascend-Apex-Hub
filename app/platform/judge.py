@@ -261,6 +261,12 @@ def _is_probe_only_run(run: ExperimentRun | None) -> bool:
     )
 
 
+def _is_strict_isolation(session: Session, op_cfg: OpConfig | None) -> bool:
+    from app.platform.probe_isolation import get_probe_isolation_cfg
+
+    return get_probe_isolation_cfg(op_cfg, session=session).block_candidate_to_probe
+
+
 def _probe_queue_tier(
     session: Session,
     sub: JudgeSubmission,
@@ -741,6 +747,22 @@ def enqueue_probe_submission(
     expected_gain: float | None = None,
 ) -> list[JudgeSubmission]:
     """Enqueue 1..3 probe submissions for median denoising based on expected gain & bucket band."""
+    from app.platform.probe_isolation import get_probe_isolation_cfg
+
+    op_cfg = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == run.op_slug
+        )
+    )
+    iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
+    if iso_cfg.block_candidate_to_probe and not _is_probe_only_run(run):
+        raise ApiError(
+            403,
+            "PROBE_ISOLATION_CANDIDATE_FORBIDDEN",
+            f"Operator '{run.op_slug}' has probe_isolation={iso_cfg.mode}: "
+            "mainline candidates may not be enqueued to probe submitters; use Main Direct-Lane.",
+        )
+
     bucket = session.get(OpBucket, run.bucket_id) if run.bucket_id is not None else None
     if expected_gain is not None and 0.5 <= float(expected_gain) <= 2.5:
         total_attempts = 3 if (bucket is not None and bucket.size_band == "TINY") else 2
@@ -786,108 +808,143 @@ def evaluate_auto_promote_main(
 
     failed_reasons: list[str] = []
 
-    # Condition 1: All completed probe submissions for this run have status == "Pass" (>= 1 completed)
-    # OR Advantage 4 fast-lane: linked verified 2-pass probe with matching snapshot SHA256 and Δhv > 0.
-    probes = list(
-        session.scalars(
-            select(JudgeSubmission).where(
-                JudgeSubmission.space_id == space_id,
-                JudgeSubmission.run_id == run.id,
-                JudgeSubmission.action == "probe",
-            )
-        ).all()
-    )
-    completed_probes = [p for p in probes if p.queue_status == "completed"]
-    fast_lane_ok, fast_lane_probe = _verified_fast_lane_probe_ok(
-        session, space_id, run, op_state, op_cfg
-    )
-    if not completed_probes and not fast_lane_ok:
-        failed_reasons.append("no_completed_probe_submissions")
-    elif completed_probes:
-        expected_attempts = max((p.total_attempts for p in probes), default=1)
-        if len(completed_probes) < expected_attempts:
-            failed_reasons.append(
-                f"incomplete_probe_attempts:{len(completed_probes)}/{expected_attempts}"
-            )
-        if any(not _is_judge_pass(p.status) for p in completed_probes):
-            failed_reasons.append("probe_not_all_pass")
+    from app.platform.probe_isolation import get_probe_isolation_cfg
 
-    # Condition 2 (P0-2 + C3 Dual Anchor): probe_median_score > live_main_score + min_gain
-    # AND hv >= main_best_hv + min_hv_gain (prevents fake promotion after leader jumps).
-    live_main_score, _peak_score = get_effective_main_anchor(op_state)
-    prof = (
-        op_cfg.bench_profile_json if isinstance(op_cfg.bench_profile_json, dict) else {}
-    )
-    raw_min_hv = prof.get("min_hv_gain", 0.0)
-    min_hv_gain = (
-        float(raw_min_hv)
-        if isinstance(raw_min_hv, (int, float))
-        and not isinstance(raw_min_hv, bool)
-        and math.isfinite(float(raw_min_hv))
-        else 0.0
-    )
-    eff_score = run.probe_median_score
-    eff_hv = run.hv
-    if fast_lane_ok and fast_lane_probe is not None:
-        fp_meta = (
-            fast_lane_probe.raw_metrics_json
-            if isinstance(fast_lane_probe.raw_metrics_json, dict)
-            else {}
-        )
-        if eff_score is None and fast_lane_probe.score is not None:
-            eff_score = float(fast_lane_probe.score)
-        if eff_hv is None and isinstance(fp_meta.get("hv"), (int, float)):
-            eff_hv = float(fp_meta["hv"])
-    if (
-        eff_score is None
-        or not math.isfinite(eff_score)
-        or eff_score <= (live_main_score + op_cfg.min_gain)
-    ):
-        failed_reasons.append("insufficient_probe_score_gain")
-    base_hv = float(op_state.main_best_hv or 0.0)
-    paired_meta = (
-        (run.pmu_summary_json or {}).get("_paired_baseline")
-        if isinstance(run.pmu_summary_json, dict)
-        else None
-    )
-    paired_delta_hv = (
-        float(paired_meta["paired_delta_hv"])
-        if isinstance(paired_meta, dict)
-        and isinstance(paired_meta.get("paired_delta_hv"), (int, float))
-        and not isinstance(paired_meta.get("paired_delta_hv"), bool)
-        and math.isfinite(float(paired_meta["paired_delta_hv"]))
-        else None
-    )
-    if paired_delta_hv is None and fast_lane_ok and fast_lane_probe is not None:
-        fp_meta = (
-            fast_lane_probe.raw_metrics_json
-            if isinstance(fast_lane_probe.raw_metrics_json, dict)
-            else {}
-        )
-        raw_pd = fp_meta.get("paired_delta_hv")
-        if (
-            isinstance(raw_pd, (int, float))
-            and not isinstance(raw_pd, bool)
-            and math.isfinite(float(raw_pd))
+    iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
+    if iso_cfg.block_candidate_to_probe:
+        # Strict Main Direct-Lane: candidates never run on probe accounts.
+        if not iso_cfg.allow_main_direct_from_local_gate:
+            failed_reasons.append("main_direct_disabled")
+        pmu = run.pmu_summary_json if isinstance(run.pmu_summary_json, dict) else {}
+        eff_proxy = pmu.get("weighted_proxy")
+        if not (
+            isinstance(eff_proxy, (int, float))
+            and not isinstance(eff_proxy, bool)
+            and math.isfinite(float(eff_proxy))
         ):
-            paired_delta_hv = float(raw_pd)
-    if paired_delta_hv is not None:
-        if paired_delta_hv < min_hv_gain:
-            failed_reasons.append("hv_regression")
-    elif base_hv > 0.0 and eff_hv is None:
-        failed_reasons.append("hv_missing_for_dual_anchor")
-    elif (eff_hv or 0.0) < (base_hv + min_hv_gain):
-        failed_reasons.append("hv_regression")
+            eff_proxy = run.local_proxy
+        if (
+            eff_proxy is None
+            or not math.isfinite(float(eff_proxy))
+            or float(eff_proxy) < 1.01
+        ):
+            failed_reasons.append(f"insufficient_local_proxy:{eff_proxy}<1.01")
+        rho = op_state.corr_rho
+        if (
+            rho is None
+            or not math.isfinite(float(rho))
+            or float(rho) < iso_cfg.main_direct_require_rho
+        ):
+            failed_reasons.append(
+                f"insufficient_corr_rho:{rho}<{iso_cfg.main_direct_require_rho:.2f}"
+            )
+    else:
+        # Condition 1: All completed probe submissions for this run have status == "Pass" (>= 1 completed)
+        # OR Advantage 4 fast-lane: linked verified 2-pass probe with matching snapshot SHA256 and Δhv > 0.
+        probes = list(
+            session.scalars(
+                select(JudgeSubmission).where(
+                    JudgeSubmission.space_id == space_id,
+                    JudgeSubmission.run_id == run.id,
+                    JudgeSubmission.action == "probe",
+                )
+            ).all()
+        )
+        completed_probes = [p for p in probes if p.queue_status == "completed"]
+        fast_lane_ok, fast_lane_probe = _verified_fast_lane_probe_ok(
+            session, space_id, run, op_state, op_cfg
+        )
+        if not completed_probes and not fast_lane_ok:
+            failed_reasons.append("no_completed_probe_submissions")
+        elif completed_probes:
+            expected_attempts = max((p.total_attempts for p in probes), default=1)
+            if len(completed_probes) < expected_attempts:
+                failed_reasons.append(
+                    f"incomplete_probe_attempts:{len(completed_probes)}/{expected_attempts}"
+                )
+            if any(not _is_judge_pass(p.status) for p in completed_probes):
+                failed_reasons.append("probe_not_all_pass")
 
-    # C3: Defer auto-promotion while base_rev hv re-anchor is pending after leader jump
-    dos_raw = op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
-    tr_raw = (
-        dos_raw.get("score_tracking")
-        if isinstance(dos_raw.get("score_tracking"), dict)
-        else {}
-    )
-    if tr_raw.get("needs_base_reanchor") is True:
-        failed_reasons.append("pending_base_hv_reanchor")
+        # Condition 2 (P0-2 + C3 Dual Anchor): probe_median_score > live_main_score + min_gain
+        # AND hv >= main_best_hv + min_hv_gain (prevents fake promotion after leader jumps).
+        live_main_score, _peak_score = get_effective_main_anchor(op_state)
+        prof = (
+            op_cfg.bench_profile_json
+            if isinstance(op_cfg.bench_profile_json, dict)
+            else {}
+        )
+        raw_min_hv = prof.get("min_hv_gain", 0.0)
+        min_hv_gain = (
+            float(raw_min_hv)
+            if isinstance(raw_min_hv, (int, float))
+            and not isinstance(raw_min_hv, bool)
+            and math.isfinite(float(raw_min_hv))
+            else 0.0
+        )
+        eff_score = run.probe_median_score
+        eff_hv = run.hv
+        if fast_lane_ok and fast_lane_probe is not None:
+            fp_meta = (
+                fast_lane_probe.raw_metrics_json
+                if isinstance(fast_lane_probe.raw_metrics_json, dict)
+                else {}
+            )
+            if eff_score is None and fast_lane_probe.score is not None:
+                eff_score = float(fast_lane_probe.score)
+            if eff_hv is None and isinstance(fp_meta.get("hv"), (int, float)):
+                eff_hv = float(fp_meta["hv"])
+        if (
+            eff_score is None
+            or not math.isfinite(eff_score)
+            or eff_score <= (live_main_score + op_cfg.min_gain)
+        ):
+            failed_reasons.append("insufficient_probe_score_gain")
+        base_hv = float(op_state.main_best_hv or 0.0)
+        paired_meta = (
+            (run.pmu_summary_json or {}).get("_paired_baseline")
+            if isinstance(run.pmu_summary_json, dict)
+            else None
+        )
+        paired_delta_hv = (
+            float(paired_meta["paired_delta_hv"])
+            if isinstance(paired_meta, dict)
+            and isinstance(paired_meta.get("paired_delta_hv"), (int, float))
+            and not isinstance(paired_meta.get("paired_delta_hv"), bool)
+            and math.isfinite(float(paired_meta["paired_delta_hv"]))
+            else None
+        )
+        if paired_delta_hv is None and fast_lane_ok and fast_lane_probe is not None:
+            fp_meta = (
+                fast_lane_probe.raw_metrics_json
+                if isinstance(fast_lane_probe.raw_metrics_json, dict)
+                else {}
+            )
+            raw_pd = fp_meta.get("paired_delta_hv")
+            if (
+                isinstance(raw_pd, (int, float))
+                and not isinstance(raw_pd, bool)
+                and math.isfinite(float(raw_pd))
+            ):
+                paired_delta_hv = float(raw_pd)
+        if paired_delta_hv is not None:
+            if paired_delta_hv < min_hv_gain:
+                failed_reasons.append("hv_regression")
+        elif base_hv > 0.0 and eff_hv is None:
+            failed_reasons.append("hv_missing_for_dual_anchor")
+        elif (eff_hv or 0.0) < (base_hv + min_hv_gain):
+            failed_reasons.append("hv_regression")
+
+        # C3: Defer auto-promotion while base_rev hv re-anchor is pending after leader jump
+        dos_raw = (
+            op_state.dossier_json if isinstance(op_state.dossier_json, dict) else {}
+        )
+        tr_raw = (
+            dos_raw.get("score_tracking")
+            if isinstance(dos_raw.get("score_tracking"), dict)
+            else {}
+        )
+        if tr_raw.get("needs_base_reanchor") is True:
+            failed_reasons.append("pending_base_hv_reanchor")
 
     # Condition 3: run.base_rev == op_state.base_rev
     if run.base_rev != op_state.base_rev:
@@ -1021,6 +1078,259 @@ def reap_stale_judge_submissions(
     return {
         "requeued_submissions": requeued_count,
         "offline_submitters": offline_count,
+    }
+
+
+def _load_snapshot_source_files(
+    session: Session,
+    space_id: UUID,
+    op_slug: str,
+    snap: OpSnapshot | None,
+    *,
+    strict_probe_target: bool = False,
+) -> tuple[dict[str, str], str]:
+    """Materialize source files for similarity checks, falling back to patch added lines."""
+    if snap is None:
+        return {}, ""
+    from app.platform.compute import _is_tarball_path, resolve_base_tarball_and_patches
+    from app.platform.probe_isolation import extract_added_files_from_patch
+    from app.platform.source_materialize import (
+        fetch_materialization_meta,
+        materialize_source_from_meta,
+    )
+
+    mat_err = ""
+    try:
+        meta = fetch_materialization_meta(session, space_id, op_slug, snap)
+        if meta:
+            mat = materialize_source_from_meta(meta, use_cache=False)
+            if mat.materialized and mat.file_sources:
+                return mat.file_sources, ""
+            mat_err = mat.error or "materialization_empty"
+    except Exception as exc:
+        mat_err = f"materialization_exception:{type(exc).__name__}"
+
+    if strict_probe_target and mat_err:
+        return {}, mat_err
+
+    if strict_probe_target and _is_tarball_path(snap.archive_path):
+        return {}, "probe_tarball_unreadable"
+
+    chain_info = resolve_base_tarball_and_patches(session, space_id, op_slug, snap)
+    merged: dict[str, str] = {}
+    for p_text in chain_info.get("patch_chain") or []:
+        for path, body in extract_added_files_from_patch(str(p_text)).items():
+            merged[path] = f"{merged[path]}\n{body}" if path in merged else body
+    if snap.patch_text and not merged:
+        merged = extract_added_files_from_patch(snap.patch_text)
+    return merged, ""
+
+
+def _enforce_probe_dispatch_gate(
+    session: Session,
+    space_id: UUID,
+    sub: JudgeSubmission,
+    op_cfg: OpConfig | None,
+    op_state: OpState | None,
+    now: datetime,
+) -> tuple[bool, dict[str, Any]]:
+    """Final non-bypassable dispatch gate for target_kind='probe' submissions."""
+    from app.platform.probe_isolation import (
+        get_probe_isolation_cfg,
+        is_probe_shell_lineage,
+        scan_probe_similarity,
+    )
+
+    iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
+    if not iso_cfg.is_strict:
+        return True, {}
+
+    run = session.get(ExperimentRun, sub.run_id) if sub.run_id is not None else None
+    snap = (
+        session.get(OpSnapshot, sub.snapshot_id)
+        if sub.snapshot_id is not None
+        else None
+    )
+
+    # Hard Gate A: action, run type, non-golden, non-best, strict probe_shell lineage
+    lineage_violations: list[str] = []
+    if sub.action != "probe":
+        lineage_violations.append(f"invalid_action:{sub.action}")
+    if not _is_probe_only_run(run):
+        lineage_violations.append("not_probe_only_run")
+    if snap is None:
+        lineage_violations.append("snapshot_missing")
+    else:
+        if bool(getattr(snap, "is_golden", False)):
+            lineage_violations.append("snapshot_is_golden")
+        if op_state is not None and op_state.best_snapshot_id == snap.id:
+            lineage_violations.append("snapshot_is_best_snapshot")
+        ok_lineage, lineage_reason = is_probe_shell_lineage(
+            session,
+            space_id,
+            sub.op_slug,
+            snap,
+            iso_cfg.probe_shell_rev,
+            op_state=op_state,
+        )
+        if not ok_lineage:
+            lineage_violations.append(lineage_reason)
+
+    if lineage_violations:
+        reason_str = "; ".join(lineage_violations)
+        sub.queue_status = "canceled"
+        sub.error_message = f"PROBE_LINEAGE_VIOLATION: {reason_str}"[:500]
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=sub.op_slug,
+            actor_name="探针隔离终闸",
+            kind="judge.probe_leak_blocked",
+            severity="error",
+            summary=f"已拦截 {sub.op_slug} 探针血统违规提交（{reason_str}）",
+            payload={
+                "code": "PROBE_LINEAGE_VIOLATION",
+                "submission_row_id": str(sub.id),
+                "run_id": str(run.id) if run is not None else None,
+                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
+                "violations": lineage_violations,
+            },
+        )
+        return False, {}
+
+    # Hard Gate B: materialized source k-gram containment + contiguous line scan
+    probe_files, probe_mat_err = _load_snapshot_source_files(
+        session, space_id, sub.op_slug, snap, strict_probe_target=True
+    )
+    if probe_mat_err:
+        sub.queue_status = "canceled"
+        sub.error_message = f"PROBE_SIMILARITY_SCAN_ERROR: {probe_mat_err}"[:500]
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=sub.op_slug,
+            actor_name="探针隔离终闸",
+            kind="judge.probe_leak_blocked",
+            severity="error",
+            summary=f"已拦截 {sub.op_slug} 探针源码物化失败（{probe_mat_err}），拒绝盲发",
+            payload={
+                "code": "PROBE_SIMILARITY_SCAN_ERROR",
+                "submission_row_id": str(sub.id),
+                "run_id": str(run.id) if run is not None else None,
+                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
+                "error": probe_mat_err,
+            },
+        )
+        return False, {}
+    common_snap: OpSnapshot | None = None
+    if iso_cfg.probe_shell_rev is not None:
+        common_snap = session.scalar(
+            select(OpSnapshot).where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == sub.op_slug,
+                OpSnapshot.rev == int(iso_cfg.probe_shell_rev),
+            )
+        )
+    common_files, common_mat_err = (
+        _load_snapshot_source_files(session, space_id, sub.op_slug, common_snap)
+        if (common_snap is not None and snap is not None and common_snap.id != snap.id)
+        else ({}, "")
+    )
+    if common_mat_err:
+        # Fail more conservatively: do not subtract an unreadable scaffold snapshot.
+        common_files = {}
+
+    main_snaps: list[OpSnapshot] = []
+    seen_main_ids: set[UUID] = set()
+    if op_state is not None and op_state.best_snapshot_id is not None:
+        best_s = session.get(OpSnapshot, op_state.best_snapshot_id)
+        if best_s is not None:
+            main_snaps.append(best_s)
+            seen_main_ids.add(best_s.id)
+
+    recent_candidates = list(
+        session.scalars(
+            select(OpSnapshot)
+            .where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == sub.op_slug,
+                OpSnapshot.track == "main",
+            )
+            .order_by(OpSnapshot.rev.desc())
+            .limit(10)
+        ).all()
+    )
+    for cand in recent_candidates:
+        if len(main_snaps) >= 6:
+            break
+        if cand.id in seen_main_ids:
+            continue
+        if snap is not None and cand.id == snap.id:
+            continue
+        cand_sum = str(getattr(cand, "summary", "") or "")
+        if cand_sum.startswith("[probe_shell:") or cand_sum.startswith("[probe_only:"):
+            continue
+        main_snaps.append(cand)
+        seen_main_ids.add(cand.id)
+
+    main_files_list: list[tuple[str, dict[str, str]]] = []
+    for ms in main_snaps:
+        m_files, _ = _load_snapshot_source_files(session, space_id, sub.op_slug, ms)
+        if m_files:
+            main_files_list.append((f"rev{ms.rev}", m_files))
+
+    sim = scan_probe_similarity(
+        probe_files,
+        main_files_list,
+        common_files=common_files,
+        max_containment=iso_cfg.max_code_containment,
+        max_contiguous_lines=iso_cfg.max_contiguous_shared_lines,
+        whitelist=iso_cfg.scaffold_whitelist_paths,
+    )
+    if sim["blocked"]:
+        detail = (
+            f"matched={sim['matched_ref']} {sim['reason']} "
+            f"files={','.join(sim['matched_files'][:3])}"
+        ).strip()
+        sub.queue_status = "canceled"
+        sub.error_message = f"PROBE_SIMILARITY_BLOCKED: {detail}"[:500]
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=sub.op_slug,
+            actor_name="探针隔离终闸",
+            kind="judge.probe_leak_blocked",
+            severity="error",
+            summary=f"已拦截 {sub.op_slug} 高雷同度探针提交（{detail}）",
+            payload={
+                "code": "PROBE_SIMILARITY_BLOCKED",
+                "submission_row_id": str(sub.id),
+                "run_id": str(run.id) if run is not None else None,
+                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
+                **sim,
+            },
+        )
+        return False, {}
+
+    return True, {
+        "snapshot_track": "probe_shell",
+        "probe_gate_verified": True,
+        "probe_shell_rev": iso_cfg.probe_shell_rev,
     }
 
 
@@ -1185,6 +1495,26 @@ def poll_judge_submission(
                 )
                 continue
 
+        probe_gate_meta: dict[str, Any] = {}
+        if submitter.kind == "probe" or sub.target_kind == "probe":
+            gate_cfg = session.scalar(
+                select(OpConfig).where(
+                    OpConfig.space_id == space_id,
+                    OpConfig.op_slug == sub.op_slug,
+                )
+            )
+            gate_state = session.scalar(
+                select(OpState).where(
+                    OpState.space_id == space_id,
+                    OpState.op_slug == sub.op_slug,
+                )
+            )
+            allowed, probe_gate_meta = _enforce_probe_dispatch_gate(
+                session, space_id, sub, gate_cfg, gate_state, now
+            )
+            if not allowed:
+                continue
+
         sub.queue_status = "dispatched"
         sub.submitter_id = submitter.id
         sub.dispatched_at = now
@@ -1224,6 +1554,7 @@ def poll_judge_submission(
             "diff_patch": snap.patch_text if snap is not None else "",
             "attempt_no": sub.attempt_no,
             "total_attempts": sub.total_attempts,
+            **probe_gate_meta,
             **base_info,
         }
 
@@ -1931,8 +2262,12 @@ def report_judge_submission(
             }
 
         # P1-2 + C2: Grey-zone auto 2-run retest (strictly triggered on grey zone or Δscore/Δhv conflict)
+        from app.platform.probe_isolation import get_probe_isolation_cfg
+
+        iso_cfg_retest = get_probe_isolation_cfg(op_cfg, session=session)
         if (
-            expected_total == 1
+            not iso_cfg_retest.block_candidate_to_probe
+            and expected_total == 1
             and _is_judge_pass(sub.status)
             and run.probe_median_score is not None
             and op_cfg is not None
@@ -2487,95 +2822,117 @@ def report_judge_submission(
                     pass
             _trigger_skill_evolution(session, space_id)
 
-        elif not _is_judge_pass(sub.status) or (
-            sub.score is not None
-            and sub.score < (prev_main_best - DEFAULT_MAIN_DROP_ROLLBACK)
-        ):
-            rollback_sub = JudgeSubmission(
-                space_id=space_id,
-                op_slug=sub.op_slug,
-                run_id=sub.run_id,
-                action="rollback_main",
-                target_kind="main",
-                snapshot_id=op_state.best_snapshot_id,
-                queue_status="queued",
-                attempt_no=1,
-                total_attempts=1,
-            )
-            session.add(rollback_sub)
-            if op_cfg is not None:
-                op_cfg.rollback_locked = True
-                op_cfg.updated_at = now
-            if run is not None:
-                run.decision = "rolled_back"
-                run.next_action = "halt"
-                run.fail_reason = (
-                    f"Main judge failed/regressed (status={sub.status}, score={sub.score}, "
-                    f"prev_best={prev_main_best:.2f}); auto-rollback queued"
-                )[:500]
-                run.updated_at = now
-            _record_rule_feedback(
-                session,
-                space_id,
-                rule_ids=applied_rules,
-                succeeded=False,
-                is_counterexample=False,
-            )
-            score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"
-            trigger_desc = (
-                f"主号未 Pass（{sub.status}）"
-                if not _is_judge_pass(sub.status)
-                else f"主号掉分超过阈值（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
-            )
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=sub.op_slug,
-                actor_name="提测仲裁",
-                kind="judge.auto_rollback_triggered",
-                severity="error",
-                summary=(
-                    f"{sub.op_slug} {trigger_desc}，已自动下发金快照回滚指令并开启保护锁"
-                ),
-                payload={
-                    "submission_row_id": str(sub.id),
-                    "rollback_snapshot_id": str(op_state.best_snapshot_id)
-                    if op_state.best_snapshot_id
-                    else None,
-                    "status": sub.status,
-                    "score": sub.score,
-                    "prev_best": prev_main_best,
-                },
-            )
         else:
-            op_state.no_gain_streak = int(op_state.no_gain_streak) + 1
-            op_state.updated_at = now
-            if run is not None:
-                run.decision = "main_no_gain"
-                run.fail_reason = f"Main score {sub.score} did not beat prev_best {prev_main_best:.2f}"
-                run.next_action = workflow_svc.escalate_bucket_on_failure(
+            from app.platform.probe_isolation import get_probe_isolation_cfg
+
+            iso_rb = get_probe_isolation_cfg(op_cfg, session=session)
+            score_tol = (
+                iso_rb.rollback_score_tolerance
+                if iso_rb.block_candidate_to_probe
+                else DEFAULT_MAIN_DROP_ROLLBACK
+            )
+            hv_tol = iso_rb.rollback_hv_tolerance
+            score_regressed = sub.score is not None and sub.score < (
+                prev_main_best - score_tol
+            )
+            hv_regressed = (
+                iso_rb.block_candidate_to_probe
+                and sub.hv is not None
+                and float(op_state.main_best_hv or 0.0) > 0.0
+                and float(sub.hv) < (float(op_state.main_best_hv) - hv_tol)
+            )
+            if not _is_judge_pass(sub.status) or score_regressed or hv_regressed:
+                rollback_sub = JudgeSubmission(
+                    space_id=space_id,
+                    op_slug=sub.op_slug,
+                    run_id=sub.run_id,
+                    action="rollback_main",
+                    target_kind="main",
+                    snapshot_id=op_state.best_snapshot_id,
+                    queue_status="queued",
+                    attempt_no=1,
+                    total_attempts=1,
+                )
+                session.add(rollback_sub)
+                if op_cfg is not None:
+                    op_cfg.rollback_locked = True
+                    op_cfg.updated_at = now
+                if run is not None:
+                    run.decision = "rolled_back"
+                    run.next_action = "halt"
+                    run.fail_reason = (
+                        f"Main judge failed/regressed (status={sub.status}, score={sub.score}, "
+                        f"hv={sub.hv}, prev_best={prev_main_best:.2f}); auto-rollback queued"
+                    )[:500]
+                    run.updated_at = now
+                _record_rule_feedback(
                     session,
                     space_id,
-                    bucket,
-                    op_state,
-                    strategy_tag=run.strategy_tag or "unnamed",
-                    fail_reason=run.fail_reason,
+                    rule_ids=applied_rules,
+                    succeeded=False,
+                    is_counterexample=False,
                 )
-                run.updated_at = now
-            score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=sub.op_slug,
-                actor_name=run.author_name if (run and run.author_name) else "提测仲裁",
-                kind="judge.main_no_gain",
-                severity="warn",
-                summary=(
-                    f"{sub.op_slug} 主号 Pass 但未创新高"
-                    f"（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
-                ),
-                payload={"score": sub.score, "prev_best": prev_main_best},
-            )
+                score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"
+                if not _is_judge_pass(sub.status):
+                    trigger_desc = f"主号未 Pass（{sub.status}）"
+                elif score_regressed:
+                    trigger_desc = f"主号掉分超过阈值（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
+                else:
+                    hv_txt = f"{float(sub.hv):.4f}" if sub.hv is not None else "N/A"
+                    trigger_desc = f"主号 hv 回归（{hv_txt} vs 当前基准 {float(op_state.main_best_hv or 0.0):.4f}）"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=sub.op_slug,
+                    actor_name="提测仲裁",
+                    kind="judge.auto_rollback_triggered",
+                    severity="error",
+                    summary=(
+                        f"{sub.op_slug} {trigger_desc}，已自动下发金快照回滚指令并开启保护锁"
+                    ),
+                    payload={
+                        "submission_row_id": str(sub.id),
+                        "rollback_snapshot_id": str(op_state.best_snapshot_id)
+                        if op_state.best_snapshot_id
+                        else None,
+                        "status": sub.status,
+                        "score": sub.score,
+                        "hv": sub.hv,
+                        "prev_best": prev_main_best,
+                        "hv_regressed": hv_regressed,
+                    },
+                )
+            else:
+                op_state.no_gain_streak = int(op_state.no_gain_streak) + 1
+                op_state.updated_at = now
+                if run is not None:
+                    run.decision = "main_no_gain"
+                    run.fail_reason = f"Main score {sub.score} did not beat prev_best {prev_main_best:.2f}"
+                    run.next_action = workflow_svc.escalate_bucket_on_failure(
+                        session,
+                        space_id,
+                        bucket,
+                        op_state,
+                        strategy_tag=run.strategy_tag or "unnamed",
+                        fail_reason=run.fail_reason,
+                    )
+                    run.updated_at = now
+                score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=sub.op_slug,
+                    actor_name=run.author_name
+                    if (run and run.author_name)
+                    else "提测仲裁",
+                    kind="judge.main_no_gain",
+                    severity="warn",
+                    summary=(
+                        f"{sub.op_slug} 主号 Pass 但未创新高"
+                        f"（{score_txt} vs 当前榜单基准 {prev_main_best:.2f}）"
+                    ),
+                    payload={"score": sub.score, "prev_best": prev_main_best},
+                )
 
     elif sub.action == "rollback_main":
         score_txt = f"{sub.score:.2f}" if sub.score is not None else "N/A"

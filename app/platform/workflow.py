@@ -1898,95 +1898,124 @@ def sync_board_for_space(
                     st.leader_score_clean = val
                     signal_changed = True
 
-        # C3: Detect sudden leader score jump > 3.0 and auto-enqueue base_rev re-anchor probe
+        # C3: Detect sudden leader score jump > 3.0.
+        # Under strict probe isolation, never send best_snapshot_id to probe accounts.
         if (
             prev_leader_score is not None
             and st.leader_score is not None
             and (float(st.leader_score) - float(prev_leader_score)) > 3.0
         ):
+            from app.platform.probe_isolation import get_probe_isolation_cfg
+
+            iso_cfg_sync = get_probe_isolation_cfg(cfg, session=session)
             jump_delta = round(float(st.leader_score) - float(prev_leader_score), 4)
             dos = dict(st.dossier_json or {})
             tr = dict(dos.get("score_tracking") or {})
-            tr["needs_base_reanchor"] = True
             tr["leader_jump_delta"] = jump_delta
             tr["leader_jump_at"] = now.isoformat()
-            dos["score_tracking"] = tr
-            st.dossier_json = dos
-            reanchor_queued = False
-            if st.best_snapshot_id is not None:
-                from app.platform.models import JudgeSubmission
-
-                existing_reanchor = session.scalar(
-                    select(JudgeSubmission.id)
-                    .join(ExperimentRun, JudgeSubmission.run_id == ExperimentRun.id)
-                    .where(
-                        JudgeSubmission.space_id == space_id,
-                        JudgeSubmission.op_slug == cfg.op_slug,
-                        JudgeSubmission.queue_status.in_(("queued", "dispatched")),
-                        ExperimentRun.strategy_tag == "probe_only:base_reanchor",
-                    )
-                    .limit(1)
+            if iso_cfg_sync.block_candidate_to_probe:
+                tr["needs_base_reanchor"] = False
+                dos["score_tracking"] = tr
+                st.dossier_json = dos
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=cfg.op_slug,
+                    actor_name=actor_name or "榜单同步",
+                    kind="op.leader_jumped_notice",
+                    severity="warn",
+                    summary=(
+                        f"{cfg.op_slug} 榜首突变 +{jump_delta:.2f}"
+                        f"（{float(prev_leader_score):.2f} → {float(st.leader_score):.2f}），"
+                        "探针严格隔离已阻止自动将黄金快照发往探针号重锚定"
+                    ),
+                    payload={
+                        "prev_leader_score": float(prev_leader_score),
+                        "new_leader_score": float(st.leader_score),
+                        "jump_delta": jump_delta,
+                        "reanchor_queued": False,
+                        "isolation_mode": iso_cfg_sync.mode,
+                    },
                 )
-                if existing_reanchor is None:
-                    re_run = ExperimentRun(
-                        space_id=space_id,
-                        op_slug=cfg.op_slug,
-                        bucket_id=None,
-                        level="L1",
-                        base_rev=st.base_rev,
-                        snapshot_id=st.best_snapshot_id,
-                        author_name="榜首突变重锚定",
-                        agent_id="system:reanchor",
-                        hypothesis=f"leader_score jumped +{jump_delta:.2f}; re-anchor base_hv on rev {st.base_rev}",
-                        strategy_tag="probe_only:base_reanchor",
-                        diff_patch="",
-                        pmu_summary_json={
-                            "_probe_only": True,
-                            "_probe_kind": "hidden_score",
-                            "_probe_priority": 0,
-                        },
-                        decision="queued_probe",
-                        next_action="continue",
+            else:
+                tr["needs_base_reanchor"] = True
+                dos["score_tracking"] = tr
+                st.dossier_json = dos
+                reanchor_queued = False
+                if st.best_snapshot_id is not None:
+                    from app.platform.models import JudgeSubmission
+
+                    existing_reanchor = session.scalar(
+                        select(JudgeSubmission.id)
+                        .join(ExperimentRun, JudgeSubmission.run_id == ExperimentRun.id)
+                        .where(
+                            JudgeSubmission.space_id == space_id,
+                            JudgeSubmission.op_slug == cfg.op_slug,
+                            JudgeSubmission.queue_status.in_(("queued", "dispatched")),
+                            ExperimentRun.strategy_tag == "probe_only:base_reanchor",
+                        )
+                        .limit(1)
                     )
-                    session.add(re_run)
-                    session.flush()
-                    session.add(
-                        JudgeSubmission(
+                    if existing_reanchor is None:
+                        re_run = ExperimentRun(
                             space_id=space_id,
                             op_slug=cfg.op_slug,
-                            run_id=re_run.id,
-                            action="probe",
-                            target_kind="probe",
+                            bucket_id=None,
+                            level="L1",
+                            base_rev=st.base_rev,
                             snapshot_id=st.best_snapshot_id,
-                            queue_status="queued",
-                            attempt_no=2,
-                            total_attempts=1,
+                            author_name="榜首突变重锚定",
+                            agent_id="system:reanchor",
+                            hypothesis=f"leader_score jumped +{jump_delta:.2f}; re-anchor base_hv on rev {st.base_rev}",
+                            strategy_tag="probe_only:base_reanchor",
+                            diff_patch="",
+                            pmu_summary_json={
+                                "_probe_only": True,
+                                "_probe_kind": "hidden_score",
+                                "_probe_priority": 0,
+                            },
+                            decision="queued_probe",
+                            next_action="continue",
                         )
-                    )
-                    reanchor_queued = True
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=cfg.op_slug,
-                actor_name=actor_name or "榜单同步",
-                kind="op.leader_jumped_reanchor",
-                severity="warn",
-                summary=(
-                    f"{cfg.op_slug} 榜首突变 +{jump_delta:.2f}"
-                    f"（{float(prev_leader_score):.2f} → {float(st.leader_score):.2f}），"
-                    + (
-                        "已自动入队 P0 base_rev 重锚定探针"
-                        if reanchor_queued
-                        else "已标记需重锚定 base_rev 的 base_hv"
-                    )
-                ),
-                payload={
-                    "prev_leader_score": float(prev_leader_score),
-                    "new_leader_score": float(st.leader_score),
-                    "jump_delta": jump_delta,
-                    "reanchor_queued": reanchor_queued,
-                },
-            )
+                        session.add(re_run)
+                        session.flush()
+                        session.add(
+                            JudgeSubmission(
+                                space_id=space_id,
+                                op_slug=cfg.op_slug,
+                                run_id=re_run.id,
+                                action="probe",
+                                target_kind="probe",
+                                snapshot_id=st.best_snapshot_id,
+                                queue_status="queued",
+                                attempt_no=2,
+                                total_attempts=1,
+                            )
+                        )
+                        reanchor_queued = True
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=cfg.op_slug,
+                    actor_name=actor_name or "榜单同步",
+                    kind="op.leader_jumped_reanchor",
+                    severity="warn",
+                    summary=(
+                        f"{cfg.op_slug} 榜首突变 +{jump_delta:.2f}"
+                        f"（{float(prev_leader_score):.2f} → {float(st.leader_score):.2f}），"
+                        + (
+                            "已自动入队 P0 base_rev 重锚定探针"
+                            if reanchor_queued
+                            else "已标记需重锚定 base_rev 的 base_hv"
+                        )
+                    ),
+                    payload={
+                        "prev_leader_score": float(prev_leader_score),
+                        "new_leader_score": float(st.leader_score),
+                        "jump_delta": jump_delta,
+                        "reanchor_queued": reanchor_queued,
+                    },
+                )
 
         if incoming.get("target_cutoff") is not None:
             val = float(incoming["target_cutoff"])
@@ -4073,12 +4102,18 @@ def submit_probe_only(
     """Lightweight probe/X-Ray direct lane skipping NPU rmit_bench (P1-1 + C2)."""
     from app.platform import probes as probes_svc
     from app.platform.models import JudgeSubmission
+    from app.platform.probe_isolation import (
+        count_effective_added_lines,
+        get_probe_isolation_cfg,
+        is_probe_shell_lineage,
+    )
 
     clean_op = (op_slug or "").strip()
     if not clean_op:
         raise ApiError(422, "INVALID_OP_SLUG", "op_slug 不能为空")
 
-    kind = (probe_kind or "shape_bisect").strip()
+    raw_kind = (probe_kind or "shape_bisect").strip()
+    kind = raw_kind
     if kind not in {
         "shape_bisect",
         "cold_scalar",
@@ -4089,8 +4124,73 @@ def submit_probe_only(
     }:
         kind = "custom"
 
+    op_state = session.scalar(
+        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == clean_op)
+    )
+    if op_state is None:
+        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{clean_op}' was not found")
+    if op_state.bench_mode == "HALT_FOR_HUMAN":
+        raise ApiError(
+            409,
+            "OP_HALTED",
+            f"Operator '{clean_op}' is halted for human intervention",
+        )
+
+    op_cfg_for_probe = session.scalar(
+        select(OpConfig).where(
+            OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
+        )
+    )
+    iso_cfg = get_probe_isolation_cfg(op_cfg_for_probe, session=session)
+
     effective_parent_rev = int(parent_rev) if parent_rev is not None else int(base_rev)
-    if parent_rev is not None and effective_parent_rev != int(base_rev):
+    if iso_cfg.is_strict:
+        if iso_cfg.probe_shell_rev is None:
+            raise ApiError(
+                409,
+                "PROBE_SHELL_NOT_INITIALIZED",
+                f"算子 '{clean_op}' 尚未登记 probe_shell_rev，strict 探针隔离下禁止入队探针。",
+            )
+        if (
+            raw_kind not in iso_cfg.allowed_probe_kinds
+            or kind not in iso_cfg.allowed_probe_kinds
+        ):
+            raise ApiError(
+                403,
+                "PROBE_KIND_FORBIDDEN",
+                f"strict 探针隔离模式下禁止 probe_kind='{raw_kind}'；"
+                f"仅允许：{sorted(iso_cfg.allowed_probe_kinds)}。",
+            )
+        parent_snap = session.scalar(
+            select(OpSnapshot).where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == clean_op,
+                OpSnapshot.rev == effective_parent_rev,
+            )
+        )
+        if parent_snap is None:
+            raise ApiError(
+                403,
+                "PROBE_MAINLINE_PARENT_FORBIDDEN",
+                f"探针父快照 rev={effective_parent_rev} 不属于 probe_shell 轨；"
+                f"请改用 probe_shell_rev={iso_cfg.probe_shell_rev}。",
+            )
+        ok_lineage, lineage_reason = is_probe_shell_lineage(
+            session,
+            space_id,
+            clean_op,
+            parent_snap,
+            iso_cfg.probe_shell_rev,
+            op_state=op_state,
+        )
+        if not ok_lineage:
+            raise ApiError(
+                403,
+                "PROBE_MAINLINE_PARENT_FORBIDDEN",
+                f"探针父快照 rev={effective_parent_rev} 未通过 probe_shell 血统校验"
+                f"（{lineage_reason}）；请改用 probe_shell_rev={iso_cfg.probe_shell_rev}。",
+            )
+    elif parent_rev is not None and effective_parent_rev != int(base_rev):
         parent_snap = session.scalar(
             select(OpSnapshot).where(
                 OpSnapshot.space_id == space_id,
@@ -4116,6 +4216,15 @@ def submit_probe_only(
         ok, reason = validate_unified_diff(effective_patch)
         if not ok:
             raise ApiError(422, "INVALID_DIFF_PATCH", f"Invalid unified diff: {reason}")
+        if iso_cfg.is_strict:
+            added_lines = count_effective_added_lines(effective_patch)
+            if added_lines > iso_cfg.max_probe_added_lines:
+                raise ApiError(
+                    422,
+                    "PROBE_PATCH_TOO_LARGE",
+                    f"探针有效新增代码 {added_lines} 行超过上限 {iso_cfg.max_probe_added_lines} 行，"
+                    "已拒绝入队以防夹带主力核心实现。",
+                )
     elif kind == "shape_bisect":
         effective_patch = _build_shape_bisect_xray_patch(
             clean_op, effective_parent_rev, sig, xray_spec=xray_spec
@@ -4126,18 +4235,6 @@ def submit_probe_only(
             422,
             "EMPTY_DIFF_PATCH",
             "非 shape_bisect 类型的轻量探针必须提供有效 diff_patch 或 file_overrides",
-        )
-
-    op_state = session.scalar(
-        select(OpState).where(OpState.space_id == space_id, OpState.op_slug == clean_op)
-    )
-    if op_state is None:
-        raise ApiError(404, "OP_NOT_FOUND", f"Operator '{clean_op}' was not found")
-    if op_state.bench_mode == "HALT_FOR_HUMAN":
-        raise ApiError(
-            409,
-            "OP_HALTED",
-            f"Operator '{clean_op}' is halted for human intervention",
         )
 
     reserve_res = probes_svc.reserve_probe(
@@ -4183,11 +4280,6 @@ def submit_probe_only(
     now = _utcnow()
 
     # P2-2: Auto-renew any active leases held by this agent on this op
-    op_cfg_for_probe = session.scalar(
-        select(OpConfig).where(
-            OpConfig.space_id == space_id, OpConfig.op_slug == clean_op
-        )
-    )
     probe_lease_ttl = _effective_lease_minutes(op_cfg_for_probe)
     for active_lease in session.scalars(
         select(BucketLease).where(
@@ -4216,6 +4308,7 @@ def submit_probe_only(
         archive_sha256=archive_sha256,
         author_user_id=user_id,
         is_golden=False,
+        track="probe_shell" if iso_cfg.is_strict else "main",
         summary=f"[probe_only:{kind}] {(hypothesis or sig)[:420]}",
     )
     session.add(snap)
@@ -4227,7 +4320,7 @@ def submit_probe_only(
         op_slug=clean_op,
         bucket_id=None,
         level="L1",
-        base_rev=int(base_rev),
+        base_rev=effective_parent_rev if iso_cfg.is_strict else int(base_rev),
         snapshot_id=snap.id,
         author_user_id=user_id,
         author_name=actor_name[:80],
@@ -4283,54 +4376,81 @@ def submit_probe_only(
             pass
 
     paired_baseline_sub_id: str | None = None
-    if paired_with_baseline and op_state.best_snapshot_id is not None:
-        baseline_run = ExperimentRun(
-            space_id=space_id,
-            op_slug=clean_op,
-            bucket_id=None,
-            level="L1",
-            base_rev=op_state.base_rev,
-            snapshot_id=op_state.best_snapshot_id,
-            author_user_id=user_id,
-            author_name=actor_name[:80],
-            agent_id=agent_id[:120],
-            hypothesis=f"paired_baseline for probe {sig}"[:500],
-            strategy_tag="probe_only:paired_baseline",
-            diff_patch="",
-            pmu_summary_json={
-                "_probe_only": True,
-                "_probe_kind": "node_noise",
-                "_probe_priority": 1,
-                "_paired_target_run_id": str(run.id),
-                "_paired_target_probe_id": probe_id_str,
-            },
-            decision="queued_probe",
-            next_action="continue",
-        )
-        session.add(baseline_run)
-        session.flush()
-        baseline_sub = JudgeSubmission(
-            space_id=space_id,
-            op_slug=clean_op,
-            run_id=baseline_run.id,
-            action="probe",
-            target_kind="probe",
-            snapshot_id=op_state.best_snapshot_id,
-            queue_status="queued",
-            attempt_no=1,
-            total_attempts=1,
-        )
-        session.add(baseline_sub)
-        session.flush()
-        paired_baseline_sub_id = str(baseline_sub.id)
-        run.pmu_summary_json = {
-            **dict(run.pmu_summary_json or {}),
-            "_paired_baseline": {
-                "baseline_run_id": str(baseline_run.id),
-                "baseline_submission_id": paired_baseline_sub_id,
-                "status": "queued",
-            },
-        }
+    if paired_with_baseline:
+        paired_snap_id: UUID | None = None
+        paired_base_rev = op_state.base_rev
+        if iso_cfg.is_strict:
+            shell_snap = (
+                session.scalar(
+                    select(OpSnapshot).where(
+                        OpSnapshot.space_id == space_id,
+                        OpSnapshot.op_slug == clean_op,
+                        OpSnapshot.rev == int(iso_cfg.probe_shell_rev),
+                    )
+                )
+                if iso_cfg.probe_shell_rev is not None
+                else None
+            )
+            if shell_snap is None or bool(shell_snap.is_golden):
+                raise ApiError(
+                    409,
+                    "PROBE_SHELL_NOT_INITIALIZED",
+                    f"算子 '{clean_op}' 的 probe_shell_rev={iso_cfg.probe_shell_rev} 不存在或被标记为黄金快照，无法配对基线探针。",
+                )
+            paired_snap_id = shell_snap.id
+            paired_base_rev = int(shell_snap.rev)
+        elif op_state.best_snapshot_id is not None:
+            paired_snap_id = op_state.best_snapshot_id
+
+        if paired_snap_id is not None:
+            baseline_run = ExperimentRun(
+                space_id=space_id,
+                op_slug=clean_op,
+                bucket_id=None,
+                level="L1",
+                base_rev=paired_base_rev,
+                snapshot_id=paired_snap_id,
+                author_user_id=user_id,
+                author_name=actor_name[:80],
+                agent_id=agent_id[:120],
+                hypothesis=f"paired_baseline for probe {sig}"[:500],
+                strategy_tag="probe_only:paired_baseline",
+                diff_patch="",
+                pmu_summary_json={
+                    "_probe_only": True,
+                    "_probe_kind": "node_noise",
+                    "_probe_priority": 1,
+                    "_paired_target_run_id": str(run.id),
+                    "_paired_target_probe_id": probe_id_str,
+                },
+                decision="queued_probe",
+                next_action="continue",
+            )
+            session.add(baseline_run)
+            session.flush()
+            baseline_sub = JudgeSubmission(
+                space_id=space_id,
+                op_slug=clean_op,
+                run_id=baseline_run.id,
+                action="probe",
+                target_kind="probe",
+                snapshot_id=paired_snap_id,
+                queue_status="queued",
+                attempt_no=1,
+                total_attempts=1,
+            )
+            session.add(baseline_sub)
+            session.flush()
+            paired_baseline_sub_id = str(baseline_sub.id)
+            run.pmu_summary_json = {
+                **dict(run.pmu_summary_json or {}),
+                "_paired_baseline": {
+                    "baseline_run_id": str(baseline_run.id),
+                    "baseline_submission_id": paired_baseline_sub_id,
+                    "baseline_snapshot_id": str(paired_snap_id),
+                    "status": "queued",
+                },
+            }
 
     emit_activity(
         session,
@@ -4727,6 +4847,7 @@ def update_op_config(
             "soft_probe_cap",
             "board_team_name",
             "problem_object_id",
+            "probe_isolation",
         }
         profile = dict(cfg.bench_profile_json or {})
         bump_version = False
@@ -4751,6 +4872,29 @@ def update_op_config(
                         "INVALID_CONFIG",
                         "bucket_weights must be a dict of finite non-negative numbers",
                     )
+            elif k == "probe_isolation":
+                if not isinstance(v, dict):
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        "probe_isolation must be a JSON object",
+                    )
+                if "mode" in v and str(v["mode"]).strip().lower() not in {
+                    "strict",
+                    "legacy",
+                }:
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        "probe_isolation.mode must be 'strict' or 'legacy'",
+                    )
+                existing_iso = (
+                    dict(profile.get("probe_isolation"))
+                    if isinstance(profile.get("probe_isolation"), dict)
+                    else {}
+                )
+                existing_iso.update(v)
+                v = existing_iso
             elif k == "min_hv_gain":
                 if (
                     not isinstance(v, (int, float))
@@ -4896,10 +5040,19 @@ def create_baseline_snapshot(
     tarball_bytes: bytes,
     summary: str = "Baseline golden snapshot",
     mark_golden: bool = True,
+    track: str = "main",
     main_best_score: float | None = None,
     main_best_hv: float | None = None,
 ) -> dict[str, Any]:
-    """Persist a snapshot tarball and, when ``mark_golden=True``, advance ``base_rev`` + ``best_snapshot_id``."""
+    """Persist a snapshot tarball on ``main`` or isolated ``probe_shell`` track."""
+    clean_track = (track or "main").strip()
+    if clean_track not in {"main", "probe_shell"}:
+        raise ApiError(
+            422,
+            "INVALID_SNAPSHOT_TRACK",
+            f"Unsupported snapshot track '{clean_track}'; expected 'main' or 'probe_shell'",
+        )
+
     cfg = session.scalar(
         select(OpConfig).where(
             OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
@@ -4913,7 +5066,74 @@ def create_baseline_snapshot(
     if cfg is None or op_state is None:
         raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
 
-    is_golden = bool(mark_golden)
+    is_probe_shell = clean_track == "probe_shell"
+    is_golden = False if is_probe_shell else bool(mark_golden)
+    if is_probe_shell:
+        from app.platform.probe_isolation import (
+            get_probe_isolation_cfg,
+            inspect_tarball_has_probe_marker,
+            scan_probe_similarity,
+        )
+        from app.platform.source_materialize import (
+            _extract_tar_sources,
+            fetch_materialization_meta,
+            materialize_source_from_meta,
+        )
+
+        if not inspect_tarball_has_probe_marker(tarball_bytes):
+            raise ApiError(
+                422,
+                "PROBE_SHELL_MARKER_MISSING",
+                "登记 probe_shell 根快照必须在工程根目录（或单层包装目录）包含非符号链接 .probe-shell-only 标记文件。",
+            )
+        shell_files = _extract_tar_sources(tarball_bytes)
+        iso_cfg_reg = get_probe_isolation_cfg(cfg, session=session)
+        main_snaps: list[OpSnapshot] = []
+        seen_ids: set[UUID] = set()
+        if op_state.best_snapshot_id is not None:
+            best_s = session.get(OpSnapshot, op_state.best_snapshot_id)
+            if best_s is not None:
+                main_snaps.append(best_s)
+                seen_ids.add(best_s.id)
+        for cand in session.scalars(
+            select(OpSnapshot)
+            .where(
+                OpSnapshot.space_id == space_id,
+                OpSnapshot.op_slug == op_slug,
+                OpSnapshot.track == "main",
+            )
+            .order_by(OpSnapshot.rev.desc())
+            .limit(5)
+        ).all():
+            if cand.id not in seen_ids:
+                main_snaps.append(cand)
+                seen_ids.add(cand.id)
+        main_files_list: list[tuple[str, dict[str, str]]] = []
+        for ms in main_snaps:
+            try:
+                meta = fetch_materialization_meta(session, space_id, op_slug, ms)
+                if meta:
+                    mat = materialize_source_from_meta(meta, use_cache=False)
+                    if mat.materialized and mat.file_sources:
+                        main_files_list.append((f"rev{ms.rev}", mat.file_sources))
+            except Exception:
+                continue
+        if shell_files and main_files_list:
+            sim = scan_probe_similarity(
+                shell_files,
+                main_files_list,
+                common_files={},
+                max_containment=iso_cfg_reg.max_code_containment,
+                max_contiguous_lines=iso_cfg_reg.max_contiguous_shared_lines,
+                whitelist=iso_cfg_reg.scaffold_whitelist_paths,
+            )
+            if sim["blocked"]:
+                raise ApiError(
+                    422,
+                    "PROBE_SIMILARITY_BLOCKED",
+                    f"probe_shell 根快照与主力快照 {sim['matched_ref']} 雷同度过高"
+                    f"（{sim['reason']}），拒绝登记以防污染隔离基线。",
+                )
     next_rev = _next_snapshot_rev(session, space_id, op_slug)
     store = SnapshotStore()
     archive_path, archive_sha256 = store.save_snapshot(
@@ -4922,23 +5142,48 @@ def create_baseline_snapshot(
         next_rev,
         tarball_bytes=tarball_bytes,
     )
+    clean_summary = (
+        summary
+        or (
+            "Probe shell root snapshot"
+            if is_probe_shell
+            else "Baseline golden snapshot"
+        )
+    ).strip()
+    if is_probe_shell and not clean_summary.startswith("[probe_shell:"):
+        clean_summary = f"[probe_shell:root] {clean_summary}"
     snap = OpSnapshot(
         space_id=space_id,
         op_slug=op_slug,
         rev=next_rev,
-        parent_rev=op_state.base_rev,
+        parent_rev=None if is_probe_shell else op_state.base_rev,
         patch_text="",
         archive_path=archive_path,
         archive_sha256=archive_sha256,
         author_user_id=user_id,
         is_golden=is_golden,
-        summary=(summary or "Baseline golden snapshot")[:500],
+        track=clean_track,
+        summary=clean_summary[:500],
     )
     session.add(snap)
     session.flush()
 
     now = _utcnow()
-    if is_golden:
+    if is_probe_shell:
+        prof = dict(cfg.bench_profile_json or {})
+        iso_block = (
+            dict(prof.get("probe_isolation"))
+            if isinstance(prof.get("probe_isolation"), dict)
+            else {}
+        )
+        iso_block.setdefault("mode", "strict")
+        iso_block["probe_shell_rev"] = int(snap.rev)
+        prof["probe_isolation"] = iso_block
+        cfg.bench_profile_json = prof
+        cfg.probe_shell_snapshot_id = snap.id
+        cfg.updated_at = now
+        session.flush()
+    elif is_golden:
         op_state.base_rev = snap.rev
         op_state.best_snapshot_id = snap.id
         if main_best_score is not None:
@@ -4961,18 +5206,27 @@ def create_baseline_snapshot(
         space_id=space_id,
         op_slug=op_slug,
         actor_name=actor_name,
-        kind="snapshot.baseline_created",
+        kind=(
+            "snapshot.probe_shell_created"
+            if is_probe_shell
+            else "snapshot.baseline_created"
+        ),
         severity="success" if is_golden else "info",
         summary=(
-            f"已上传 {op_slug} 金基线快照 rev {next_rev}"
-            if is_golden
-            else f"已上传 {op_slug} 快照 rev {next_rev}"
+            f"已上传 {op_slug} probe_shell 独立根快照 rev {next_rev}"
+            if is_probe_shell
+            else (
+                f"已上传 {op_slug} 金基线快照 rev {next_rev}"
+                if is_golden
+                else f"已上传 {op_slug} 快照 rev {next_rev}"
+            )
         ),
         payload={
             "snapshot_id": str(snap.id),
             "rev": next_rev,
             "sha256": archive_sha256,
             "is_golden": is_golden,
+            "track": clean_track,
         },
     )
 
@@ -4982,6 +5236,7 @@ def create_baseline_snapshot(
         "rev": next_rev,
         "base_rev": op_state.base_rev,
         "is_golden": is_golden,
+        "track": clean_track,
         "sha256": archive_sha256,
         "download_path": _snapshot_download_path(snap.id),
     }

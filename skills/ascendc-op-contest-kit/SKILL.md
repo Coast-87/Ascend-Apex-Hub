@@ -1,12 +1,12 @@
 ---
 name: ascendc-op-contest-kit
-description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛战队协同主战技能（v2.5.1）。融合「Hub MCP 强制闭环+总指挥自动核销+探针去重共享+6条件自动安全晋升」与「立尺子+0探针定盘 → 冷/热双口径X光+Headroom排序 → 业务破顶 → 70→85+ Stage 3.5 微架构七招 → 编译/ELF/单变量硬门禁 → h/v 去噪与熔断闭环」。
-version: "2.5.1"
+description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛战队协同主战技能（v2.6.0）。融合「双轨探针隔离（probe_shell_rev 与 main 直通）+总指挥自动核销+探针去重共享+主号回滚保护」与「立尺子+0探针定盘 → 冷/热双口径X光+Headroom排序 → 业务破顶 → 70→85+ Stage 3.5 微架构七招 → 编译/ELF/单变量硬门禁 → h/v 去噪与熔断闭环」。
+version: "2.6.0"
 ---
 
-# Ascend C 算子竞赛实战工具箱（v2.5.1 · 战队协同主战版）
+# Ascend C 算子竞赛实战工具箱（v2.6.0 · 战队协同双轨隔离版）
 
-> **硬约束**：单卡 910B 串行执行；所有结论必须由本地标尺、`msprof` 或平台日志证实；**探针与主号晋升一律走 Hub `wf_submit_candidate` 6 条件自动闭环（无需人工审批）**，严禁绕开 Hub 私自本地直提主账号。
+> **硬约束**：单卡 910B 串行执行；所有结论必须由本地标尺、`msprof` 或平台日志证实；**探针号与主号严格双轨隔离**——严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；轻量探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev` 提测；主力候选过本地四门禁并满足相关性校准阈值后**直通主号**，严禁绕开 Hub 私自本地直提主账号或跨号泄露核心源码。
 
 ## Stage 0：Hub 战队协同、总指挥指令与下游先总结再上报
 
@@ -114,8 +114,9 @@ version: "2.5.1"
    ```
    - 自动计算 **`h/v = est_hid / vis_mean`** 与折算到基线节点的 **`norm_score`**，彻底过滤 CANNJudge 快/慢节点 `±3–4` 分漂移。
    - **2 轮强熔断**：连续 2 轮 `h/v` 净增 `< +0.005`（退出码 2），立即停止微调、转入 **Stage 3.5** 并等待或申请总指挥破壁诊断。
-2. **全队探针协同（不设次数上限，强防重共享）**：
-   - 打探针前先调 `wf_query_probes(op_slug)` 与 `wf_reserve_probe(op_slug, target_signature, probe_kind, hypothesis)`；
+2. **全队探针协同（双轨隔离，仅基于 `probe_shell_rev`，强防重共享）**：
+   - 打探针前先读 `commander_block.probe_isolation.probe_shell_rev` 并调 `wf_query_probes(op_slug)` 与 `wf_reserve_probe(op_slug, target_signature, probe_kind, hypothesis)`；
+   - **严禁把主力 `base_rev` / `parent_rev`、候选代码或黄金快照传给 `wf_submit_probe_only`**；仅允许白名单探针类型（`shape_bisect`、`hidden_score`、`node_noise`、`cold_scalar`）且有效新增行数不超限，Hub 派发终闸与 Edge 会拦截任何血统越界或源码高雷同（`Containment >= 0.35` 或连续同构 `>= 25` 行）的提交；
    - 若返回 `DUPLICATE_REUSED`（`reused: true`）直接复用历史结论；若返回 `IN_FLIGHT_WAIT` 等待队友结果；仅返回 `PROCEED` 时执行新探针，严禁同一 `(op_slug, target_signature)` 重复打探针；
-   - 探针跑完立刻调 `wf_record_probe_result(...)` 沉淀永久共享事实（若通过 `wf_submit_candidate` 提测，透传 `probe_id` / `target_signature` 即可自动结案；本地记账加 `--is-probe`）。
+   - 探针跑完立刻调 `wf_record_probe_result(...)` 沉淀永久共享事实（本地记账加 `--is-probe`）。
 3. **短上下文接力**：随时运行 `python3 scripts/score_and_ledger.py status --ledger ./ledger.json` 恢复最优 `h/v` 与熔断状态，配合 `wf_release_task` 精简交接单无缝换班。

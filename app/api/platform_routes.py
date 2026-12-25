@@ -133,6 +133,7 @@ class SnapshotCreateBody(BaseModel):
     patch_text: str | None = None
     summary: str = Field(default="", max_length=500)
     mark_golden: bool = False
+    track: Literal["main", "probe_shell"] = "main"
 
 
 class ClaimTaskBody(BaseModel):
@@ -494,6 +495,7 @@ def workflow_create_snapshot(
         tarball_bytes=tarball_bytes,
         summary=body.summary or "Baseline golden snapshot",
         mark_golden=body.mark_golden,
+        track=body.track,
         commit=True,
     )
 

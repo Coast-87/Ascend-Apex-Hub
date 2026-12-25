@@ -3430,6 +3430,23 @@ def get_commander_block(
     force_handoff = any(d["directive_kind"] == "FORCE_HANDOFF" for d in active)
     raw_dos = dos_info["dossier"]
     try:
+        from app.platform.probe_isolation import format_commander_probe_isolation
+
+        op_cfg_iso = (
+            session.scalar(
+                select(OpConfig).where(
+                    OpConfig.space_id == space_id, OpConfig.op_slug == op_slug
+                )
+            )
+            if hasattr(session, "scalar")
+            else None
+        )
+        probe_isolation_block = format_commander_probe_isolation(
+            op_cfg_iso, compact=compact, session=session
+        )
+    except Exception:
+        probe_isolation_block = {"mode": "strict", "probe_shell_rev": None}
+    try:
         from app.platform import skill_engine
 
         kit_manifest = skill_engine.get_contest_kit_manifest()
@@ -3564,6 +3581,7 @@ def get_commander_block(
             "probe_facts": compact_facts,
             "in_flight_probes": dos_info["probe_context"]["in_flight_probes"][:6],
             "probe_count": dos_info["probe_context"]["probe_count"],
+            "probe_isolation": probe_isolation_block,
             **({"contest_kit": compact_kit} if compact_kit else {}),
         }
 
@@ -3596,6 +3614,7 @@ def get_commander_block(
         "probe_facts": dos_info["probe_context"]["probe_facts"],
         "in_flight_probes": dos_info["probe_context"]["in_flight_probes"],
         "probe_count": dos_info["probe_context"]["probe_count"],
+        "probe_isolation": probe_isolation_block,
         **({"contest_kit": compact_kit} if compact_kit else {}),
         "reporting_rule": (
             "先总结再上报（单条<=120 tok，禁贴原始日志/完整编译栈）："

@@ -28,7 +28,18 @@ from app.platform.snapshots import SnapshotStore
 MAX_SOURCE_FILES = 600
 MAX_SINGLE_FILE_BYTES = 256 * 1024
 MAX_TOTAL_SOURCE_BYTES = 1024 * 1024
-_SOURCE_EXTS = (".h", ".hpp", ".cpp", ".cc", ".cxx", ".c", ".py")
+_SOURCE_EXTS = (
+    ".h",
+    ".hpp",
+    ".cpp",
+    ".cc",
+    ".cxx",
+    ".c",
+    ".inl",
+    ".inc",
+    ".tpp",
+    ".py",
+)
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 

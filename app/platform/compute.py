@@ -1201,6 +1201,9 @@ def resolve_base_tarball_and_patches(
             .limit(1)
         )
     if base_snap is None:
+        from app.platform.probe_isolation import is_probe_shell_track
+
+        want_probe_shell = is_probe_shell_track(snap)
         cands = list(
             session.scalars(
                 select(OpSnapshot)
@@ -1213,9 +1216,16 @@ def resolve_base_tarball_and_patches(
             ).all()
         )
         for c in cands:
-            if _is_tarball_path(c.archive_path):
-                base_snap = c
-                break
+            if not _is_tarball_path(c.archive_path):
+                continue
+            if want_probe_shell and (
+                bool(getattr(c, "is_golden", False)) or not is_probe_shell_track(c)
+            ):
+                continue
+            if not want_probe_shell and is_probe_shell_track(c):
+                continue
+            base_snap = c
+            break
     patches_rev.reverse()
     out: dict[str, Any] = {"patch_chain": patches_rev}
     if base_snap is not None:
@@ -2009,8 +2019,14 @@ def report_eval_job(
             },
         )
     elif effective_proxy is not None and effective_proxy >= proxy_threshold:
+        from app.platform.probe_isolation import get_probe_isolation_cfg
+
+        iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
         run.fail_reason = ""
         run.next_action = "continue"
+        if iso_cfg.block_candidate_to_probe:
+            # Strict mode bypasses legacy probe fast-lane entirely; evaluate Main Direct-Lane.
+            verified_fast_lane = False
         if verified_fast_lane:
             # Round-2 fix LOW #10: only persist backfilled values onto run if fast-lane actually approves
             from app.platform.models import ProbeRecord
@@ -2074,38 +2090,102 @@ def report_eval_job(
             else:
                 verified_fast_lane = False
         if not verified_fast_lane:
-            run.decision = "queued_probe"
-            expected_gain = metrics_data.get("expected_gain")
-            probe_rows = judge_svc.enqueue_probe_submission(
-                session,
-                space_id,
-                run,
-                expected_gain=float(expected_gain)
-                if isinstance(expected_gain, (int, float))
-                and not isinstance(expected_gain, bool)
-                else None,
-            )
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=run.op_slug,
-                actor_name=run.author_name or "算力调度",
-                kind="eval.passed",
-                severity="success",
-                summary=(
-                    f"{run.op_slug} 本地评测通过（weighted_proxy={effective_proxy:.4f}，"
-                    f"阈值={proxy_threshold:.2f}），已入队 {len(probe_rows)} 次探针提测"
-                ),
-                payload={
-                    "run_id": str(run.id),
-                    "job_id": str(job.id),
-                    "local_proxy": local_proxy,
-                    "weighted_proxy": weighted_proxy,
-                    "proxy_threshold": proxy_threshold,
-                    "relaxed_reason": relaxed_reason,
-                    "probe_attempts": len(probe_rows),
-                },
-            )
+            if iso_cfg.block_candidate_to_probe:
+                approved_direct, direct_reasons = judge_svc.evaluate_auto_promote_main(
+                    session, space_id, run
+                )
+                if approved_direct:
+                    from app.platform.models import JudgeSubmission
+
+                    promote_sub = JudgeSubmission(
+                        space_id=space_id,
+                        op_slug=run.op_slug,
+                        run_id=run.id,
+                        action="promote_main",
+                        target_kind="main",
+                        snapshot_id=run.snapshot_id,
+                        queue_status="queued",
+                        attempt_no=1,
+                        total_attempts=1,
+                    )
+                    session.add(promote_sub)
+                    run.decision = "queued_main"
+                    run.fail_reason = ""
+                    emit_activity(
+                        session,
+                        space_id=space_id,
+                        op_slug=run.op_slug,
+                        actor_name=run.author_name or "算力调度",
+                        kind="judge.direct_main_promote_queued",
+                        severity="success",
+                        summary=(
+                            f"{run.op_slug} 探针严格隔离生效，候选过本地四门禁并满足主号直通条件，"
+                            f"已直入主号晋升队列（weighted_proxy={effective_proxy:.4f}）"
+                        ),
+                        payload={
+                            "run_id": str(run.id),
+                            "job_id": str(job.id),
+                            "weighted_proxy": effective_proxy,
+                            "direct_main_lane": True,
+                            "isolation_mode": iso_cfg.mode,
+                        },
+                    )
+                else:
+                    run.decision = "ready_for_manual_main"
+                    run.fail_reason = "; ".join(direct_reasons)[:500]
+                    emit_activity(
+                        session,
+                        space_id=space_id,
+                        op_slug=run.op_slug,
+                        actor_name=run.author_name or "算力调度",
+                        kind="eval.ready_for_manual_main",
+                        severity="info",
+                        summary=(
+                            f"{run.op_slug} 本地评测通过（weighted_proxy={effective_proxy:.4f}），"
+                            f"探针严格隔离禁止候选走探针号，等待主号人工确认或校准完成"
+                            f"（{run.fail_reason or 'manual_review'}）"
+                        ),
+                        payload={
+                            "run_id": str(run.id),
+                            "job_id": str(job.id),
+                            "weighted_proxy": effective_proxy,
+                            "direct_main_reasons": direct_reasons,
+                            "isolation_mode": iso_cfg.mode,
+                        },
+                    )
+            else:
+                run.decision = "queued_probe"
+                expected_gain = metrics_data.get("expected_gain")
+                probe_rows = judge_svc.enqueue_probe_submission(
+                    session,
+                    space_id,
+                    run,
+                    expected_gain=float(expected_gain)
+                    if isinstance(expected_gain, (int, float))
+                    and not isinstance(expected_gain, bool)
+                    else None,
+                )
+                emit_activity(
+                    session,
+                    space_id=space_id,
+                    op_slug=run.op_slug,
+                    actor_name=run.author_name or "算力调度",
+                    kind="eval.passed",
+                    severity="success",
+                    summary=(
+                        f"{run.op_slug} 本地评测通过（weighted_proxy={effective_proxy:.4f}，"
+                        f"阈值={proxy_threshold:.2f}），已入队 {len(probe_rows)} 次探针提测"
+                    ),
+                    payload={
+                        "run_id": str(run.id),
+                        "job_id": str(job.id),
+                        "local_proxy": local_proxy,
+                        "weighted_proxy": weighted_proxy,
+                        "proxy_threshold": proxy_threshold,
+                        "relaxed_reason": relaxed_reason,
+                        "probe_attempts": len(probe_rows),
+                    },
+                )
             from app.platform import commander as commander_svc
 
             commander_svc.auto_fulfill_directives(
