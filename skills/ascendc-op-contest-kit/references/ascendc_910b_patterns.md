@@ -1,4 +1,4 @@
-# Ascend 910B (CANN 9.1.0) 复制即用实战代码库（v2.4）
+# Ascend 910B (CANN 9.1.0) 复制即用实战代码库（v2.7）
 
 只保留在 910B4 真机与 CANN 9.1.0 竞赛中经过实证的高效模式与防坑代码。
 
@@ -83,9 +83,9 @@ this->Input("x")
     .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16, ge::DT_INT8,
                ge::DT_INT16, ge::DT_INT32, ge::DT_INT64,
                ge::DT_UINT8, ge::DT_UINT16, ge::DT_UINT32, ge::DT_UINT64})
-    .Format({/* 11x ge::FORMAT_ND */})
-    .AutoContiguous();
-// 若算子内核完全字节无关，可按 CANN 9.1.0 OpDef 接口启用单 bin 查询（编译前在 npu6 验证 11 dtype 精度全过）
+    .Format({/* 11x ge::FORMAT_ND */});
+// 连续 ND 算子建议省略 .AutoContiguous()（砍掉 aclnn 热调用连续性检查，严禁改成 .IgnoreContiguous()！）
+// 若算子内核完全字节无关，可按 CANN 9.1.0 OpDef 接口启用 DataTypeForBinQuery 单 bin 查询（编译前在 npu6 验证 11 dtype 精度全过）
 ```
 
 ---
@@ -175,7 +175,7 @@ done
 
 1. **`ICachePreLoad(k)` 严禁大于 8**：910B4 单核 L1I 仅 16 KB，实测 `ICachePreLoad(12)` 打爆 L1I 使 miss 从 `7%` 飙至 `24%`（保持 `<= 4`）。
 2. **Zero-TPipe 向量核禁 `CreateVecIndex` 且必调 `InitSocState()`**：否则触发 `ACL error 507035`。
-3. **`op_def` 必加 `.AutoContiguous()`**：否则非连续/转置/切片输入报 `ACL error 561000`。
+3. **L0 ACLNN 胶水层 `.AutoContiguous()` 剔除与 `.IgnoreContiguous()` 禁令**：连续 ND 算子单变量去掉 `op_def` 中的 `.AutoContiguous()` 可直接砍掉 `NnopbaseGetUnContiguousTensors`/`aclnnContiguous` 热路径开销。**严禁替换为 `.IgnoreContiguous()`**；验收须用 `aclrtEventElapsedTime`（200 iters ABBA）而非纯 `msprof`；仅当题目确有非连续/转置/切片输入（`ACL 561000`）时才保留 `.AutoContiguous()`。
 4. **512B L2 缓存行对齐**：`>64 KB` 切核与 UB 槽位对齐 512B，避免跨缓存行写分裂导致 `+1000` 级额外 L2 写。
 5. **910B4 双 AIV 争用拐点**：`1–8 MB` 封顶半核（20 核）常快于满核（40 核）；`<=16 KB` 锁 1 核。
 6. **投机缩放/线性路径必测高 `spread >= 12` 尖锐分布**：防动态范围超 FP32 极限产生 `NaN` 或整轮回退翻倍耗时。

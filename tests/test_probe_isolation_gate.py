@@ -1342,11 +1342,13 @@ def test_local_submit_and_sync_probe_guard(tmp_path: Path) -> None:
 
 
 def test_contest_kit_bumped_and_commander_block_includes_probe_isolation() -> None:
-    assert skill_engine.CONTEST_KIT_VERSION == "2.6.0"
+    assert skill_engine.CONTEST_KIT_VERSION == "2.7.0"
     md, ver = skill_engine.read_contest_kit_markdown()
-    assert ver == "2.6.0"
+    assert ver == "2.7.0"
     assert "probe_shell_rev" in md
     assert "直通主号" in md
+    assert "AutoContiguous" in md
+    assert "IgnoreContiguous" in md
 
     op_cfg = OpConfig(
         id=uuid4(),
@@ -1361,3 +1363,29 @@ def test_contest_kit_bumped_and_commander_block_includes_probe_isolation() -> No
     assert blk["mode"] == "strict"
     assert blk["probe_shell_rev"] == 3
     assert "rule_summary" in blk
+
+
+@pytest.mark.parametrize(
+    ("statement", "blocked", "hint"),
+    [
+        ('this->Input("x").IgnoreContiguous();', True, False),
+        ('Input ("x") . IgnoreContiguous ();', True, False),
+        ('this -> Output("y") /* note */ .\n IgnoreContiguous();', True, False),
+        ('Input("x").AutoContiguous ();', False, True),
+        ('Input("x"); // .IgnoreContiguous()', False, False),
+        ('Input("x"); log(".IgnoreContiguous()");', False, False),
+        ('Input("x"); log(R"msg(" .IgnoreContiguous() ")msg");', False, False),
+    ],
+)
+def test_op_def_contiguous_gate(tmp_path, statement, blocked, hint):
+    import runpy
+
+    guard = runpy.run_path(
+        str(REPO_ROOT / "skills/ascendc-op-contest-kit/scripts/guard_check.py")
+    )
+    (tmp_path / "example_def.cpp").write_text(
+        "class Example : public OpDef { void setup() {" + statement + "} };"
+    )
+    errors, warnings = guard["check_redlines"](tmp_path)
+    assert any("IGNORE_CONTIGUOUS_BAN" in x for x in errors) == blocked
+    assert any("AUTO_CONTIGUOUS_OVERHEAD" in x for x in warnings) == hint
