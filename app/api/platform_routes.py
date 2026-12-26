@@ -25,6 +25,7 @@ from app.api.maintainer import Maintainer
 from app.auth import Principal, bearer, get_principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
+from app.platform import judge_channels
 from app.platform import material_policy as policy
 from app.platform.events import event_broker, serialize_activity
 from app.platform.models import ActivityEvent, ExperimentRun, OpSnapshot, OpState
@@ -267,6 +268,11 @@ class RegisterJudgeSubmitterBody(BaseModel):
     cookie_expires_at: datetime | None = None
     daily_used: int = Field(default=0, ge=0, le=1000)
     daily_limit: int = Field(default=50, ge=1, le=1000)
+
+
+class JudgePollBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    protocol: Literal["judge-v1"] | None = None
 
 
 class JudgeSubmitterHeartbeatBody(BaseModel):
@@ -1340,9 +1346,56 @@ def judge_status(
     )
 
 
+@router.get("/judge/channels")
+def judge_channels_status(principal: Contributor, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    return judge_channels.channels(principal)
+
+
+@router.get("/judge/submissions/{submission_row_id}/material/{snapshot_id}")
+def judge_dispatch_artifact(
+    submission_row_id: UUID,
+    snapshot_id: UUID,
+    session: Database,
+    principal: Contributor,
+):
+    from app.platform.compute import resolve_base_tarball_and_patches
+
+    row = judge_channels.active_dispatch(session, principal, submission_row_id)
+    target = session.get(OpSnapshot, row.snapshot_id)
+    if snapshot_id != target.id:
+        base = resolve_base_tarball_and_patches(
+            session, principal.space_id, row.op_slug, target, strict_lineage=True
+        )
+        if base.get("base_snapshot_id") != str(snapshot_id):
+            policy.deny(principal.space_id, "download", "UNRELATED_SNAPSHOT")
+    snap = session.get(OpSnapshot, snapshot_id)
+    response = _snapshot_response(snap)
+    if SnapshotStore.compute_sha256(response.body) != snap.archive_sha256:
+        policy.deny(principal.space_id, "download", "MATERIAL_CHANGED")
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@router.post("/judge/submissions/{submission_row_id}/confirm")
+def judge_confirm_dispatch(
+    submission_row_id: UUID, session: Database, principal: Contributor
+):
+    sub = judge_channels.active_dispatch(
+        session, principal, submission_row_id, confirm=True
+    )
+    result = {
+        "submission_row_id": str(sub.id),
+        "kind": sub.target_kind,
+        "confirmed": True,
+    }
+    session.commit()
+    return result
+
+
 def _assert_submitter_operator(
-    session: Session, principal: Principal, submitter_id: UUID
-) -> None:
+    session: Session, principal: Principal, submitter_id: UUID, *, receipt_row=None
+) -> bool:
     from app.platform.models import JudgeSubmitter
 
     sub = session.scalar(
@@ -1353,6 +1406,11 @@ def _assert_submitter_operator(
     )
     if sub is None:
         raise ApiError(404, "SUBMITTER_NOT_FOUND", "本地提测端不存在")
+    identity = (
+        judge_channels.receipt_operator(session, principal, sub, receipt_row)
+        if receipt_row is not None
+        else judge_channels.check_operator(principal, sub.kind, sub.label)
+    )
     is_maintainer = "maintainer:write" in principal.scopes
     if not is_maintainer and sub.kind == "main":
         raise ApiError(403, "FORBIDDEN", "仅队长可操作主账号提测端")
@@ -1362,6 +1420,7 @@ def _assert_submitter_operator(
         and principal.user_id != sub.owner_user_id
     ):
         raise ApiError(403, "FORBIDDEN", "仅提测端归属人或队长可操作该节点")
+    return identity is not None
 
 
 @router.post("/judge/submitters/register", status_code=201)
@@ -1374,6 +1433,7 @@ def judge_register_submitter(
 
     if body.kind == "main" and "maintainer:write" not in principal.scopes:
         raise ApiError(403, "FORBIDDEN", "仅队长可注册主账号提测端（main）")
+    judge_channels.check_operator(principal, body.kind, body.label.strip())
     return _call_service(
         session,
         judge.register_submitter,
@@ -1418,16 +1478,22 @@ def judge_poll_submission(
     submitter_id: UUID,
     session: Database,
     principal: Contributor,
+    body: JudgePollBody | None = None,
 ):
     from app.platform import judge
 
-    _assert_submitter_operator(session, principal, submitter_id)
+    dedicated = _assert_submitter_operator(session, principal, submitter_id)
+    if dedicated and (not body or not body.protocol):
+        raise ApiError(
+            409, "EDGE_UPDATE_REQUIRED", "请重新下载支持派发确认的 Edge 客户端"
+        )
     job = _call_service(
         session,
         judge.poll_judge_submission,
         session,
         principal.space_id,
         submitter_id,
+        principal=principal,
         commit=True,
     )
     return {"job": job}
@@ -1444,15 +1510,19 @@ def judge_report_submission(
     from app.platform.models import JudgeSubmission
 
     sub_row = session.scalar(
-        select(JudgeSubmission).where(
+        select(JudgeSubmission)
+        .where(
             JudgeSubmission.space_id == principal.space_id,
             JudgeSubmission.id == submission_row_id,
         )
+        .with_for_update()
     )
     if sub_row is None:
         raise ApiError(404, "SUBMISSION_NOT_FOUND", "提测任务不存在")
     if sub_row.submitter_id is not None:
-        _assert_submitter_operator(session, principal, sub_row.submitter_id)
+        _assert_submitter_operator(
+            session, principal, sub_row.submitter_id, receipt_row=sub_row
+        )
     else:
         policy.deny(
             principal.space_id, "report", "MISSING_DISPATCH", actor=principal.agent_id
@@ -1516,7 +1586,9 @@ def judge_report_local(
                 "MISSING_DISPATCH",
                 actor=principal.agent_id,
             )
-        _assert_submitter_operator(session, principal, bound.submitter_id)
+        _assert_submitter_operator(
+            session, principal, bound.submitter_id, receipt_row=bound
+        )
     if not (body.submission_id or "").strip():
         raise ApiError(422, "LOCAL_RECEIPT_REQUIRED", "缺少来源回执")
     return _call_service(

@@ -493,7 +493,20 @@ def probe_overview(
         },
     }
 
-    # Unit B: Judge submitter channels (explicitly separate unit, external closed per H10)
+    # Unit B is distinct from the protocol's zero external runner budget.
+    rules = material_policy.policy(space_id)
+    lanes = {k: material_policy.enabled(rules, k) for k in ("probe", "main")}
+    enrolled = (
+        {
+            (g.submitter.kind, g.submitter.label)
+            for g in rules.subjects.values()
+            if g.submitter
+            and lanes[g.submitter.kind]
+            and g.expires_at > datetime.now(UTC)
+        }
+        if rules
+        else set()
+    )
     submitters = session.scalars(
         select(JudgeSubmitter)
         .where(JudgeSubmitter.space_id == space_id)
@@ -509,8 +522,10 @@ def probe_overview(
 
     judge_channels = {
         "unit": "judge_submissions",
-        "external_enabled": False,
-        "external_budget": 0,
+        "channels": lanes,
+        "external_enabled": any(lanes.values()),
+        # An open channel isn't a grant of quota. Only reserve_dispatch can decide.
+        "external_budget": None if any(lanes.values()) else 0,
         "pending_reconciliation": pending_reconcile_subs,
         "submitters": [
             {
@@ -520,7 +535,9 @@ def probe_overview(
                 "status": s.status,
                 "daily_used": int(s.daily_used or 0),
                 "daily_limit": int(s.daily_limit or 0),
-                "effective_external_available": 0,
+                "effective_external_available": None
+                if (s.kind, s.label) in enrolled
+                else 0,
             }
             for s in submitters
         ],
@@ -719,6 +736,9 @@ def _material_policy_summary(
         "revision": str(rules.revision),
         "caller_role": caller_role,
         "caller_expires_at": caller_expires_at,
+        "judge_channels": {
+            k: material_policy.enabled(rules, k) for k in ("probe", "main")
+        },
         "external_enabled": False,
         "external_budget": 0,
         "summary_available": bool(

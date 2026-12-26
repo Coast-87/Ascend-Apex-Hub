@@ -1482,7 +1482,7 @@ def _enforce_probe_dispatch_gate(
 
 
 def poll_judge_submission(
-    session: Session, space_id: UUID, submitter_id: UUID
+    session: Session, space_id: UUID, submitter_id: UUID, *, principal=None
 ) -> dict[str, Any] | None:
     """180s-cooldown-enforced dequeue: parallel per-submitter for probe, single-writer for main."""
     submitter = session.scalar(
@@ -1658,6 +1658,10 @@ def poll_judge_submission(
             unresolved=() if sub.snapshot_id else ("snapshot",),
             actor=submitter.id,
         ):
+            if not sub.snapshot_id:
+                # Older rows can outlive a deleted snapshot (ON DELETE SET NULL).
+                skipped_rows.add(sub.id)
+                continue
             return None
 
         probe_gate_meta: dict[str, Any] = {}
@@ -1686,7 +1690,39 @@ def poll_judge_submission(
             if not allowed:
                 continue
 
-        decision = reserve_dispatch(session, sub, submitter, now)
+        from app.platform.judge_channels import dispatch_key
+
+        try:
+            key = dispatch_key(
+                session,
+                principal,
+                submitter,
+                sub,
+                probe_verified=probe_gate_meta.get("probe_gate_verified") is True,
+            )
+        except ApiError as exc:
+            if exc.code == "DAILY_LIMIT_REACHED":
+                return None
+            # A stale row must not terminate the polling process or block valid jobs.
+            # Keep the audited row for review, never suppress authorization failures.
+            if exc.code not in {
+                "PROMOTION_BLOCKED",
+                "PROBE_ISOLATION_REQUIRED",
+                "INCOMPLETE_MATERIAL",
+                "LOCAL_PURPOSE_MISMATCH",
+                "STALE_PROMOTION",
+            }:
+                raise
+            skipped_rows.add(sub.id)
+            continue
+        decision = reserve_dispatch(
+            session,
+            sub,
+            submitter,
+            now,
+            execution_key=key,
+            actor=principal.agent_id if key else None,
+        )
         if decision == "skip_operator":
             skipped_ops.add(sub.op_slug)
             continue
@@ -1714,8 +1750,14 @@ def poll_judge_submission(
         from app.platform.compute import resolve_base_tarball_and_patches
 
         base_info = resolve_base_tarball_and_patches(
-            session, space_id, sub.op_slug, snap
+            session, space_id, sub.op_slug, snap, strict_lineage=True
         )
+        base_info.pop("patch_archives", None)
+        artifact_path = f"/api/v1/judge/submissions/{sub.id}/material"
+        if base_info.get("base_snapshot_id"):
+            base_info["base_snapshot_url"] = (
+                f"{artifact_path}/{base_info['base_snapshot_id']}"
+            )
         problem_object_id = resolve_problem_object_id(op_cfg, sub.op_slug)
         return {
             "submission_row_id": str(sub.id),
@@ -1728,9 +1770,7 @@ def poll_judge_submission(
             "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
             "snapshot_rev": snap.rev if snap is not None else None,
             "snapshot_sha256": snap.archive_sha256 if snap is not None else "",
-            "download_path": f"/api/v1/platform/snapshots/{snap.id}/download"
-            if snap is not None
-            else None,
+            "download_path": f"{artifact_path}/{snap.id}" if snap is not None else None,
             "diff_patch": snap.patch_text if snap is not None else "",
             "attempt_no": sub.attempt_no,
             "total_attempts": sub.total_attempts,
@@ -1985,7 +2025,30 @@ def report_judge_submission(
     from app.platform.probe_budget import PENDING, settle_dispatch
 
     submission_id = _receipt_id(session, space_id, submission_id, exclude=sub.id)
-    if is_dispatch_error and not submission_id:
+    from app.platform.judge_channels import require_send_receipt
+
+    if sub.submission_id and sub.submission_id.strip() != submission_id:
+        raise ApiError(409, "RECEIPT_MISMATCH", "在途回执编号不一致")
+    uncertain = is_dispatch_error and not submission_id
+    if not uncertain and require_send_receipt(session, sub, submission_id):
+        # Unknown or interim executor responses cannot unlock main or trigger rollback.
+        uncertain = status.strip().casefold() not in {
+            "pass",
+            "accepted",
+            "fail",
+            "failed",
+            "wrong answer",
+            "compile error",
+            "runtime error",
+            "error",
+            "time limit exceeded",
+            "memory limit exceeded",
+            "system error",
+            "rejected",
+        }
+    if uncertain:
+        if submission_id:
+            sub.submission_id = submission_id
         # A transport error cannot tell whether the remote action happened.
         sub.status = PENDING
         session.flush()

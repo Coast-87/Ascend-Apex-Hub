@@ -17,7 +17,7 @@ import {
   svgEl,
   tagEl,
 } from './api.js?v=10';
-import { openDiffModal } from './modals.js?v=10';
+import { openDiffModal } from './modals.js?v=11';
 import { renderOpResearchSummary } from './probe-review.js?v=10';
 import { queryResearchView } from './research.js?v=10';
 

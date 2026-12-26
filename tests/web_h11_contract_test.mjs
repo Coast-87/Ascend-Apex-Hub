@@ -166,7 +166,7 @@ test('H11: resetWorkspaceState increments workspaceEpoch and clears stale caches
 test('D06 & H11 static checks: cache-busting coordinated, legacy commander copy retired, no scoring formulas in JS', () => {
   const html = fs.readFileSync(path.join(ROOT, 'app/web/index.html'), 'utf8');
   assert.match(html, /apex-v3\.css\?v=10/);
-  assert.match(html, /v3\/main\.js\?v=10/);
+  assert.match(html, /v3\/main\.js\?v=11/);
 
   const legacyCmd = fs.readFileSync(path.join(ROOT, 'app/web/assets/commander.js'), 'utf8');
   assert.equal(legacyCmd.includes('X-Ray 不设门禁'), false);
@@ -233,4 +233,34 @@ test('Research errors replace stale rows and appear in the toolbar', async (t) =
     assert.equal(cache.error, null);
     assert.deepEqual(cache.data, { items: [] });
   }
+});
+
+test('Judge onboarding stays closed on errors, quotes session paths and uses only dedicated credentials', async () => {
+  const { judgeSnippet, judgeStatus, channelText } = await import('../app/web/assets/judge-onboarding.js');
+  const opts = { origin: 'https://hub.invalid', kind: 'probe', session: "~/a'b $(echo unsafe)" };
+  for (const value of [undefined, null, {}, { main: true }, { probe: 'true' }]) {
+    const result = judgeSnippet(opts, value);
+    assert.equal(result.enabled, false);
+    assert.doesNotMatch(result.text, /curl|python3|APEX_HUB_TOKEN/);
+  }
+  assert.equal(judgeSnippet({ ...opts, kind: 'main' }, { probe: true }).enabled, false);
+  assert.equal(channelText({ main: false, probe: true }), '探针号已启用 · 主号关闭');
+  for (const daemon of [false, true]) {
+    const result = judgeSnippet({ ...opts, daemon }, { probe: true });
+    assert.equal(result.enabled, true);
+    assert.equal(result.text.includes('--daemon'), daemon);
+    assert.match(result.text, /--role submitter --kind probe/);
+    assert.match(result.text, /APEX_JUDGE_TOKEN/);
+    assert.ok(result.text.endsWith("--session '~/a'\\''b $(echo unsafe)'"));
+  }
+  let latest, finish;
+  const refresh = judgeStatus(() => new Promise((resolve) => { finish = resolve; }), (v) => { latest = v; });
+  const old = refresh(true);
+  await refresh(false);
+  finish({ main: true });
+  await old;
+  assert.equal(latest, undefined);
+  const fail = judgeStatus(async () => { throw Error('denied'); }, (v) => { latest = v; });
+  await fail(true);
+  assert.equal(latest, null);
 });

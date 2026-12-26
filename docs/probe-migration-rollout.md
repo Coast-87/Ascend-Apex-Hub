@@ -1,6 +1,6 @@
 # H11–H12 Web 管理端、历史迁移与灰度回滚说明
 
-本版保留 [H10 材料保护](material-policy.md)、[探针协议](probe-protocol.md)与[执行验收](probe-execution-review.md)。所有外部提测与外部模型传输保持关闭（`external_budget = 0`）。
+本版保留 [H10 材料保护](material-policy.md)、[探针协议](probe-protocol.md)与[执行验收](probe-execution-review.md)。迁移、V2 外部执行和外部模型传输始终没有外发预算（`external_budget = 0`）。原有 Judge 通道默认关闭，部署方可[单独配置提测身份与通道](material-policy.md#judge-channels)。迁移不会更改这些开关。
 
 ## Web 管理端（H11）
 

@@ -564,7 +564,9 @@ def test_judge_timeout_holds_quota_until_evidence(env, monkeypatch):
 
     c, post, h, engine, space, runner, clock = env
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
-    monkeypatch.setattr(compute, "resolve_base_tarball_and_patches", lambda *a: {})
+    monkeypatch.setattr(
+        compute, "resolve_base_tarball_and_patches", lambda *a, **kw: {}
+    )
     with Session(engine) as db, db.begin():
         db.add(
             OpConfig(
@@ -828,7 +830,9 @@ def test_judge_skips_only_operator_that_exhausted_its_limit(
     grant["limits"]["operator"] = 0
     post(grant)
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
-    monkeypatch.setattr(compute, "resolve_base_tarball_and_patches", lambda *a: {})
+    monkeypatch.setattr(
+        compute, "resolve_base_tarball_and_patches", lambda *a, **kw: {}
+    )
     with Session(engine) as db, db.begin():
         cfg = db.scalar(
             select(OpConfig).where(

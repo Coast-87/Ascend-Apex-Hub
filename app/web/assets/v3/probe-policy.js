@@ -1,3 +1,5 @@
+import { channelText } from '../judge-onboarding.js?v=1';
+
 /* H11/H12: Compute budget ledger (unit-separated) and Settings probe governance / migration panel */
 
 import { apiFetch, clear, el, showToast, state, tagEl } from './api.js?v=10';
@@ -55,13 +57,13 @@ export function renderComputeBudgetLedger(container, overviewData, { errorMessag
   const u2 = el('div', 'soft-box');
   const h2 = el('div', 'row-between');
   h2.appendChild(el('b', '', '外部提交通道（单位：judge_submissions，独立核算）'));
-  h2.appendChild(tagEl('外发关闭 · 预算 0', 'c-red'));
+  h2.appendChild(tagEl(channelText(jdg.channels), 'c-muted'));
   u2.appendChild(h2);
   u2.appendChild(
     el(
       'span',
       'lbl mono',
-      `有效外部额度：0 · 待对账提测单：${jdg.pending_reconciliation ?? 0} · 已登记通道：${(jdg.submitters || []).length}`,
+      `额度由派发时核定 · 待对账提测单：${jdg.pending_reconciliation ?? 0} · 已登记通道：${(jdg.submitters || []).length}`,
     ),
   );
   for (const s of (jdg.submitters || []).slice(0, 4)) {
@@ -69,7 +71,7 @@ export function renderComputeBudgetLedger(container, overviewData, { errorMessag
       el(
         'span',
         'lbl mono',
-        `• [${s.kind}] ${s.name} · ${s.status} · 已用 ${s.daily_used}/${s.daily_limit} · 外部可用 0`,
+        `• [${s.kind}] ${s.name} · ${s.status} · 已用 ${s.daily_used}/${s.daily_limit} · ${s.effective_external_available === 0 ? '未启用' : '派发时核定额度'}`,
       ),
     );
   }
@@ -114,7 +116,7 @@ export function renderGovernancePane(
     el(
       'span',
       'lbl mono',
-      `H10 隔离保持：是 · 外部预算：${statusData.protocol_mode?.external_budget ?? 0}`,
+      `H10 隔离保持 · V2 外部执行预算 ${statusData.protocol_mode?.external_budget ?? 0}`,
     ),
   );
   const opModes = statusData.protocol_mode?.op_modes || {};
@@ -141,7 +143,7 @@ export function renderGovernancePane(
     el(
       'span',
       'lbl mono',
-      `材料策略：${mp.configured ? `已配置(${mp.caller_role || '—'})` : '未配置'} · 外发关闭`,
+      `材料策略：${mp.configured ? `已配置(${mp.caller_role || '—'})` : '未配置'} · ${channelText(mp.judge_channels)}`,
     ),
   );
   topGrid.appendChild(pkgCard);
@@ -153,7 +155,7 @@ export function renderGovernancePane(
     const isoCard = el('div', 'soft-box');
     const ih = el('div', 'row-between');
     ih.appendChild(el('b', '', '双轨探针隔离与 AB 门控状态（PR #46 + C01–C03）'));
-    ih.appendChild(tagEl('外发锁零 (external_budget=0)', 'c-green'));
+    ih.appendChild(tagEl('主号诊断和模型外发关闭', 'c-muted'));
     isoCard.appendChild(ih);
     for (const item of isoList.slice(0, 12)) {
       isoCard.appendChild(

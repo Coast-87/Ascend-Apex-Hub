@@ -4315,6 +4315,7 @@ def submit_probe_only(
             space_id,
             "probe_pair" if paired_with_baseline else "probe_only",
             "probe",
+            unresolved=() if iso_cfg.is_strict else ("probe_shell",),
             protected=(
                 "parent_rev",
                 "file_overrides" if file_overrides else "diff_patch",

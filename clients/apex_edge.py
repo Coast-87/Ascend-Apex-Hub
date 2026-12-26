@@ -617,7 +617,7 @@ def _guard_submitter_account_isolation(
     if not pids_dir.is_dir():
         return meta
 
-    for pf in pids_dir.glob("submitter-*.json"):
+    for pf in pids_dir.glob("*.json"):  # includes custom labels and --role both
         try:
             rec = json.loads(pf.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -667,6 +667,8 @@ def _sanitized_subproc_env() -> dict[str, str]:
     """Return subprocess environment stripped of Hub bearer tokens."""
     env = os.environ.copy()
     env.pop("APEX_HUB_TOKEN", None)
+    env.pop("APEX_JUDGE_TOKEN", None)
+    env.pop("APEX_EDGE_JUDGE_KIND", None)
     return env
 
 
@@ -1784,13 +1786,75 @@ def _apply_patch_chain(
             )
 
 
-def _hold_judge_channel() -> None:
-    # This distribution has no independently attested submitter process. A local
-    # account file, server reply, --kind or custom command cannot grant egress.
-    raise EdgeError(
-        "EXTERNAL_GATE_DISABLED",
-        "Judge dispatch disabled pending isolated account review",
+def _require_local_channel(kind: str | None) -> None:
+    # Only the Edge operator can pin this process. Never trust a CLI kind or a
+    # server reply alone, and never inherit this consent into a build command.
+    if kind not in {"main", "probe"} or os.environ.get("APEX_EDGE_JUDGE_KIND") != kind:
+        raise EdgeError(
+            "EXTERNAL_GATE_DISABLED",
+            "Local Judge channel disabled or mismatched (APEX_EDGE_JUDGE_KIND)",
+        )
+
+
+def _judge_identity(client, kind, session_path, *, label="", state_dir=None):
+    _require_local_channel(kind)
+    status = client.request_json("GET", "/api/v1/judge/channels")
+    node = status.get("binding")
+    if (
+        status.get(kind) is not True
+        or not isinstance(node, dict)
+        or node.get("kind") != kind
+        or not node.get("label")
+        or (label and node["label"] != label)
+    ):
+        raise EdgeError(
+            "EXTERNAL_GATE_DISABLED",
+            "Hub channel closed or submitter not enrolled for this kind/label",
+            status_code=403,
+        )
+    meta = _guard_submitter_account_isolation(
+        state_dir or Path(DEFAULT_STATE_DIR).expanduser(),
+        kind=kind,
+        session_path=session_path,
     )
+    if (
+        not meta.get("account_fingerprint")
+        or meta["account_fingerprint"] != node.get("account_fingerprint")
+        or meta.get("expired")
+    ):
+        raise EdgeError(
+            "SUBMITTER_ACCOUNT_MISMATCH",
+            "Missing, expired or unbound local Judge session",
+            status_code=403,
+        )
+    return node, meta
+
+
+def _edge_token(args):
+    dedicated = os.environ.get("APEX_JUDGE_TOKEN") if args.role == "submitter" else None
+    return args.token or dedicated or os.environ.get("APEX_HUB_TOKEN", "")
+
+
+def _prepare_submitter(args):
+    kind = getattr(args, "kind", None)
+    _require_local_channel(kind)
+    token = _edge_token(args)
+    if args.role == "both":
+        dedicated = os.environ.get("APEX_JUDGE_TOKEN", "")
+        if not dedicated or dedicated == token:
+            raise EdgeError(
+                "SEPARATE_JUDGE_TOKEN_REQUIRED",
+                "--role both requires a dedicated APEX_JUDGE_TOKEN",
+            )
+        token = dedicated
+    client = EdgeHubClient(
+        args.hub_url or os.environ.get("APEX_HUB_URL", ""), token, timeout=args.timeout
+    )
+    node, _ = _judge_identity(
+        client, kind, args.session, label=args.label, state_dir=_state_dir(args)
+    )
+    args.label = node["label"]
+    return client
 
 
 def _builtin_cannjudge_submit(
@@ -1799,9 +1863,15 @@ def _builtin_cannjudge_submit(
     session_path: Path,
     problem_id: str,
     timeout_sec: float = 900.0,
+    kind: str | None = None,
+    account_fingerprint: str | None = None,
+    confirm=None,
+    on_received=None,
 ) -> dict[str, Any]:
     """Built-in local CANNJudge submitter using stdlib urllib + local session.json (cookies stay local)."""
-    _hold_judge_channel()
+    _require_local_channel(kind)
+    if not confirm or not account_fingerprint:
+        raise EdgeError("EXTERNAL_GATE_DISABLED", "No active Judge dispatch")
     sess_file = session_path.expanduser()
     if not sess_file.is_file():
         raise EdgeError(
@@ -1809,7 +1879,9 @@ def _builtin_cannjudge_submit(
             f"Local CANNJudge session file not found: {sess_file}",
         )
     sess_raw = json.loads(sess_file.read_text(encoding="utf-8"))
-    user_id = str(sess_raw.get("user_id") or "").strip()
+    user_id = str(sess_raw.get("user_id") or sess_raw.get("uid") or "").strip()
+    if hashlib.sha256(user_id.encode("utf-8")).hexdigest()[:16] != account_fingerprint:
+        raise EdgeError("SUBMITTER_ACCOUNT_MISMATCH", "Local Judge account changed")
     cookies = sess_raw.get("cookies") or []
     cookie_pairs = [
         f"{c['name']}={c['value']}"
@@ -1887,48 +1959,63 @@ def _builtin_cannjudge_submit(
     if not isinstance(items, list) or not items:
         raise EdgeError("TEMPLATE_EMPTY", "CANNJudge template returned no files")
 
-    editable = [
-        it for it in items if isinstance(it, dict) and it.get("editable") is not False
-    ]
-    req_paths = [str(it["path"]) for it in editable if it.get("path")]
-    proj_root: Path | None = None
-    for cand_root in (
-        code_dir,
-        code_dir / "code",
-        code_dir / "project",
-        code_dir / "project" / "code",
-        _locate_code_root(code_dir),
-    ):
-        if cand_root.is_dir() and all((cand_root / p).is_file() for p in req_paths):
-            proj_root = cand_root
-            break
-    if proj_root is None:
-        raise EdgeError(
-            "EDITABLE_FILES_MISSING",
-            f"Candidate directory {code_dir} is missing required template files: {req_paths[:4]}",
-        )
+    editable, paths = [], set()
+    for item in items:
+        rel = item.get("path") if isinstance(item, dict) else None
+        if (
+            not isinstance(rel, str)
+            or not rel.strip()
+            or re.search(r"[\\:\x00-\x1f]", rel)
+            or any(p in {"", ".", ".."} for p in rel.split("/"))
+            or rel.casefold() in paths
+            or not isinstance(item.get("editable"), bool)
+        ):
+            raise EdgeError("INVALID_TEMPLATE", "Invalid or ambiguous template entry")
+        paths.add(rel.casefold())
+        if item["editable"]:
+            editable.append(rel)
+    if not editable:
+        raise EdgeError("INVALID_TEMPLATE", "No editable template files")
 
-    for it in items:
-        if not isinstance(it, dict) or it.get("editable") is not False:
-            continue
-        rel_p = str(it.get("path") or "")
-        fp = proj_root / rel_p
-        if fp.is_file():
-            local_txt = fp.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
-            tpl_txt = str(it.get("content") or "").replace("\r\n", "\n")
-            if local_txt != tpl_txt:
-                raise EdgeError(
-                    "READONLY_TEMPLATE_MODIFIED",
-                    f"Read-only template file was modified: {rel_p}",
-                )
+    root = code_dir.resolve()
+    for candidate in (
+        root,
+        root / "code",
+        root / "project",
+        root / "project" / "code",
+        _locate_code_root(root),
+    ):
+        if not candidate.resolve().is_relative_to(root):
+            raise EdgeError("INVALID_TEMPLATE", "Project path escapes the workspace")
+        if candidate.is_dir() and all((candidate / p).is_file() for p in editable):
+            break
+    else:
+        raise EdgeError("EDITABLE_FILES_MISSING", "Incomplete editable template files")
 
     files_payload = []
-    for rel_p in req_paths:
-        content = (proj_root / rel_p).read_text(encoding="utf-8-sig")
+    for item in items:
+        rel = item["path"]
+        fp = (candidate / rel).resolve()
+        if not fp.is_relative_to(candidate.resolve()):
+            raise EdgeError("INVALID_TEMPLATE", "Template path escapes the project")
+        if not item["editable"]:
+            source = item.get("content")
+            if (
+                not isinstance(source, str)
+                or not fp.is_file()
+                or fp.read_bytes() != source.encode("utf-8")
+            ):
+                raise EdgeError(
+                    "READONLY_TEMPLATE_MODIFIED",
+                    "Read-only file missing or bytes differ",
+                )
+            continue
+        content = fp.read_text(encoding="utf-8-sig")
         if not content.strip():
-            raise EdgeError("EMPTY_EDITABLE_FILE", f"Editable file is empty: {rel_p}")
-        files_payload.append({"path": rel_p, "content": content})
+            raise EdgeError("EMPTY_EDITABLE_FILE", "Editable file is empty")
+        files_payload.append({"path": rel, "content": content})
 
+    confirm()
     sub_resp = _cj_json(
         "POST",
         "/api/submissions/submit",
@@ -1938,6 +2025,8 @@ def _builtin_cannjudge_submit(
     if not sub_id:
         raise EdgeError("SUBMIT_NO_ID", "CANNJudge did not return submissionId")
 
+    if on_received:
+        on_received(sub_id)
     deadline = time.monotonic() + max(60.0, float(timeout_sec))
     result_obj: dict[str, Any] = {}
     while True:
@@ -1947,7 +2036,7 @@ def _builtin_cannjudge_submit(
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            break
+            return {"submission_id": sub_id, "status": "PENDING_RECONCILIATION"}
         time.sleep(min(4.0, remaining))
 
     vis_times: dict[str, float] = {}
@@ -2900,8 +2989,9 @@ def _execute_judge_job(
     kind: str,
     session_path: Path,
     submit_cmd: str | None,
+    state_dir: Path | None = None,
 ) -> None:
-    _hold_judge_channel()
+    _require_local_channel(kind)
     submission_record_id = str(
         job.get("submission_row_id")
         or job.get("id")
@@ -2911,9 +3001,12 @@ def _execute_judge_job(
     if not submission_record_id:
         return
     action = str(job.get("action") or kind)
-    work_root = (
-        Path(tempfile.gettempdir()) / f"{EDGE_TMP_PREFIX}judge_{submission_record_id}"
+    if str(UUID(submission_record_id)) != submission_record_id:
+        raise EdgeError("INVALID_DISPATCH", "Invalid submission id")
+    work_root = Path(
+        tempfile.mkdtemp(prefix=f"{EDGE_TMP_PREFIX}judge_{submission_record_id}_")
     )
+    received_id = ""
     try:
         if kind == "probe":
             if (
@@ -2924,53 +3017,72 @@ def _execute_judge_job(
                     "EDGE_PROBE_ISOLATION_REJECTED",
                     "Missing snapshot_track='probe_shell' or probe_gate_verified=true from Hub",
                 )
+        if job.get("target_kind") != kind or job.get("action") not in (
+            {"probe"} if kind == "probe" else {"promote_main", "rollback_main"}
+        ):
+            raise EdgeError(
+                "SUBMITTER_KIND_MISMATCH", "Judge action or destination mismatch"
+            )
+        node, _ = _judge_identity(client, kind, session_path, state_dir=state_dir)
+        route = f"/api/v1/judge/submissions/{submission_record_id}"
+        for prefix, path_key in (("", "download_path"), ("base_", "base_snapshot_url")):
+            ident = job.get(prefix + "snapshot_id")
+            if prefix and not ident and not job.get(path_key):
+                continue
+            if (
+                not ident
+                or str(UUID(ident)) != ident
+                or job.get(path_key) != f"{route}/material/{ident}"
+                or not re.fullmatch(
+                    "[a-f0-9]{64}", job.get(prefix + "snapshot_sha256") or ""
+                )
+            ):
+                raise EdgeError(
+                    "INVALID_DISPATCH", "Missing or mismatched Judge artifact"
+                )
+
+        def confirm():
+            current, _ = _judge_identity(
+                client, kind, session_path, state_dir=state_dir
+            )
+            if current != node:
+                raise EdgeError("SUBMITTER_ACCOUNT_MISMATCH", "Judge binding changed")
+            res = client.request_json("POST", f"{route}/confirm", {})
+            if (
+                res.get("confirmed") is not True
+                or res.get("kind") != kind
+                or res.get("submission_row_id") != submission_record_id
+            ):
+                raise EdgeError("EXTERNAL_GATE_DISABLED", "Dispatch not confirmed")
+
         code_dir = work_root / "code"
         code_dir.mkdir(parents=True, exist_ok=True)
-        base_url = job.get("base_snapshot_url") or (
-            f"/api/v1/snapshots/{job['base_snapshot_id']}/download"
-            if job.get("base_snapshot_id")
-            else None
+        archive = work_root / "submission.artifact"
+        client.download_file(
+            job["download_path"], archive, expected_sha256=job["snapshot_sha256"]
         )
-        snap_url = (
-            job.get("download_path")
-            or job.get("snapshot_url")
-            or (
-                f"/api/v1/snapshots/{job['snapshot_id']}/download"
-                if job.get("snapshot_id")
-                else None
-            )
-        )
-        if snap_url:
-            archive = work_root / "submission.artifact"
+        if _is_tar_archive(archive):
+            _safe_extract_tar(archive, code_dir)
+        else:
+            chain = job.get("patch_chain")
+            if (
+                not job.get("base_snapshot_url")
+                or not isinstance(chain, list)
+                or not chain
+                or not all(isinstance(p, str) and p.strip() for p in chain)
+                or chain[-1].encode("utf-8") != archive.read_bytes()
+            ):
+                raise EdgeError(
+                    "INVALID_DISPATCH", "Missing or inconsistent Judge patch lineage"
+                )
+            base_archive = work_root / "baseline.artifact"
             client.download_file(
-                str(snap_url),
-                archive,
-                expected_sha256=job.get("snapshot_sha256"),
+                job["base_snapshot_url"],
+                base_archive,
+                expected_sha256=job["base_snapshot_sha256"],
             )
-            if _is_tar_archive(archive):
-                _safe_extract_tar(archive, code_dir)
-            else:
-                base_downloaded = False
-                if base_url:
-                    base_archive = work_root / "baseline.artifact"
-                    client.download_file(
-                        str(base_url),
-                        base_archive,
-                        expected_sha256=job.get("base_snapshot_sha256"),
-                    )
-                    _materialize_snapshot(
-                        base_archive, code_dir, patch_filename="baseline.patch"
-                    )
-                    base_downloaded = True
-                shutil.copyfile(archive, code_dir / "candidate.patch")
-                raw_chain = job.get("patch_chain")
-                patch_chain = list(raw_chain) if isinstance(raw_chain, list) else None
-                if base_downloaded:
-                    _apply_patch_chain(
-                        code_dir,
-                        patch_chain,
-                        fallback_patch_file=code_dir / "candidate.patch",
-                    )
+            _safe_extract_tar(base_archive, code_dir)
+            _apply_patch_chain(code_dir, chain, fallback_patch_file=archive)
 
         if kind == "probe":
             marker_root = code_dir / ".probe-shell-only"
@@ -2989,9 +3101,26 @@ def _execute_judge_job(
                     "Unpacked probe project is missing required .probe-shell-only marker file",
                 )
 
+        def remember_receipt(sub_id):
+            nonlocal received_id
+            received_id = sub_id
+            # Preserve the external id before a long poll or an interrupted process.
+            client.request_json(
+                "POST",
+                f"{route}/report",
+                {
+                    "submission_id": sub_id,
+                    "status": "PENDING_RECONCILIATION",
+                },
+            )
+
         if not submit_cmd:
             parsed = _builtin_cannjudge_submit(
                 code_dir=code_dir,
+                kind=kind,
+                account_fingerprint=node["account_fingerprint"],
+                confirm=confirm,
+                on_received=remember_receipt,
                 session_path=session_path,
                 problem_id=str(
                     job.get("problem_object_id") or job.get("problem_id") or ""
@@ -2999,7 +3128,6 @@ def _execute_judge_job(
                 timeout_sec=float(job.get("timeout_sec") or 900.0),
             )
             rc = 0 if not parsed.get("error") else 1
-            stderr = str(parsed.get("error") or "")
         else:
             env = _sanitized_subproc_env()
             env.update(
@@ -3013,7 +3141,8 @@ def _execute_judge_job(
                     "APEX_NOTE": str(job.get("note") or ""),
                 }
             )
-            rc, stdout, stderr, _dur = _run_cmd_with_capture(
+            confirm()
+            rc, stdout, _stderr, _dur = _run_cmd_with_capture(
                 shlex.split(submit_cmd),
                 cwd=work_root,
                 env=env,
@@ -3034,15 +3163,19 @@ def _execute_judge_job(
                     except ValueError:
                         pass
 
+        received_id = str(parsed.get("submission_id") or "").strip()
+        verdict = str(parsed.get("status") or "").strip()
+        if not received_id:
+            verdict = "SUBMIT_ERROR"
+        elif not verdict:
+            verdict = "PENDING_RECONCILIATION"
+
         session_meta = read_session_metadata(session_path)
-        err_msg = (
-            ""
-            if rc == 0
-            else str(parsed.get("error") or stderr[-500:] or f"rc={rc}")[:500]
-        )
+        # Never reflect arbitrary executor output, server error bodies or source to Hub.
+        err_msg = "" if rc == 0 else f"SUBMIT_EXECUTOR_ERROR rc={rc}"
         report = {
-            "submission_id": str(parsed.get("submission_id") or ""),
-            "status": str(parsed.get("status") or ("Pass" if rc == 0 else "Failed")),
+            "submission_id": received_id,
+            "status": verdict,
             "score": parsed.get("score"),
             "vis_times": parsed.get("vis_times"),
             "best_times": parsed.get("best_times"),
@@ -3056,8 +3189,8 @@ def _execute_judge_job(
     except Exception as exc:
         session_meta = read_session_metadata(session_path)
         report = {
-            "submission_id": "",
-            "status": "SUBMIT_ERROR",
+            "submission_id": received_id,
+            "status": "PENDING_RECONCILIATION" if received_id else "SUBMIT_ERROR",
             "score": None,
             "vis_times": None,
             "best_times": None,
@@ -3065,10 +3198,17 @@ def _execute_judge_job(
             "hv": None,
             "daily_used": None,
             "cookie_expires_at": session_meta.get("cookie_expires_at"),
-            "error_message": str(exc)[:500],
+            "error_message": (
+                str(exc)
+                if isinstance(exc, EdgeError)
+                and exc.code == "EDGE_PROBE_ISOLATION_REJECTED"
+                else exc.code
+                if isinstance(exc, EdgeError)
+                else "SUBMIT_EXECUTOR_ERROR"
+            ),
         }
     finally:
-        cleanup_edge_artifacts(f"judge_{submission_record_id}")
+        shutil.rmtree(work_root, ignore_errors=True)
 
     client.request_json(
         "POST",
@@ -3167,10 +3307,10 @@ def _stop_pid(pid: int, timeout_s: float = 3.0) -> bool:
 
 def _spawn_daemon(args: argparse.Namespace) -> int:
     if args.role in {"submitter", "both"}:
-        _hold_judge_channel()
+        _prepare_submitter(args)
     # Validate hub_url and token BEFORE touching any running old daemon
     hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
-    tok = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    tok = _edge_token(args)
     normalize_origin(hub_url)
     _validate_token(tok)
 
@@ -3247,6 +3387,9 @@ def _spawn_daemon(args: argparse.Namespace) -> int:
         )
 
     child_env = os.environ.copy()
+    # The child has no --token argument. Keep the parent's verified selection.
+    if args.role != "both":
+        child_env.pop("APEX_JUDGE_TOKEN", None)
     if tok:
         child_env["APEX_HUB_TOKEN"] = tok
 
@@ -3406,16 +3549,18 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 def run_edge_loop(args: argparse.Namespace) -> int:
-    if args.role in {"submitter", "both"}:
-        _hold_judge_channel()
     if getattr(args, "daemon", False) and not getattr(args, "daemon_child", False):
         return _spawn_daemon(args)
+    judge_client = (
+        _prepare_submitter(args) if args.role in {"submitter", "both"} else None
+    )
 
     hub_url = args.hub_url or os.environ.get("APEX_HUB_URL", "")
-    token = args.token or os.environ.get("APEX_HUB_TOKEN", "")
+    token = _edge_token(args)
     client = EdgeHubClient(hub_url, token, timeout=args.timeout)
     # Strip Hub bearer token from process environment so candidate build/bench subprocesses never inherit it
     os.environ.pop("APEX_HUB_TOKEN", None)
+    os.environ.pop("APEX_JUDGE_TOKEN", None)
 
     if args.role == "coder":
         agent_cmd = getattr(args, "agent_cmd", None) or ""
@@ -3449,9 +3594,9 @@ def run_edge_loop(args: argparse.Namespace) -> int:
         probe_adapters = _read_probe_adapters(
             Path(str(probe_adapters_path)).expanduser().resolve()
         )
-    want_skill_sync = (not getattr(args, "no_auto_skill_sync", False)) or (
-        args.role == "skill-sync"
-    )
+    want_skill_sync = (
+        args.role != "submitter" and not getattr(args, "no_auto_skill_sync", False)
+    ) or (args.role == "skill-sync")
     skill_dir = (
         Path(
             getattr(args, "skill_dir", DEFAULT_CONTEST_KIT_DIR)
@@ -3528,10 +3673,14 @@ def run_edge_loop(args: argparse.Namespace) -> int:
     session_path = Path(args.session).expanduser()
 
     def _register_submitter() -> str:
-        meta = _guard_submitter_account_isolation(
-            state_dir_path, kind=str(args.kind), session_path=session_path
+        _, meta = _judge_identity(
+            judge_client,
+            args.kind,
+            session_path,
+            label=args.label,
+            state_dir=state_dir_path,
         )
-        label = args.label or f"{socket.gethostname()}-{args.kind}"
+        label = args.label
         sub_reg_payload = {
             "kind": args.kind,
             "label": label,
@@ -3539,7 +3688,7 @@ def run_edge_loop(args: argparse.Namespace) -> int:
             "daily_used": 0,
             "daily_limit": 50,
         }
-        sub_resp = client.request_json(
+        sub_resp = judge_client.request_json(
             "POST", "/api/v1/judge/submitters/register", sub_reg_payload
         )
         sid = str(sub_resp.get("submitter_id") or sub_resp.get("id") or "")
@@ -3786,7 +3935,7 @@ def run_edge_loop(args: argparse.Namespace) -> int:
             if submitter_id and now - last_submitter_heartbeat >= heartbeat_interval:
                 try:
                     meta = read_session_metadata(session_path)
-                    client.request_json(
+                    judge_client.request_json(
                         "POST",
                         f"/api/v1/judge/submitters/{submitter_id}/heartbeat",
                         {"cookie_expires_at": meta.get("cookie_expires_at")},
@@ -3811,10 +3960,17 @@ def run_edge_loop(args: argparse.Namespace) -> int:
 
             if submitter_id:
                 try:
-                    poll_resp = client.request_json(
+                    _judge_identity(
+                        judge_client,
+                        args.kind,
+                        session_path,
+                        label=args.label,
+                        state_dir=state_dir_path,
+                    )
+                    poll_resp = judge_client.request_json(
                         "POST",
                         f"/api/v1/judge/submitters/{submitter_id}/poll",
-                        {},
+                        {"protocol": "judge-v1"},
                         timeout=max(args.timeout, 35.0),
                     )
                     job = (
@@ -3834,7 +3990,7 @@ def run_edge_loop(args: argparse.Namespace) -> int:
 
                         def _sub_keepalive() -> None:
                             meta = read_session_metadata(session_path)
-                            client.request_json(
+                            judge_client.request_json(
                                 "POST",
                                 f"/api/v1/judge/submitters/{cur_sid}/heartbeat",
                                 {"cookie_expires_at": meta.get("cookie_expires_at")},
@@ -3842,8 +3998,9 @@ def run_edge_loop(args: argparse.Namespace) -> int:
 
                         with _HeartbeatKeepalive(_sub_keepalive, interval_s=20.0):
                             _execute_judge_job(
-                                client,
+                                judge_client,
                                 job,
+                                state_dir=state_dir_path,
                                 kind=args.kind,
                                 session_path=session_path,
                                 submit_cmd=args.submit_cmd,

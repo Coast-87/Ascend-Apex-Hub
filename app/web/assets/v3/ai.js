@@ -15,13 +15,13 @@ import {
   taskStatusMeta,
 } from './api.js?v=10';
 import { renderMarkdown } from '../markdown.js';
-import { openNewTaskModal } from './modals.js?v=10';
+import { openNewTaskModal } from './modals.js?v=11';
 import {
   classifyReserveResponse,
   renderProtocolOverviewRail,
   renderReserveOutcomeBanner,
   verifyCompleteResponse,
-} from './probe-tasks.js?v=10';
+} from './probe-tasks.js?v=11';
 import { runHandoffImport } from './research.js?v=10';
 
 let aiPollTimer = null;
