@@ -7,15 +7,16 @@ import {
   el,
   fmtRole,
   greetingText,
+  resetWorkspaceState,
   showToast,
   state,
-} from './api.js';
-import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=9';
-import { initCompute, loadComputeView } from './compute.js?v=6';
+} from './api.js?v=10';
+import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=10';
+import { initCompute, loadComputeView } from './compute.js?v=10';
 import { initHome, loadHomeView } from './home.js?v=10';
-import { initKb, loadKbView } from './kb.js?v=7';
-import { initModals } from './modals.js';
-import { initSettings, loadSettingsView } from './settings.js';
+import { initKb, loadKbView } from './kb.js?v=10';
+import { initModals } from './modals.js?v=10';
+import { initSettings, loadSettingsView } from './settings.js?v=10';
 
 const THEME_KEY = 'apex-theme';
 const VIEW_TITLES = {
@@ -121,7 +122,7 @@ async function activateView(viewName, opts = {}) {
     } else if (target === 'ai') {
       await loadAiView(opts);
     } else if (target === 'kb') {
-      await loadKbView();
+      await loadKbView(opts);
     } else if (target === 'compute') {
       await loadComputeView({ onJumpAi: jumpToAi });
     } else if (target === 'settings') {
@@ -155,17 +156,29 @@ function scheduleLiveRefresh(force = false) {
   }
   ssePendingRefresh = false;
   clearTimeout(sseRefreshTimer);
-  sseRefreshTimer = setTimeout(() => {
+  sseRefreshTimer = setTimeout(async () => {
     if (state.activeView === 'settings') return;
     if (document.hidden || isUserEditing()) {
       ssePendingRefresh = true;
       return;
     }
     ssePendingRefresh = false;
-    if (state.activeView === 'ai') {
-      loadAiRail().catch(() => {});
-    } else {
-      activateView(state.activeView);
+    const viewEl = byId(`view-${state.activeView}`);
+    const savedScrolls = viewEl
+      ? Array.from(viewEl.querySelectorAll('.scroll')).map((node) => [node, node.scrollTop])
+      : [];
+    try {
+      if (state.activeView === 'ai') {
+        await loadAiRail();
+      } else {
+        await activateView(state.activeView);
+      }
+    } catch {
+      // keep existing DOM intact on refresh failure
+    } finally {
+      for (const [node, top] of savedScrolls) {
+        if (node && node.isConnected) node.scrollTop = top;
+      }
     }
   }, 1000);
 }
@@ -208,6 +221,11 @@ async function init() {
     btn.addEventListener('click', () => activateView(btn.dataset.view));
   });
 
+  window.addEventListener('hashchange', () => {
+    const target = resolveInitialView();
+    if (target !== state.activeView) activateView(target);
+  });
+
   byId('btn-global-refresh').addEventListener('click', () => activateView(state.activeView));
 
   document.addEventListener('focusout', () => {
@@ -227,6 +245,12 @@ async function init() {
   byId('team-switcher').addEventListener('change', async (e) => {
     const [spaceId, teamId] = String(e.target.value || '').split('::');
     if (!spaceId || !teamId) return;
+    // Immediately invalidate stale workspace state & late async responses
+    resetWorkspaceState();
+    if (sseSource) {
+      sseSource.close();
+      sseSource = null;
+    }
     try {
       await apiFetch('/api/v1/auth/switch-workspace', {
         method: 'POST',
@@ -235,6 +259,9 @@ async function init() {
       window.location.reload();
     } catch (err) {
       showToast(err.message);
+      await bootSession().catch(() => {});
+      await activateView(state.activeView).catch(() => {});
+      connectEventStream();
     }
   });
 

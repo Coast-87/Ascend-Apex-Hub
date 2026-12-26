@@ -59,7 +59,17 @@ def select_next_work_item(claim_payload: dict[str, Any]) -> dict[str, Any]:
         for o in (cmd_block.get("active_orders") or [])
         if isinstance(o, dict)
         and o.get("order_id")
-        and o.get("status") != "waiting_evidence"
+        and o.get("status") in {"queued", "acknowledged", "running"}
+        and o.get("execution_mode", "implementation") == "implementation"
+        and str(o.get("task_kind") or "").strip().lower().replace("-", "_")
+        in {
+            "redirect",
+            "run_experiment",
+            "experiment",
+            "candidate",
+            "submit_candidate",
+            "implementation",
+        }
     ]
     if active_orders:
         order = active_orders[0]
@@ -193,7 +203,20 @@ def run_one_coder_round(
                 {"agent_id": agent_id, "note": f"coder claimed {target_op}"},
             )
         except EdgeError as exc:
-            logger.warning("Order ack skipped (%s): %s", order_id, exc.code)
+            client.request_json(
+                "POST",
+                "/api/v1/workflow/release",
+                {
+                    "task_id": task_id,
+                    "agent_id": agent_id,
+                    "reason": "Order not claimable",
+                },
+            )
+            return {
+                "status": "ORDER_REJECTED",
+                "order_id": order_id,
+                "error_code": exc.code,
+            }
 
     adapter_payload = {
         "op_slug": target_op,

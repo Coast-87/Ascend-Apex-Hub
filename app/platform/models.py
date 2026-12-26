@@ -1304,3 +1304,85 @@ class CouncilRound(CouncilOwner, Base):
     result: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = created_timestamp()
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ResearchEntry(Base):
+    """Append-only, scoped research history. Never a published knowledge item."""
+
+    __tablename__ = "research_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "space_id", "scope_hash", "entry_id", name="uq_research_entry"
+        ),
+        Index("ix_research_history", "space_id", "scope_hash", "available_at"),
+    )
+
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    scope_hash: Mapped[str] = mapped_column(String(64))
+    scope_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    entry_id: Mapped[str] = mapped_column(String(200))
+    kind: Mapped[str] = mapped_column(String(24))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[UUID]
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = created_timestamp()
+    record_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSONB)
+
+
+class ProbeEvent(Base):
+    """Immutable protocol records and transitions, addressed within one space."""
+
+    __tablename__ = "probe_events"
+    __table_args__ = (
+        UniqueConstraint("space_id", "kind", "event_key", name="uq_probe_event"),
+        Index("ix_probe_events_task", "space_id", "task_id", "kind", "revision"),
+        Index("ix_probe_events_question", "space_id", "kind", "question_key"),
+    )
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    task_id: Mapped[UUID] = mapped_column()
+    actor_id: Mapped[UUID] = mapped_column()
+    revision: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(32))
+    event_key: Mapped[str] = mapped_column(String(64))
+    question_key: Mapped[str | None] = mapped_column(String(64))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class ProbeAttempt(Base):
+    """One physical attempt. Counters aggregate each row once in every applicable scope."""
+
+    __tablename__ = "probe_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "state IN ('reserved','claimed','uncertain','consumed','released')",
+            name="ck_probe_attempt_state",
+        ),
+        Index("ix_probe_attempt_budget", "space_id", "period", "state"),
+        Index(
+            "uq_probe_open",
+            "space_id",
+            "execution_key",
+            unique=True,
+            postgresql_where=text("state IN ('reserved','claimed','uncertain')"),
+        ),
+        UniqueConstraint("space_id", "receipt_key", name="uq_probe_receipt"),
+    )
+    id: Mapped[UUID] = uuid_primary_key()
+    space_id: Mapped[UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    task_id: Mapped[UUID] = mapped_column()
+    revision: Mapped[int] = mapped_column(Integer)
+    origin: Mapped[str] = mapped_column(String(12))
+    execution_key: Mapped[str] = mapped_column(String(64))
+    actor_id: Mapped[UUID] = mapped_column()
+    request_id: Mapped[str] = mapped_column(String(200))
+    account_ref: Mapped[str] = mapped_column(String(200))
+    op_slug: Mapped[str] = mapped_column(String(80))
+    period: Mapped[str] = mapped_column(String(10))
+    state: Mapped[str] = mapped_column(String(16))
+    lease_until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    receipt_key: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[datetime] = created_timestamp()

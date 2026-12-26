@@ -12,8 +12,9 @@ import {
   showToast,
   state,
   tagEl,
-} from './api.js';
-import { openOnboardModal } from './modals.js';
+} from './api.js?v=10';
+import { openOnboardModal } from './modals.js?v=10';
+import { renderGovernancePane } from './probe-policy.js?v=10';
 
 let editingProviderId = null;
 let editingProfileId = null;
@@ -304,18 +305,49 @@ async function loadLlmPane() {
   }
 }
 
+async function loadGovernancePane() {
+  const epoch = state.workspaceEpoch;
+  let statusData = null;
+  let statusError = null;
+  let detailData = null;
+  let detailError = null;
+  try {
+    statusData = await apiFetch('/api/v1/probe-governance/status');
+  } catch (err) {
+    statusError = err.message;
+  }
+  if (epoch !== state.workspaceEpoch) return;
+  if (statusData && state.isCaptain && statusData.permissions?.can_view_policy_detail) {
+    try {
+      detailData = await apiFetch('/api/v1/probe-governance/detail');
+    } catch (err) {
+      detailError = err.message;
+    }
+  }
+  if (epoch !== state.workspaceEpoch) return;
+  state.governanceCache = { status: statusData, detail: detailData };
+  renderGovernancePane(byId('governance-body'), {
+    statusData,
+    detailData,
+    statusError,
+    detailError,
+    onReload: () => loadGovernancePane(),
+  });
+}
+
 export function switchSettingsTab(tab) {
   state.settingsTab = tab;
   document.querySelectorAll('#set-seg button').forEach((b) => b.classList.toggle('active', b.dataset.set === tab));
-  ['members', 'policy', 'llm'].forEach((k) => {
-    byId(`set-pane-${k}`).hidden = k !== tab;
+  ['members', 'policy', 'llm', 'governance'].forEach((k) => {
+    const pane = byId(`set-pane-${k}`);
+    if (pane) pane.hidden = k !== tab;
   });
 }
 
 export async function loadSettingsView(opts = {}) {
   if (opts.settingsTab) switchSettingsTab(opts.settingsTab);
   syncPolicyOpSelect();
-  await Promise.all([loadMembersPane(), loadLlmPane()]);
+  await Promise.all([loadMembersPane(), loadLlmPane(), loadGovernancePane()]);
 }
 
 export function initSettings({ onOverviewDirty }) {

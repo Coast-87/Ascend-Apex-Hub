@@ -2043,8 +2043,8 @@ export function initCommanderModule(ctx) {
     titleWrap.appendChild(makeEl('span', 'cc-probe-strat-op mono', opSlug));
     titleWrap.appendChild(makeBadge(archShort, 'cobalt', true));
     titleWrap.appendChild(makeBadge('规则独立隔离', 'neutral'));
-    titleWrap.appendChild(makeBadge('X-Ray 不设门禁', 'amber'));
-    titleWrap.appendChild(makeBadge('自动总结已开启', 'emerald'));
+    titleWrap.appendChild(makeBadge('按协议验收', 'cobalt'));
+    titleWrap.appendChild(makeBadge('请使用 V3 控制台', 'neutral'));
     head.appendChild(titleWrap);
 
     const backBtn = makeEl('button', 'btn btn-ghost btn-xs', '返回全部题目');
@@ -2102,7 +2102,7 @@ export function initCommanderModule(ctx) {
     const wtCol = makeEl('div', 'cc-probe-policy-col');
     wtCol.appendChild(makeEl('div', 'cc-probe-col-title', '本题 X-Ray 权重 / Headroom 方向图'));
     if (headroom.length === 0) {
-      wtCol.appendChild(makeEl('div', 'harness-insp-empty', '暂无自动归纳的权重条目。下一条有效 X-Ray 探针回流后，探针分析师会自动更新本题权重图。'));
+      wtCol.appendChild(makeEl('div', 'harness-insp-empty', '暂无已核准的权重条目。请通过 V3 控制台查看逐问验收与研究索引，回执不会自动覆盖全局权重图。'));
     } else {
       for (const h of headroom.slice(0, 6)) {
         const row = makeEl('div', 'cc-probe-headroom-row');
@@ -3167,31 +3167,7 @@ export function initCommanderModule(ctx) {
       }
     }
     withBusyButton(submitBtn, async () => {
-      try {
-        const body = {
-          op_slug,
-          probe_kind,
-          target_signature,
-          score: scoreRaw ? Number(scoreRaw) : null,
-          est_hid: estRaw ? Number(estRaw) : null,
-          conclusion,
-          status: 'completed',
-        };
-        if (environment) body.environment = environment;
-        await apiFetch('/api/v1/probes/complete', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        });
-        if (byId('cmd-probe-rec-sig')) byId('cmd-probe-rec-sig').value = '';
-        if (byId('cmd-probe-rec-score')) byId('cmd-probe-rec-score').value = '';
-        if (byId('cmd-probe-rec-est')) byId('cmd-probe-rec-est').value = '';
-        if (byId('cmd-probe-rec-conclusion')) byId('cmd-probe-rec-conclusion').value = '';
-        if (byId('cmd-probe-rec-env')) byId('cmd-probe-rec-env').value = '';
-        showToast('探针结果已入账并自动提炼共享事实', 'success');
-        await loadCommanderTab({ refreshDossier: false });
-      } catch (err) {
-        showToast(`入账失败：${err.message}`, 'error');
-      }
+      showToast('旧版直接完成入口已退役，请前往 V3 控制台（/manage）按预约与验收协议提交。', 'warn');
     });
   });
 

@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_ATTEMPTS = 3
 CLAIM_LEASE_SECONDS = 15 * 60
-AUTO_DISPATCH_TASK_KINDS = frozenset({"REQUEST_PROBE", "COLLECT_EVIDENCE"})
+AUTO_DISPATCH_TASK_KINDS = frozenset({"COLLECT_EVIDENCE"})
 
 
 def _persist_legacy_directive(
@@ -360,9 +360,8 @@ def _build_prompt(
         if focus_op_slug
         else "当前是全局会话。可以比较十道题，但每个任务必须显式写出 op_slug。"
     )
-    system_prompt = (
-        profile.system_prompt
-        or commander.BUILTIN_PROMPT_TEMPLATES[0]["content_json"]["system_prompt"]
+    system_prompt = commander.probe_guidance.effective_prompt(
+        profile, commander.BUILTIN_PROMPT_TEMPLATES
     )
     system_prompt += (
         "\n你现在服务于总指挥对话窗口。必须严格返回 JSON 对象，不要使用 Markdown。"
@@ -370,7 +369,7 @@ def _build_prompt(
         "task_previews 每项使用 op_slug、task_kind、title、goal、hypothesis、target_path、"
         "mechanism_tags、expected_signal、abort_rule、evidence_required、target_agent_id、"
         "priority、risk。directive_previews 每项使用 kind、risk、title、body、op_slug。"
-        "仅明确标记 low 的 REQUEST_PROBE 可以自动下发，其他任务需要批准。"
+        "只读复核或未明确请求下发时，两个预览数组均留空。不可将新增测量或未知材料标为低风险。"
         "没有任务时 task_previews 返回空数组。不要编造战报中不存在的事实。"
         f"\n作用域规则：{scope_text}"
     )
@@ -692,7 +691,9 @@ def _persist_success(
         created_tasks: list[dict[str, Any]] = []
         legacy_directives: list[dict[str, Any]] = []
         legacy_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
-        for directive in normalized.get("directive_previews") or []:
+        for directive in (
+            (normalized.get("directive_previews") or []) if request_command else []
+        ):
             mirrored = _persist_legacy_directive(
                 session,
                 space_id=message.space_id,
@@ -705,7 +706,7 @@ def _persist_success(
                 legacy_by_key[
                     (mirrored["op_slug"], mirrored["title"], mirrored["directive_kind"])
                 ] = mirrored
-        for preview in normalized["task_previews"]:
+        for preview in normalized["task_previews"] if request_command else []:
             try:
                 created = cc.create_task(
                     session,

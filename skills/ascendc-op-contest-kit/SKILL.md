@@ -1,12 +1,12 @@
 ---
 name: ascendc-op-contest-kit
-description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛战队协同主战技能（v2.6.0）。融合「双轨探针隔离（probe_shell_rev 与 main 直通）+总指挥自动核销+探针去重共享+主号回滚保护」与「立尺子+0探针定盘 → 冷/热双口径X光+Headroom排序 → 业务破顶 → 70→85+ Stage 3.5 微架构七招 → 编译/ELF/单变量硬门禁 → h/v 去噪与熔断闭环」。
+description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛优化（v2.6.0 双轨隔离协同版）。负责标尺、冷暖分析、单变量实验、编译与正式候选，信息与探针问题交 ascend-apex-probe。
 version: "2.6.0"
 ---
 
 # Ascend C 算子竞赛实战工具箱（v2.6.0 · 战队协同双轨隔离版）
 
-> **硬约束**：单卡 910B 串行执行；所有结论必须由本地标尺、`msprof` 或平台日志证实；**探针号与主号严格双轨隔离**——严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；轻量探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev` 提测；主力候选过本地四门禁并满足相关性校准阈值后**直通主号**，严禁绕开 Hub 私自本地直提主账号或跨号泄露核心源码。
+> **硬约束**。单卡 910B 串行，结论引用本地标尺、`msprof` 或原始回执。**探针号与主号严格双轨隔离**：严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；纯 B 类范围探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev`（含 `.probe-shell-only`）；主力候选过本地四门禁并满足相关性阈值后直通主号；A 类诊断与信息问题须先读 `ascend-apex-probe`（`apex://skill/probe.md`）。只读研究不进入下方开发循环，不领桶、不上传材料。
 
 ## Stage 0：Hub 战队协同、总指挥指令与下游先总结再上报
 
@@ -16,13 +16,13 @@ version: "2.6.0"
 2. **遵循 `commander_block` 与 `skill_overlay`，并实时同步本地前沿**：每次 `wf_claim_task` / `wf_heartbeat` / `wf_sync_frontier` / `wf_submit_candidate` 返回的 `commander_block` 均为实时约束：
    - 硬禁令（`BAN_HYPOTHESIS` / `HARD_BAN`）与队长人工指令必须严格执行；若本地前沿已领先且 AI `REDIRECT` 带 `advisory: true`，视为参谋建议，结合本地实测择优采纳而不盲目回退已赢方向；
    - 当 `commander_block.force_handoff == true` 时，**立即停止新改动**，整理 `<=10` 行精简交接单通过 `wf_release_task` 交棒并开启新会话，防止长上下文幻觉；
-   - **本地前沿跟跑同步（Local-First）**：常规心跳调用 `wf_heartbeat(task_id, progress_note, frontier={opt_tag, active_direction, local_metrics, momentum, recent_wins, recent_dead_ends, need_help})`；每当本地验证出新局部最优（如 `opt50b`）或大改核函数时，调一次 `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, ...)` 写入非金基线工作快照 `working_rev`，自动核销滞后指令并让 Hub 总指挥看到你的真实最新代码。
+   - **本地前沿跟跑同步（Local-First）**：常规心跳调用 `wf_heartbeat(task_id, progress_note, frontier={opt_tag, active_direction, local_metrics, momentum, recent_wins, recent_dead_ends, need_help})`；仅在材料获准同步后，本地验证出新局部最优（如 `opt50b`）或大改核函数时，调一次 `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, ...)` 写入非金基线工作快照 `working_rev`，工作快照不能证明探针结论。
 3. **下游先总结再上报（严禁灌原始日志，必须走 MCP 闭环）**：
-   - 单变量改动通过门禁后必须调用 `wf_submit_candidate(...)` 交给 Hub 算力池与自动提测队列（不要仅在服务器本地跑完不入库）；若已完成某条总指挥指令，顺手传入 `fulfilled_directive_ids` 自动核销。
+   - 正式候选通过门禁且获准提交后，调用 `wf_submit_candidate(...)` 交给 Hub 流水。仅为实际完成且匹配的开发指令传入 `fulfilled_directive_ids`。候选入队不代表完成探针验收。
    - 调用任何 MCP 上报字段前，先在本地把编译 stderr、sanitizer 堆栈、`msprof` 表格提炼为 `<=120 tokens` 的高密度短报告：
    - `wf_submit_candidate(hypothesis)`：`[PMU 瓶颈证据] + [单变量改动] + [预期收益]`
    - `wf_heartbeat(progress_note)` / `wf_release_task(reason)`：`[已证结论] | [阻塞根因] | [下一步]`
-   - `wf_record_probe_result(conclusion/facts)`：`[去噪指标与节点口径] + [可复用客观事实]`
+   - 探针交接保留问题、观测 ID、命中、条件和未决项。只有获准的执行端回填本人对应记录。
 
 ---
 
@@ -106,7 +106,7 @@ version: "2.6.0"
 
 ## Stage 5：节点去噪记账、全队探针防重共享与相关性闭环
 
-1. **每次线上/探针评测后必须立刻本地入账并上报短结论**：
+1. **获准测量后本地记账**。严格区分普通候选和诊断观测，复用历史回执不重复记为新尝试。
    ```bash
    python3 scripts/score_and_ledger.py record --ledger ./ledger.json --tag <Tag> \
      --hypothesis "<Single variable>" --decision keep --from-result ./result.json --local-proxy <Proxy>
@@ -114,9 +114,8 @@ version: "2.6.0"
    ```
    - 自动计算 **`h/v = est_hid / vis_mean`** 与折算到基线节点的 **`norm_score`**，彻底过滤 CANNJudge 快/慢节点 `±3–4` 分漂移。
    - **2 轮强熔断**：连续 2 轮 `h/v` 净增 `< +0.005`（退出码 2），立即停止微调、转入 **Stage 3.5** 并等待或申请总指挥破壁诊断。
-2. **全队探针协同（双轨隔离，仅基于 `probe_shell_rev`，强防重共享）**：
-   - 打探针前先读 `commander_block.probe_isolation.probe_shell_rev` 并调 `wf_query_probes(op_slug)` 与 `wf_reserve_probe(op_slug, target_signature, probe_kind, hypothesis)`；
-   - **严禁把主力 `base_rev` / `parent_rev`、候选代码或黄金快照传给 `wf_submit_probe_only`**；仅允许白名单探针类型（`shape_bisect`、`hidden_score`、`node_noise`、`cold_scalar`）且有效新增行数不超限，Hub 派发终闸与 Edge 会拦截任何血统越界或源码高雷同（`Containment >= 0.35` 或连续同构 `>= 25` 行）的提交；
-   - 若返回 `DUPLICATE_REUSED`（`reused: true`）直接复用历史结论；若返回 `IN_FLIGHT_WAIT` 等待队友结果；仅返回 `PROCEED` 时执行新探针，严禁同一 `(op_slug, target_signature)` 重复打探针；
-   - 探针跑完立刻调 `wf_record_probe_result(...)` 沉淀永久共享事实（本地记账加 `--is-probe`）。
+2. **探针协同（双轨隔离 + 独立探针 Skill 闭环）**：
+   - 先读 `ascend-apex-probe`（`apex://skill/probe.md`）核查来源、授权与剩余预算，调用 `wf_query_probes(op_slug)` 复核历史和适用条件；信息足够时零新增，缺包时停在只读分析。
+   - **严禁把主力 `base_rev` / `parent_rev`、候选代码或黄金快照传给 `wf_submit_probe_only`**；B 类纯范围探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev`（含 `.probe-shell-only`）及白名单类型（`shape_bisect`、`hidden_score`、`node_noise`、`cold_scalar`），Hub 派发终闸与 Edge 会拦截血统越界或源码雷同（`Containment >= 0.35` 或连续同构 `>= 25` 行）；P4/P5 及基于主力版的 A 类诊断须路由至主号受控评审。
+   - 已授权流程沿用 `wf_reserve_probe` 与 `wf_record_probe_result`：在途等待（`IN_FLIGHT_WAIT`），重复仅复核（`DUPLICATE_REUSED`），预约与完成均不等于验收。
 3. **短上下文接力**：随时运行 `python3 scripts/score_and_ledger.py status --ledger ./ledger.json` 恢复最优 `h/v` 与熔断状态，配合 `wf_release_task` 精简交接单无缝换班。

@@ -1044,6 +1044,9 @@ def test_brain_tools_snapshot_slice_and_diff(tmp_path) -> None:
             return _FakeScalars(self._snaps)
 
         def scalar(self, stmt):
+            # OpState is queried separately from snapshots. This fixture has no frontier.
+            if stmt.column_descriptions[0]["entity"] is brain_tools.OpState:
+                return None
             params = stmt.compile().params
             for rev_val in params.values():
                 if isinstance(rev_val, int):

@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from material_fixtures import enroll, simulated_judge
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -35,9 +36,12 @@ from app.platform.correlation import (
 from app.platform.models import (
     ActivityEvent,
     EvalJob,
+    ExperimentRun,
+    JudgeSubmission,
     JudgeSubmitter,
     NpuNode,
     OpState,
+    ProbeFact,
     ProbeRecord,
     SkillRelease,
 )
@@ -491,6 +495,7 @@ def platform_hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         )
     monkeypatch.setenv("APEX_DATABASE_URL", api_url)
     monkeypatch.setenv("APEX_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+    monkeypatch.setenv("APEX_MATERIAL_POLICY_FILE", str(tmp_path / "policy.json"))
 
     administrator = create_engine(admin_url)
     identities: list[tuple[UUID, UUID, dict[str, str], str]] = []
@@ -500,9 +505,10 @@ def platform_hub(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
             space_id, team_id = create_private_space(
                 database, f"space-{slug}", f"team-{slug}"
             )
-            _, token = issue_token(
+            agent_id, token = issue_token(
                 database, space_id, team_id, list(SCOPES), label=f"captain-{label}"
             )
+            enroll(space_id, agent_id)
             identities.append(
                 (space_id, team_id, {"Authorization": f"Bearer {token}"}, token)
             )
@@ -606,6 +612,7 @@ def test_phase1_invite_join_quick_token_and_rls_isolation(platform_hub) -> None:
     assert me_data["user"]["username"] == member_username
     assert me_data["active_workspace"]["role"] == "contributor"
 
+    enroll(identities[0][0], me_data["user"]["user_id"])
     qt_resp = client.post(
         "/api/v1/onboarding/quick-token",
         headers={"X-Apex-Requested-With": "web"},
@@ -630,6 +637,9 @@ def test_phase1_invite_join_quick_token_and_rls_isolation(platform_hub) -> None:
     assert hijack_resp.json()["code"] == "USERNAME_TAKEN"
 
     # 5. Populate Team A resources (ops, lease, run, node, submitter, skill release)
+    unbound = client.get("/api/v1/workflow/overview", headers=alice_headers)
+    assert unbound.status_code == 403 and unbound.json()["code"] == "UNBOUND_OR_EXPIRED"
+    enroll(identities[0][0], qt_data["id"])
     ov_a = client.get("/api/v1/workflow/overview", headers=alice_headers)
     assert ov_a.status_code == 200
     assert len(ov_a.json()["ops"]) == 10
@@ -925,7 +935,9 @@ def test_phase2_concurrent_bucket_lease_no_collision_and_cas_needs_rebase(
 
 def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_bench(
     platform_hub,
+    monkeypatch,
 ) -> None:
+    simulated_judge(monkeypatch)
     client, administrator, identities = platform_hub
     space_a, _, headers_a, _ = identities[0]
 
@@ -1085,6 +1097,29 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
     )
 
     # 5. Two consecutive counterexample probe reports -> CALIBRATE_BENCH lock -> calibrate unlocks!
+    # Record an existing authorized dispatch before reconciling its local result.
+    with Session(administrator) as db, db.begin():
+        sender = JudgeSubmitter(
+            space_id=space_a, kind="main", label="simulated-previous"
+        )
+        db.add(sender)
+        db.flush()
+        run = db.get(ExperimentRun, UUID(reap_cand["run_id"]))
+        row = JudgeSubmission(
+            space_id=space_a,
+            op_slug=run.op_slug,
+            action="promote_main",
+            target_kind="main",
+            run_id=run.id,
+            snapshot_id=run.snapshot_id,
+            queue_status="queued",
+        )
+        db.add(row)
+        db.flush()
+        from app.platform import judge
+
+        prev = judge.poll_judge_submission(db, space_a, sender.id)
+        assert prev["submission_row_id"] == str(row.id)
     # First establish baseline main_best_hv=0.90 & est_hid=68.0 via report-local
     assert (
         client.post(
@@ -1093,6 +1128,7 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
             json={
                 "run_id": reap_cand["run_id"],
                 "kind": "main",
+                "submission_row_id": prev["submission_row_id"],
                 "submission_id": "baseline-main-0",
                 "status": "Pass",
                 "score": 68.0,
@@ -1257,7 +1293,102 @@ def test_phase3_npu_pool_serial_dispatch_large_shape_sufficient_and_calibrate_be
     assert cal_res["corr_rho"] == pytest.approx(0.72)
 
 
-def test_probe_reservation_matches_environment_before_limiting(platform_hub) -> None:
+def test_probe_review_is_scoped_read_only_and_opt_in(platform_hub, monkeypatch) -> None:
+    client, admin, identities = platform_hub
+    space_id, _, headers, token = identities[0]
+    slug = "demo-synthetic"
+    times = {f"case_{i}": 3.0 for i in range(1, 6)}
+    with Session(admin) as db, db.begin():
+        sub = JudgeSubmission(
+            space_id=space_id,
+            op_slug=slug,
+            submission_id="example-123",
+            queue_status="completed",
+            status="Pass",
+            action="probe",
+            target_kind="probe",
+            score=68,
+            vis_times_json=times,
+            best_times_json=dict.fromkeys(times, 2),
+        )
+        db.add(sub)
+        db.flush()
+        row = ProbeRecord(
+            space_id=space_id,
+            op_slug=slug,
+            judge_submission_id=sub.id,
+            submission_id=sub.submission_id,
+            status="completed",
+            score=68,
+            vis_times_json=times,
+            target_signature="example",
+            raw_metrics_json={"_judge_sample": True},
+        )
+        db.add(row)
+        db.flush()
+        for i in range(2):
+            db.add(
+                ProbeFact(
+                    space_id=space_id,
+                    op_slug=slug,
+                    probe_record_id=row.id,
+                    fact_text=f"observation {i}",
+                    target_signature="example",
+                )
+            )
+    url = f"/api/v1/probes?op_slug={slug}"
+    original = client.get(url, headers=headers).json()
+    assert "review" not in original
+    assert client.get(url + "&review=invalid", headers=headers).status_code == 422
+    url += "&review=log1p5_5_of_50"
+    payload = client.get(url, headers=headers).json()
+    review = payload.pop("review")
+    assert payload == original
+    touches = []
+    monkeypatch.setattr(
+        "app.mcp_remote._best_effort_touch_leases",
+        lambda *args, **kwargs: touches.append(kwargs["op_slug"]),
+    )
+
+    def query(**extra):
+        response = client.post(
+            "/api/mcp",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "wf_query_probes",
+                    "arguments": {"op_slug": slug, **extra},
+                },
+            },
+        )
+        return _extract_mcp_tool_payload(_parse_mcp_rpc_response(response))
+
+    assert query(review="log1p5_5_of_50")["review"] == review
+    assert query(review="evidence")["review"]["linked_receipt_count"] == 1
+    assert not touches
+    assert "review" not in query()
+    assert touches == [slug]
+    assert review["linked_receipt_count"] == 1
+    assert review["sources"][0]["scenario"]["hidden_mean"] == 70
+    assert len(review["sources"][0]["records"][0]["fact_ids"]) == 2
+    assert client.get(url, headers=identities[1][2]).json()["review"]["sources"] == []
+    assert (
+        client.get(url.replace(slug, "other"), headers=headers).json()["review"][
+            "sources"
+        ]
+        == []
+    )
+
+
+def test_probe_reservation_matches_environment_before_limiting(
+    platform_hub, monkeypatch
+) -> None:
     client, administrator, identities = platform_hub
     space_id, _, headers, _ = identities[0]
     target = {
@@ -1297,7 +1428,7 @@ def test_probe_reservation_matches_environment_before_limiting(platform_hub) -> 
         json={**target, "score": 50.0, "conclusion": "合成样本回报"},
     ).json()
     assert completed["probe"]["id"] == reservation_id
-    assert completed["facts"]
+    assert completed["facts"] == [] and completed["acceptance"] == "pending"
     with Session(administrator) as db, db.begin():
         old = db.get(ProbeRecord, UUID(reservation_id))
         assert old is not None
@@ -1314,17 +1445,28 @@ def test_probe_reservation_matches_environment_before_limiting(platform_hub) -> 
         ).update({ProbeRecord.status: "completed"}, synchronize_session=False)
         active = db.get(ProbeRecord, UUID(current_id))
         assert active is not None
-        active.created_at = datetime.now(UTC) - timedelta(minutes=15)
+        # Keep database/connection latency out of the exact TTL boundary.
+        boundary = datetime.now(UTC)
+        active.created_at = boundary - timedelta(minutes=15)
+        monkeypatch.setattr(probes, "_utcnow", lambda: boundary)
 
     with Session(administrator) as db:
         context = probes.get_op_probe_context(db, space_id, target["op_slug"])
         assert [item["id"] for item in context["in_flight_probes"]] == [current_id]
         assert not context["probe_facts"]
+        monkeypatch.setattr(
+            probes, "_utcnow", lambda: boundary + timedelta(microseconds=1)
+        )
+        assert not probes.get_op_probe_context(db, space_id, target["op_slug"])[
+            "in_flight_probes"
+        ]
 
 
 def test_phase4_full_closed_loop_probe_auto_promote_rollback_and_skill_canary(
     platform_hub,
+    monkeypatch,
 ) -> None:
+    simulated_judge(monkeypatch)
     client, administrator, identities = platform_hub
     space_a, _, headers_a, _ = identities[0]
 
@@ -2042,7 +2184,33 @@ def test_apex_edge_cli_and_worker_end_to_end(platform_hub, tmp_path) -> None:
             text=True,
             check=False,
         )
-        assert rc_edge.returncode == 0, rc_edge.stderr
+        assert (
+            rc_edge.returncode != 0
+            and "EXTERNAL_GATE_DISABLED" in rc_edge.stderr + rc_edge.stdout
+        )
+        # The separate local NPU channel still works without any submitter/session.
+        rc_npu = subprocess.run(
+            [
+                sys.executable,
+                edge_script,
+                "run",
+                "--role",
+                "npu",
+                "--hub-url",
+                base_url,
+                "--token",
+                raw_token,
+                "--name",
+                "edge-e2e-npu",
+                "--eval-cmd",
+                f"{sys.executable} {eval_stub}",
+                "--once",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rc_npu.returncode == 0, rc_npu.stderr
         assert "SUPER_SECRET_NEVER_SEND" not in rc_edge.stdout
         assert "SUPER_SECRET_NEVER_SEND" not in rc_edge.stderr
 
@@ -2091,9 +2259,10 @@ def test_apex_edge_cli_and_worker_end_to_end(platform_hub, tmp_path) -> None:
         thread.join(timeout=5)
 
 
-def test_review_fixes_regression(platform_hub) -> None:
+def test_review_fixes_regression(platform_hub, monkeypatch) -> None:
     """Verify Critical & High review fixes: MCP snapshot+owner_user_id, personal_only NPU,
     judge idempotency + SUBMIT_ERROR non-rollback, and contributor permission boundaries."""
+    simulated_judge(monkeypatch)
     client, _, identities = platform_hub
     _, _, cap_headers, _ = identities[0]
 
@@ -2117,12 +2286,16 @@ def test_review_fixes_regression(platform_hub) -> None:
             },
         )
         assert j.status_code == 201, j.text
+        enroll(
+            identities[0][0], client.get("/api/v1/auth/me").json()["user"]["user_id"]
+        )
         qt = client.post(
             "/api/v1/onboarding/quick-token",
             headers={"X-Apex-Requested-With": "web"},
             json={"label": f"{name}-agent", "days": 7},
         )
         assert qt.status_code == 201, qt.text
+        enroll(identities[0][0], qt.json()["id"])
         tok = qt.json()["token"]
         user_tokens.append((tok, {"Authorization": f"Bearer {tok}"}))
         client.cookies.clear()

@@ -16,14 +16,19 @@ import {
   state,
   svgEl,
   tagEl,
-} from './api.js';
-import { openDiffModal } from './modals.js';
+} from './api.js?v=10';
+import { openDiffModal } from './modals.js?v=10';
+import { renderOpResearchSummary } from './probe-review.js?v=10';
+import { queryResearchView } from './research.js?v=10';
 
 let drawerOpSlug = '';
 let drawerTab = 'buckets';
 let drawerDetail = null;
 let drawerDossier = null;
 let drawerProbes = [];
+let drawerResearch = { scopesResp: null, researchResp: null, errorMessage: null };
+let savedHomeNav = () => {};
+let savedHomeJumpAi = () => {};
 
 function isSealedOp(op) {
   if (typeof op.online_rank === 'number' && op.online_rank > 0 && op.online_rank <= 5) return true;
@@ -334,7 +339,7 @@ export async function loadHomeView({ onJumpAi }) {
   renderLeaderboard(kpi, ops);
   renderResourceRings(kpi);
 
-  const kitVer = data.contest_kit?.version || 'v2.5.1';
+  const kitVer = data.contest_kit?.version || '版本未上报';
   byId('btn-home-skill-ver').textContent = `Skill ${kitVer} · v${kpi.skill_release_seq || 0}`;
 
   renderOpsTable(ops);
@@ -552,6 +557,23 @@ function renderDrawerBody() {
   }
 
   if (drawerTab === 'probes') {
+    const resWrap = el('div', 'stack-list');
+    renderOpResearchSummary(resWrap, {
+      opSlug: drawerOpSlug,
+      scopesResp: drawerResearch.scopesResp,
+      researchResp: drawerResearch.researchResp,
+      errorMessage: drawerResearch.errorMessage,
+      onOpenEvidence: (slug) => {
+        byId('op-drawer').hidden = true;
+        savedHomeNav('kb', { stage: 'probes', opSlug: slug });
+      },
+      onCreateDraft: (slug, prompt) => {
+        byId('op-drawer').hidden = true;
+        savedHomeJumpAi(slug, prompt);
+      },
+    });
+    body.appendChild(resWrap);
+
     if (!drawerProbes.length) {
       body.appendChild(el('div', 'empty', '本题暂无探针记录'));
       return;
@@ -647,21 +669,47 @@ function renderDrawerBody() {
 }
 
 export async function openOpDrawer(opSlug) {
+  const epoch = state.workspaceEpoch;
   drawerOpSlug = opSlug;
   drawerTab = 'buckets';
   drawerDetail = null;
+  drawerResearch = { scopesResp: null, researchResp: null, errorMessage: null };
   byId('dr-title').textContent = opSlug;
   byId('op-drawer').hidden = false;
   renderDrawerBody();
 
-  const [detail, dossier, probes] = await Promise.all([
+  const [detail, dossier, probes, scopesResp] = await Promise.all([
     apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}`),
     apiGetOptional(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}/dossier`),
     apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(opSlug)}&limit=20`),
+    apiGetOptional(`/api/v1/probes/research/scopes?op_slug=${encodeURIComponent(opSlug)}`),
   ]);
+  if (epoch !== state.workspaceEpoch) return;
   drawerDetail = detail;
   drawerDossier = dossier;
   drawerProbes = Array.isArray(probes?.records) ? probes.records : Array.isArray(probes?.items) ? probes.items : [];
+  drawerResearch.scopesResp = scopesResp;
+  if (scopesResp === null) {
+    drawerResearch.errorMessage = '研究范围加载失败，未覆盖或伪装为空状态';
+  } else {
+    const firstScope = Array.isArray(scopesResp?.scopes) ? scopesResp.scopes[0]?.scope : null;
+    if (firstScope) {
+      try {
+        const rResp = await queryResearchView({
+          scope: firstScope,
+          view: 'operator_overview',
+          role: 'planning',
+          level: 2,
+          limit: 50,
+        });
+        if (epoch !== state.workspaceEpoch) return;
+        drawerResearch.researchResp = rResp;
+      } catch (err) {
+        if (epoch !== state.workspaceEpoch) return;
+        drawerResearch.errorMessage = err.message;
+      }
+    }
+  }
 
   const snaps = Array.isArray(detail.snapshots) ? detail.snapshots : [];
   const golden = snaps.find((s) => s.is_golden) || snaps[0] || null;
@@ -686,6 +734,8 @@ export async function openOpDrawer(opSlug) {
 }
 
 export function initHome({ onNavigate, onJumpAi }) {
+  savedHomeNav = typeof onNavigate === 'function' ? onNavigate : () => {};
+  savedHomeJumpAi = typeof onJumpAi === 'function' ? onJumpAi : () => {};
   document.querySelectorAll('#rank-range button').forEach((b) => {
     b.addEventListener('click', () => {
       state.rankDays = Number(b.dataset.days || 7);

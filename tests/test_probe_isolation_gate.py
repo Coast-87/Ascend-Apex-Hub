@@ -684,6 +684,9 @@ def test_l1_report_eval_job_routes_to_main_direct_never_probe(monkeypatch) -> No
         compute, "_check_relaxed_lane_eligible", lambda *a, **kw: (False, False, "")
     )
 
+    from material_fixtures import simulated_judge
+
+    simulated_judge(monkeypatch)
     res = compute.report_eval_job(
         sess,
         space_id,
@@ -929,6 +932,10 @@ def test_l3_l4_submit_probe_only_enforces_shell_lineage_kind_size_and_pairing(
     assert e_size.value.code == "PROBE_PATCH_TOO_LARGE"
 
     # L3: paired_with_baseline=True pairs with probe_shell_snap.id (NOT main_best.id!)
+    from material_fixtures import simulated_judge
+
+    simulated_judge(monkeypatch)
+    explicit_patch = "--- a/probe.h\n+++ b/probe.h\n@@ -1 +1 @@\n-0\n+1\n"
     res_ok = workflow.submit_probe_only(
         sess,
         space_id,
@@ -937,6 +944,7 @@ def test_l3_l4_submit_probe_only_enforces_shell_lineage_kind_size_and_pairing(
         agent_id="a1",
         op_slug=op,
         base_rev=1,
+        diff_patch=explicit_patch,
         probe_kind="shape_bisect",
         paired_with_baseline=True,
     )
@@ -1175,7 +1183,7 @@ def test_l5_dispatch_gate_blocks_best_snapshot_and_high_similarity_and_allows_cl
 
 
 def test_edge_probe_rejects_unverified_payload_and_missing_marker(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     reports: list[dict] = []
 
@@ -1201,6 +1209,9 @@ def test_edge_probe_rejects_unverified_payload_and_missing_marker(
             {"cookie_expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat()}
         )
     )
+
+    # Simulate active judge channel in this unit test to exercise Edge's L5 double-check
+    monkeypatch.setattr(apex_edge, "_hold_judge_channel", lambda: None)
 
     # Case 1: Missing probe_gate_verified
     apex_edge._execute_judge_job(

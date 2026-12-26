@@ -1,0 +1,2 @@
+request_id,observation_id,kind,attempts,execution
+req1,obs1,reuse,0,成功

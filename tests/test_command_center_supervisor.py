@@ -30,11 +30,11 @@ def test_supervisor_is_strictly_named_per_op() -> None:
     assert probe_agent_id("03-ctclossv2") == "probe-agent-03-ctclossv2"
 
 
-def test_supervisor_requests_probe_after_three_no_gain_rounds() -> None:
+def test_supervisor_requests_review_after_three_no_gain_rounds() -> None:
     report = build_supervisor_report(snapshot(no_gain=3))
     assert report["report_kind"] == "stagnation"
     assert report["agent_status"] == "planning"
-    assert report["follow_up"]["task_kind"] == "REQUEST_PROBE"
+    assert report["follow_up"]["task_kind"] == "COLLECT_EVIDENCE"
     assert report["follow_up"]["target_path"] == "stagnation_diag:03-ctclossv2"
     facts = {f["name"]: f["value"] for f in report["facts"]}
     assert facts["needs_deep_diagnosis"] is True

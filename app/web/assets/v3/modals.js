@@ -9,7 +9,7 @@ import {
   fmtRole,
   showToast,
   state,
-} from './api.js';
+} from './api.js?v=10';
 
 let onboardTab = 'mcp';
 let onboardToken = '';

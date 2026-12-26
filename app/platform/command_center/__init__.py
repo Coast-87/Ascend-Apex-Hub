@@ -570,6 +570,8 @@ def _load_task(
     row = session.scalar(stmt.execution_options(populate_existing=True))
     if row is None:
         raise ApiError(404, "TASK_NOT_FOUND", "任务不存在")
+    if lock and (row.result_json or {}).get("handoff") == "protocol_v2":
+        raise ApiError(409, "PROTOCOL_V2_REQUIRED", "此计划须通过版本化协议处理")
     return row
 
 
@@ -889,6 +891,18 @@ def verify_task(
     task = _load_task(session, space_id, task_id)
     if op_slug and task.op_slug != _clean(op_slug, 80):
         raise ApiError(409, "COMMAND_SCOPE_VIOLATION", "任务不属于请求的题目")
+    from app.platform.probe_protocol import legacy_mode
+
+    if (
+        passed
+        and legacy_mode(task.task_kind) == "device_measurement"
+        and (
+            task.expires_at
+            and task.expires_at <= _now()
+            or not (task.result_json or {}).get("probe_id")
+        )
+    ):
+        raise ApiError(409, "PROBE_REVIEW_REQUIRED", "探针已过期或缺少绑定的观测")
     if task.status not in {"running", "waiting_evidence"}:
         raise ApiError(
             409, "TASK_NOT_VERIFIABLE", f"任务当前状态 {task.status} 不能验收"
@@ -915,6 +929,11 @@ def verify_task(
         }
     )
     task.verification_json = data
+    if legacy_mode(task.task_kind) == "device_measurement":
+        task.result_json = {
+            **(task.result_json or {}),
+            "acceptance": "accepted" if passed else "returned",
+        }
     target = "verified" if passed else "failed"
     _transition_task(
         session,

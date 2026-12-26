@@ -14,7 +14,15 @@ from app.api.maintainer import Maintainer
 from app.auth import Principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
-from app.platform import commander, probes
+from app.platform import (
+    commander,
+    probe_governance,
+    probe_guidance,
+    probe_migration,
+    probes,
+)
+from app.platform.research import handoff, ledger
+from app.platform.research.schema import Batch, Handoff, Lookup
 
 router = APIRouter(prefix="/api/v1", tags=["commander"])
 Database = Annotated[Session, Depends(get_session)]
@@ -367,6 +375,29 @@ def commander_delete_profile(
     )
 
 
+class ProbePromptReviewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dry_run: bool = True
+    expected_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/commander/templates/probe-review")
+def commander_review_probe_prompts(
+    body: ProbePromptReviewBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        probe_guidance.review_defaults,
+        session,
+        principal.space_id,
+        commander.BUILTIN_PROMPT_TEMPLATES,
+        actor_name=_actor_name(principal),
+        dry_run=body.dry_run,
+        expected_digest=body.expected_digest,
+        commit=not body.dry_run,
+    )
+
+
 @router.get("/commander/templates")
 def commander_list_templates(
     session: Database,
@@ -618,12 +649,39 @@ def probes_list(
     principal: Reader,
     op_slug: str | None = Query(default=None),
     include_deprecated: bool = Query(default=False),
+    review: probes.ReviewMode | None = Query(default=None),
 ):
     return probes.query_probes(
         session,
         principal.space_id,
         op_slug=op_slug,
         include_deprecated=include_deprecated,
+        review=review,
+    )
+
+
+@router.post("/probes/research/query")
+def research_query(body: Lookup, session: Database, principal: Reader):
+    return ledger.query(session, principal.space_id, body)
+
+
+@router.post("/probes/research/entries")
+def research_entries(body: Batch, session: Database, principal: Contributor):
+    return _run(
+        session, ledger.ingest, session, principal, body, commit=not body.dry_run
+    )
+
+
+@router.post("/probes/research/handoff")
+def research_handoff(body: Handoff, session: Database, principal: Contributor):
+    try:
+        batch = handoff.convert(body)
+    except (TypeError, ValueError, AttributeError, KeyError) as exc:
+        raise ApiError(
+            422, "INVALID_HANDOFF", "Invalid decoded handoff tables"
+        ) from exc
+    return _run(
+        session, ledger.ingest, session, principal, batch, commit=not batch.dry_run
     )
 
 
@@ -668,6 +726,7 @@ def probes_complete(body: ProbeCompleteBody, session: Database, principal: Contr
         conclusion=body.conclusion,
         facts=body.facts,
         actor_name=_actor_name(principal),
+        reporting_agent=str(principal.agent_id),
         is_maintainer="maintainer:write" in principal.scopes,
         environment=body.environment,
         local_proxy=body.local_proxy,
@@ -724,7 +783,10 @@ def probes_update_fact(
     )
     if existing is None:
         raise ApiError(404, "PROBE_FACT_NOT_FOUND", "探针事实不存在")
-    if not is_maintainer and (existing.status == "pinned" or body.status == "pinned"):
+    if not is_maintainer and (
+        existing.status in {"verified", "pinned"}
+        or body.status in {"verified", "pinned"}
+    ):
         raise ApiError(403, "FORBIDDEN", "仅队长可置顶或修改核心置顶探针事实")
     return _run(
         session,
@@ -737,4 +799,137 @@ def probes_update_fact(
         confidence=body.confidence,
         actor_name=_actor_name(principal),
         commit=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Research Scope Discovery & Probe Governance / H12 Migration
+# ---------------------------------------------------------------------------
+
+
+class RolloutModeBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field(min_length=1, max_length=16)
+    op_slug: str | None = Field(default=None, max_length=80)
+    reason: str = Field(min_length=1, max_length=500)
+    policy_version: str = Field(default="h12-v1", max_length=64)
+    rollback_point: str | None = Field(default=None, max_length=120)
+
+
+class MigrationRunBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_slug: str | None = Field(default=None, max_length=80)
+    batch_size: int = Field(default=50, ge=1, le=500)
+    dry_run: bool = True
+    expected_digest: str | None = Field(default=None, max_length=128)
+    scope_defaults: dict[str, str] | None = None
+    batch_id: str | None = Field(default=None, max_length=64)
+
+
+class ObserveCompareBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_slug: str = Field(min_length=1, max_length=80)
+    probe_kind: str = Field(default="hidden_score", max_length=40)
+    target_signature: str = Field(min_length=1, max_length=200)
+    goal: str = Field(default="", max_length=500)
+    hypothesis: str = Field(default="", max_length=500)
+    force: bool = False
+    execution_mode: str = Field(default="review_only", max_length=40)
+    record_diff: bool = True
+
+
+@router.get("/probes/research/scopes")
+def research_scopes(
+    session: Database,
+    principal: Reader,
+    op_slug: str | None = Query(default=None),
+):
+    return probe_governance.list_research_scopes(
+        session, principal.space_id, op_slug=op_slug
+    )
+
+
+@router.get("/probe-governance/status")
+def probe_governance_status(session: Database, principal: Reader):
+    return probe_governance.governance_status(session, principal)
+
+
+@router.get("/probe-governance/detail")
+def probe_governance_detail(session: Database, principal: Maintainer):
+    return probe_governance.governance_detail(session, principal)
+
+
+@router.put("/probe-governance/mode")
+def probe_governance_set_mode(
+    body: RolloutModeBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        probe_governance.set_rollout_mode,
+        session,
+        principal,
+        mode=body.mode,
+        op_slug=body.op_slug,
+        reason=body.reason,
+        policy_version=body.policy_version,
+        rollback_point=body.rollback_point,
+        commit=True,
+    )
+
+
+@router.get("/probe-governance/migration/inventory")
+def probe_migration_inventory(
+    session: Database,
+    principal: Maintainer,
+    op_slug: str | None = Query(default=None),
+):
+    return probe_migration.inventory(session, principal, op_slug=op_slug)
+
+
+@router.post("/probe-governance/migration/run")
+def probe_migration_run(
+    body: MigrationRunBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        probe_migration.migrate_legacy,
+        session,
+        principal,
+        op_slug=body.op_slug,
+        batch_size=body.batch_size,
+        dry_run=body.dry_run,
+        expected_digest=body.expected_digest,
+        scope_defaults=body.scope_defaults,
+        batch_id=body.batch_id,
+        commit=not body.dry_run,
+    )
+
+
+@router.get("/probe-governance/migration/verify")
+def probe_migration_verify(
+    session: Database,
+    principal: Maintainer,
+    op_slug: str | None = Query(default=None),
+):
+    return probe_migration.verify_migration(session, principal, op_slug=op_slug)
+
+
+@router.post("/probe-governance/observe/compare")
+def probe_observe_compare(
+    body: ObserveCompareBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        probe_migration.observe_compare,
+        session,
+        principal,
+        op_slug=body.op_slug,
+        probe_kind=body.probe_kind,
+        target_signature=body.target_signature,
+        goal=body.goal,
+        hypothesis=body.hypothesis,
+        force=body.force,
+        execution_mode=body.execution_mode,
+        record_diff=body.record_diff,
+        commit=body.record_diff,
     )

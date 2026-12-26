@@ -19,6 +19,7 @@ from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
+from app.platform import material_policy as policy
 from app.platform.correlation import HEALTHY_RHO_THRESHOLD
 from app.platform.events import emit_activity, serialize_activity
 from app.platform.models import (
@@ -1956,7 +1957,9 @@ def sync_board_for_space(
                         )
                         .limit(1)
                     )
-                    if existing_reanchor is None:
+                    if existing_reanchor is None and policy.external(
+                        space_id, "base_reanchor", "probe", protected=("golden",)
+                    ):
                         re_run = ExperimentRun(
                             space_id=space_id,
                             op_slug=cfg.op_slug,
@@ -3905,6 +3908,16 @@ def submit_candidate(
                 "COMMAND_SCOPE_VIOLATION",
                 f"工单锁定 {linked_task.op_slug}，不能绑定到 {bucket.op_slug} 的候选",
             )
+        from app.platform.probe_protocol import legacy_mode
+
+        if legacy_mode(linked_task.task_kind) != "implementation" or (
+            linked_task.expires_at and linked_task.expires_at <= _utcnow()
+        ):
+            raise ApiError(
+                409,
+                "TASK_NOT_BINDABLE",
+                "不能将测量、复核、过期或未明确开发类型的工单绑定到候选",
+            )
         if linked_task.approval_status not in {"approved", "not_required"}:
             raise ApiError(
                 409,
@@ -4124,6 +4137,11 @@ def submit_probe_only(
     }:
         kind = "custom"
 
+    if session is None and not (diff_patch or "").strip() and not file_overrides:
+        raise ApiError(
+            422, "EMPTY_DIFF_PATCH", "必须提供显式材料，不再从空补丁生成模板"
+        )
+
     op_state = session.scalar(
         select(OpState).where(OpState.space_id == space_id, OpState.op_slug == clean_op)
     )
@@ -4142,7 +4160,6 @@ def submit_probe_only(
         )
     )
     iso_cfg = get_probe_isolation_cfg(op_cfg_for_probe, session=session)
-
     effective_parent_rev = int(parent_rev) if parent_rev is not None else int(base_rev)
     if iso_cfg.is_strict:
         if iso_cfg.probe_shell_rev is None:
@@ -4225,16 +4242,18 @@ def submit_probe_only(
                     f"探针有效新增代码 {added_lines} 行超过上限 {iso_cfg.max_probe_added_lines} 行，"
                     "已拒绝入队以防夹带主力核心实现。",
                 )
-    elif kind == "shape_bisect":
-        effective_patch = _build_shape_bisect_xray_patch(
-            clean_op, effective_parent_rev, sig, xray_spec=xray_spec
+        policy.require_external(
+            space_id,
+            "probe_pair" if paired_with_baseline else "probe_only",
+            "probe",
+            protected=(
+                "parent_rev",
+                "file_overrides" if file_overrides else "diff_patch",
+            ),
         )
-        xray_injected = True
     else:
         raise ApiError(
-            422,
-            "EMPTY_DIFF_PATCH",
-            "非 shape_bisect 类型的轻量探针必须提供有效 diff_patch 或 file_overrides",
+            422, "EMPTY_DIFF_PATCH", "必须提供显式材料，不再从空补丁生成模板"
         )
 
     reserve_res = probes_svc.reserve_probe(

@@ -2,7 +2,7 @@
 
 Authenticates every request via `Authorization: Bearer apx_...`, enforces PostgreSQL
 RLS (`apex.space_id` / `apex.team_id`), and exposes 8 coarse-grained workflow tools
-plus 2 read-only skill resources.
+plus 4 read-only skill resources.
 """
 
 from __future__ import annotations
@@ -29,10 +29,16 @@ from app.auth import Principal, token_digest
 from app.errors import ApiError
 from app.models import AgentCredential
 from app.platform import commander, probes, workflow
+from app.platform.probe_plans import Ledger
+from app.platform.probe_protocol import Preview, Save
+from app.platform.probe_protocol import Request as ProbeRequest
+from app.platform.research import ledger
+from app.platform.research.schema import Lookup
 from app.platform.skill_engine import (
     get_active_overlay,
     read_contest_kit_markdown,
     read_core_skill,
+    read_probe_markdown,
 )
 from app.publisher.models import ReleaseHead
 from app.publisher.schemas import SearchContext, SearchRequest
@@ -195,6 +201,12 @@ def _scoped_session(
     if ctx is None:
         raise ToolError("UNAUTHENTICATED: missing MCP request authentication context")
     engine, principal = ctx
+    from app.platform.material_policy import authorize
+
+    try:
+        authorize(principal, "mcp", channel="mcp")
+    except ApiError as exc:
+        raise ToolError(exc.code) from None
     if required_scope and required_scope not in principal.scopes:
         raise ToolError(f"FORBIDDEN: missing required scope '{required_scope}'")
     with Session(engine, expire_on_commit=False) as session:
@@ -337,6 +349,17 @@ class AuthenticatedMcpApp:
             )
             return
 
+        from app.auth import credential_guard
+        from app.platform.material_policy import response_guard
+
+        try:
+            guard = response_guard(principal, "mcp", "mcp")
+            scope.setdefault("state", {})["material_guard"] = credential_guard(
+                engine, principal, digest, guard
+            )
+        except ApiError as exc:
+            await _send_json_error(send, 403, exc.code, "Material access denied")
+            return
         # Best-effort connection telemetry touch (never blocks MCP call)
         try:
             fwd = _extract_header(scope, b"x-forwarded-for").split(",")[0].strip()
@@ -581,6 +604,12 @@ def wf_claim_task(
     If FORCE_HANDOFF is active for your current lease, pass handoff_ack (>=10 chars) summarizing reset/handoff.
     """
     with _scoped_session("proposals:write") as (session, principal):
+        from app.platform.material_policy import authorize
+
+        try:
+            authorize(principal, "workflow_claim_task", channel="mcp")
+        except ApiError as exc:
+            raise ToolError(exc.code) from None
         res = _call_workflow(
             workflow.claim_task,
             session,
@@ -912,7 +941,7 @@ def wf_submit_probe_only(
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Submit a lightweight probe/X-Ray patch strictly rooted on `probe_shell_rev` (skipping NPU rmit_bench). Under strict probe isolation, mainline `base_rev`/`parent_rev`, `ab_verify`, and patches exceeding `max_probe_added_lines` are rejected; pass `probe_shell_rev` from `commander_block.probe_isolation`. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
+    """Submit explicit authorized probe materials strictly rooted on `probe_shell_rev` (skipping NPU rmit_bench). Under strict probe isolation, mainline `base_rev`/`parent_rev`, `ab_verify`, empty templates, and patches exceeding `max_probe_added_lines` are rejected; pass `probe_shell_rev` from `commander_block.probe_isolation`. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
@@ -1025,14 +1054,43 @@ def wf_release_task(task_id: str, reason: str = "") -> dict[str, Any]:
 
 
 @mcp_server.tool()
-def wf_query_probes(op_slug: str | None = None) -> dict[str, Any]:
-    """Query team-wide shared probe facts, recent probe records, and in-flight probes to avoid redundant probing."""
+def wf_query_probes(
+    op_slug: str | None = None,
+    review: probes.ReviewMode | None = None,
+    research: Lookup | None = None,
+    protocol_task_id: str | None = None,
+) -> dict[str, Any]:
+    """Query shared probe facts and recent records. Optional review='evidence' groups by linked receipt, not fact count.
+    'log1p5_5_of_50' also models 5/50 equal-weight points under a historical log rule, not live scoring or hit evidence.
+    Alternatively supply research with a scope to read the evidence index or frozen calculations without renewing leases.
+    """
     with _scoped_session("knowledge:read") as (session, principal):
-        if op_slug:
+        if protocol_task_id is not None:
+            if review or research or op_slug:
+                raise ToolError("INVALID_REQUEST: use exactly one scoped query")
+            history = _call_workflow(
+                Ledger(
+                    session,
+                    principal,
+                    _parse_uuid(protocol_task_id, "protocol_task_id"),
+                ).history
+            )
+            return _normalize_wf_response(history)
+        if research is not None:
+            if review or (op_slug and research.scope.op_slug != op_slug):
+                raise ToolError("INVALID_REQUEST: conflicting review mode or scope")
+            return _normalize_wf_response(
+                _call_workflow(ledger.query, session, principal.space_id, research)
+            )
+        if op_slug and review is None:
             _best_effort_touch_leases(session, principal, op_slug=op_slug)
         return _normalize_wf_response(
             _call_workflow(
-                probes.query_probes, session, principal.space_id, op_slug=op_slug
+                probes.query_probes,
+                session,
+                principal.space_id,
+                op_slug=op_slug,
+                review=review,
             )
         )
 
@@ -1048,11 +1106,42 @@ def wf_reserve_probe(
     mechanism_tags: list[str] | None = None,
     override_ban: bool = False,
     environment: dict[str, Any] | None = None,
+    protocol: Preview | Save | ProbeRequest | None = None,
 ) -> dict[str, Any]:
     """Reserve a probe before submitting; enforces BAN_HYPOTHESIS gates, reuses completed facts (DUPLICATE_REUSED), or merges in-flight probes (IN_FLIGHT_WAIT)."""
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     with _scoped_session("proposals:write") as (session, principal):
+        if protocol is not None:
+            if any(
+                (
+                    directive_id,
+                    force,
+                    override_ban,
+                    environment,
+                    mechanism_tags,
+                    hypothesis,
+                )
+            ):
+                raise ToolError(
+                    "INVALID_REQUEST: do not mix legacy execution flags and protocol"
+                )
+            service = Ledger(session, principal, protocol.task_id)
+            if isinstance(protocol, ProbeRequest):
+                row = service.find("save", protocol.task_id, protocol.revision)
+                if not row:
+                    raise ToolError("PLAN_NOT_FOUND")
+                service.authorize_reader(row)
+                brief = Save.model_validate(row.payload["document"]).brief
+            else:
+                brief = protocol.brief
+            if (
+                brief.scope.op_slug != op_slug
+                or brief.target_signature != target_signature
+                or (probe_kind and probe_kind != brief.probe_kind)
+            ):
+                raise ToolError("INVALID_REQUEST: task scope mismatch")
+            return _normalize_wf_response(_call_workflow(service.apply, protocol))
         _best_effort_touch_leases(session, principal, op_slug=op_slug)
         res = _call_workflow(
             probes.reserve_probe,
@@ -1096,7 +1185,7 @@ def wf_record_probe_result(
     baseline_hv: float | None = None,
     node_id: str | None = None,
 ) -> dict[str, Any]:
-    """Record a completed probe as a distilled, noise-checked factual conclusion (<=120 tok), backfill anchors/paired baseline deltas, and verify linked work-order directive_id."""
+    """Report evidence for your reservation. Review is separate and unbound history requires a maintainer."""
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     clean_conclusion = _compact_report_text(conclusion, max_chars=500)
@@ -1118,6 +1207,7 @@ def wf_record_probe_result(
             conclusion=clean_conclusion,
             facts=facts,
             actor_name=_actor_label(principal),
+            reporting_agent=str(principal.agent_id),
             is_maintainer="maintainer:write" in principal.scopes,
             directive_id=did,
             environment=environment,
@@ -1232,12 +1322,19 @@ def resource_core_skill() -> str:
 
 @mcp_server.resource("apex://skill/contest-kit.md")
 def resource_contest_kit_skill() -> str:
-    """Primary team-collaborative Ascend C 910B contest skill kit (ascendc-op-contest-kit v2.5.0)."""
+    """Primary team-collaborative Ascend C 910B contest skill kit (ascendc-op-contest-kit)."""
     markdown, version = read_contest_kit_markdown()
     header = (
         f"<!-- apex-contest-kit name=ascendc-op-contest-kit version={version} -->\n"
     )
     return header + markdown
+
+
+@mcp_server.resource("apex://skill/probe.md")
+def resource_probe_skill() -> str:
+    """Read the probe evidence guide. This resource grants no execution privileges."""
+    markdown, version = read_probe_markdown()
+    return f"<!-- apex-probe version={version} -->\n" + markdown
 
 
 @mcp_server.resource("apex://skill/overlay.md")
@@ -1265,6 +1362,7 @@ __all__ = [
     "mcp_server",
     "resource_contest_kit_skill",
     "resource_core_skill",
+    "resource_probe_skill",
     "resource_overlay_skill",
     "wf_ack_order",
     "wf_claim_task",

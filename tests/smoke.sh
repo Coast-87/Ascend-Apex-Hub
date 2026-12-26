@@ -18,7 +18,7 @@ cleanup() {
         compose logs --no-color || true
     fi
     compose down --volumes
-    rm -f -- "$backup_dir/hub.dump"
+    rm -f -- "$backup_dir/hub.dump" "$backup_dir/hub.dump.snapshots.tar.gz"
     rmdir -- "$backup_dir"
 }
 trap cleanup EXIT

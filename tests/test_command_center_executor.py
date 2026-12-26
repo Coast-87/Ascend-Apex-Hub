@@ -45,15 +45,15 @@ def test_global_dialogue_requires_explicit_op_slug() -> None:
     assert result["rejected_items"][0]["reason"] == "INVALID_TASK_SCOPE"
 
 
-def test_low_risk_formal_command_is_queued_without_confirmation() -> None:
+def test_low_risk_evidence_review_queues_without_measurement() -> None:
     result = normalize_dialogue_output(
         {
             "answer": "已准备下发",
             "task_previews": [
                 {
                     "op_slug": "03-ctclossv2",
-                    "task_kind": "REQUEST_PROBE",
-                    "title": "做单变量 A/B",
+                    "task_kind": "COLLECT_EVIDENCE",
+                    "title": "复核已有测量",
                     "risk": "low",
                     "priority": "120",
                 }
@@ -464,7 +464,9 @@ def test_global_thread_single_message_focus_is_kept_through_dispatch(
         response = session.get_one(CommandCenterMessage, message_id).response_json
         assert response["scope_policy"] == "STRICT_OP"
         assert [item["op_slug"] for item in response["created_tasks"]] == ["focus"]
-        assert response["created_tasks"][0]["status"] == "queued"
+        assert response["created_tasks"][0]["status"] == "proposed"
         assert response["created_tasks"][0]["result"]["legacy_directive_id"]
-        assert [item["status"] for item in response["legacy_directives"]] == ["active"]
+        assert [item["status"] for item in response["legacy_directives"]] == [
+            "pending_approval"
+        ]
         assert response["rejected_items"][0]["reason"] == "COMMAND_SCOPE_VIOLATION"

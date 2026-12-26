@@ -3,6 +3,7 @@
 export const state = {
   me: null,
   activeWorkspace: null,
+  workspaceEpoch: 0,
   isCaptain: false,
   activeView: 'home',
   overview: null,
@@ -20,12 +21,53 @@ export const state = {
   kbQuery: '',
   kbProbeOp: '',
   kbSelectedKey: null,
-  kbCache: { curation: [], skills: null, entries: [], probes: null },
-  computeCache: { nodes: null, judge: null, runs: [] },
+  kbCache: { curation: [], skills: null, entries: [], probes: null, probesError: null },
+  researchCache: {
+    scopes: [],
+    scopeIdx: 0,
+    view: 'operator_overview',
+    role: 'planning',
+    entryId: null,
+    offset: 0,
+    limit: 20,
+    data: null,
+    error: null,
+  },
+  probeOverview: null,
+  governanceCache: { status: null, detail: null },
+  computeCache: { nodes: null, judge: null, runs: [], runsError: null },
   settingsTab: 'members',
   llmSubTab: 'providers',
   confirmHandler: null,
 };
+
+export function resetWorkspaceState() {
+  state.workspaceEpoch += 1;
+  state.overview = null;
+  state.ops = [];
+  state.aiOpSlug = '';
+  state.aiThreadId = null;
+  state.councilData = null;
+  state.councilThreadId = null;
+  state.kbProbeOp = '';
+  state.kbSelectedKey = null;
+  state.kbCache = { curation: [], skills: null, entries: [], probes: null, probesError: null };
+  state.researchCache = {
+    scopes: [],
+    scopeIdx: 0,
+    view: 'operator_overview',
+    role: 'planning',
+    entryId: null,
+    offset: 0,
+    limit: 20,
+    data: null,
+    error: null,
+  };
+  state.probeOverview = null;
+  state.governanceCache = { status: null, detail: null };
+  state.computeCache = { nodes: null, judge: null, runs: [], runsError: null };
+  return state.workspaceEpoch;
+}
 
 export const byId = (id) => document.getElementById(id);
 

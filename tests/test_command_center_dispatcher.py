@@ -24,7 +24,8 @@ from app.platform.models import CommandCenterTask, ProbeRecord
 def test_classifies_probe_task_labels() -> None:
     assert classify_task_kind("REQUEST_PROBE") == "probe"
     assert classify_task_kind("hidden_score", "精准探针") == "probe"
-    assert classify_task_kind("work", "探针二分") == "probe"
+    assert classify_task_kind("work", "探针二分") == "manual"
+    assert classify_task_kind("custom") == "probe"
 
 
 def test_classifies_experiment_and_manual_tasks() -> None:

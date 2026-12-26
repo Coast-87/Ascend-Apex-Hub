@@ -1971,3 +1971,55 @@ html[data-theme="dark"] aside.sidebar {
     border-radius: 26px;
   }
 }
+
+/* H11: Probe governance, research toolbar, long-text wrapping, focus rings & modal scroll */
+.probe-banner {
+  margin-bottom: 10px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.research-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.soft-box,
+.rail-list-item,
+.kb-detail,
+.drawer-body,
+.modal-body {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.modal-body {
+  max-height: min(68dvh, 560px);
+  overflow-y: auto;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .npu-rack {
+    grid-template-columns: 1fr;
+  }
+  .toolbar-group,
+  .sub-toolbar,
+  .welcome-row {
+    flex-wrap: wrap;
+  }
+  .drawer {
+    width: 100%;
+    max-width: 100vw;
+  }
+}

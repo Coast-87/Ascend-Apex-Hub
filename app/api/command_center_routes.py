@@ -27,6 +27,9 @@ from app.api.commander_routes import ProbeCompleteBody
 from app.auth import Principal, bearer, get_principal, require_scope
 from app.db import get_session
 from app.errors import ApiError
+from app.platform import probe_adapter
+from app.platform.probe_plans import Ledger
+from app.platform.probe_protocol import Envelope, Preview
 
 router = APIRouter(prefix="/api/v1/command-center", tags=["command-center"])
 Database = Annotated[Session, Depends(get_session)]
@@ -254,6 +257,19 @@ def command_center_ack_task(
 ):
     if body.agent_id and body.agent_id != str(principal.agent_id):
         raise ApiError(403, "TASK_AGENT_MISMATCH", "领取任务必须使用当前身份")
+    from app.platform.probe_protocol import legacy_mode
+
+    row = _call("get_task", session, principal.space_id, task_id)
+    if legacy_mode(row["task_kind"]) in {
+        "device_measurement",
+        "review_only",
+        "historical_import",
+        "local_analysis",
+        "plan_only",
+    }:
+        raise ApiError(
+            409, "SPECIALIZED_ROUTE_REQUIRED", "请使用对应的复核或探针领取入口"
+        )
     result = _call(
         "ack_task",
         session,
@@ -319,6 +335,7 @@ def command_center_report_probe(
         probe_id=probe_id,
         op_slug=task["op_slug"],
         actor_name=str(principal.agent_id),
+        reporting_agent=str(principal.agent_id),
         **body.model_dump(exclude={"probe_id", "op_slug"}),
     )
     session.commit()
@@ -510,6 +527,9 @@ async def command_center_events(
         return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
     def read_feed() -> list[dict[str, Any]]:
+        from app.platform.material_policy import authorize
+
+        authorize(principal, "command_center_events")
         with Session(engine) as session:
             session.execute(
                 text(
@@ -549,3 +569,69 @@ async def command_center_events(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.get("/probe-overview")
+def command_center_probe_overview(
+    session: Database,
+    principal: Reader,
+    op_slug: str | None = Query(default=None),
+):
+    from app.platform import probe_governance
+
+    return probe_governance.probe_overview(session, principal, op_slug=op_slug)
+
+
+@router.post("/probe-protocol")
+def probe_protocol(body: Envelope, session: Database, principal: Contributor):
+    ledger = Ledger(session, principal, body.task_id)
+    result = ledger.apply(body)
+    if not isinstance(body, Preview):
+        session.commit()
+    return result
+
+
+@router.get("/probe-protocol/{task_id}")
+def probe_history(task_id: UUID, session: Database, principal: Reader):
+    return Ledger(session, principal, task_id).history()
+
+
+class UnsentProof(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    evidence_ref: str = Field(min_length=1, max_length=200, pattern=r"^[\w./:-]+$")
+
+
+@router.post("/probe-protocol/reconcile/{submission_id}/unsent")
+def reconcile_no_send(
+    submission_id: UUID, body: UnsentProof, session: Database, principal: Maintainer
+):
+    from app.platform.probe_budget import release_unsent
+
+    result = release_unsent(session, principal, submission_id, body.evidence_ref)
+    session.commit()
+    return result
+
+
+@router.post("/probe-protocol/offers")
+def protocol_offers(
+    body: probe_adapter.Adapter, session: Database, principal: Contributor
+):
+    return probe_adapter.negotiate(session, principal, body)
+
+
+@router.post("/probe-protocol/pickup")
+def protocol_pickup(
+    body: probe_adapter.Pickup, session: Database, principal: Contributor
+):
+    work = probe_adapter.negotiate(session, principal, body)
+    session.commit()
+    return work
+
+
+@router.post("/probe-protocol/report")
+def protocol_report(
+    body: probe_adapter.Report, session: Database, principal: Contributor
+):
+    result = probe_adapter.report(session, principal, body)
+    session.commit()
+    return result

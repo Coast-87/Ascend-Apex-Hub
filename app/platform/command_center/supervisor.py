@@ -228,19 +228,19 @@ def build_supervisor_report(snapshot: dict[str, Any]) -> dict[str, Any]:
         }
     elif no_gain >= 3:
         summary = (
-            f"{op_slug} 连续 {no_gain} 轮无收益，已标记深度诊断并派发结构化停滞探针"
+            f"{op_slug} 连续 {no_gain} 轮无收益，已标记深度诊断，先复核同题历史与反例"
         )
         report_kind = "stagnation"
         agent_status = "planning"
         priority = 90
         facts.append({"name": "needs_deep_diagnosis", "value": True})
         follow_up = {
-            "task_kind": "REQUEST_PROBE",
-            "title": "发射单题停滞诊断探针",
+            "task_kind": "COLLECT_EVIDENCE",
+            "title": "复核单题停滞的证据缺口",
             "target_path": f"stagnation_diag:{op_slug}",
-            "goal": "只针对当前题目验证下一条最可能的瓶颈假设，避免重复已证伪路径",
-            "expected_signal": "返回可复用的探针事实或明确排除当前假设",
-            "abort_rule": "探针签名已存在或无法满足当前题目硬约束时停止",
+            "goal": "按 ascend-apex-probe 先复核本题已有证据，列出可区分的解释。停滞不授予外发权限",
+            "expected_signal": "返回来源、适用范围与反例，可保留未知或零新增",
+            "abort_rule": "已有充分证据、无法区分或缺授权时停止，不追加测量",
         }
     elif tasks:
         executing = [

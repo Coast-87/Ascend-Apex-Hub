@@ -1,0 +1,18 @@
+{
+  "protocol_version": "1",
+  "skill_version": "1.0.0",
+  "producer": "ascend-apex-probe",
+  "platform": "example",
+  "competition_id": "synthetic",
+  "problem_id": "1",
+  "operator": "demo",
+  "op_slug": "demo",
+  "batch_id": "sample-a",
+  "question_id": "Q1",
+  "goal": "P1 核对本地面板 rank",
+  "available_at": "2025-01-02T00:00:00Z",
+  "source_map": {"s1":"synthetic-panel-a"},
+  "unmeasured": ["dtype"],
+  "attempts": 0,
+  "acceptance": "pending"
+}

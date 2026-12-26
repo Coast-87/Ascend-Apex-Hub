@@ -580,7 +580,7 @@ def test_build_diff_from_file_overrides_real_tarball_and_security(
         assert exc_info.value.code == "INVALID_FILE_OVERRIDE_PATH"
 
 
-def test_mcp_post_sse_keepalive_and_proxy_timeouts(monkeypatch) -> None:
+def test_mcp_post_sse_keepalive_and_proxy_timeouts(monkeypatch, tmp_path) -> None:
     sent_messages: list[dict] = []
 
     async def fake_inner(scope, receive, send):
@@ -617,6 +617,11 @@ def test_mcp_post_sse_keepalive_and_proxy_timeouts(monkeypatch) -> None:
         owner_user_id=uuid4(),
         label="tester",
     )
+
+    from material_fixtures import enroll
+
+    monkeypatch.setenv("APEX_MATERIAL_POLICY_FILE", str(tmp_path / "policy.json"))
+    enroll(fake_cred.space_id, fake_cred.id)
 
     class FakeAuthSession:
         def __enter__(self):

@@ -12,7 +12,7 @@
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
-  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=9">
+  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=10">
   <script type="module" src="/manage/assets/v3/main.js?v=10"></script>
 </head>
 <body>
@@ -204,7 +204,7 @@
                 <div class="quick-prompts" id="ai-quick-prompts">
                   <button class="chip-btn" type="button" data-q="全局 10 题现在 ROI 最高的是哪两道？NPU 和提测队列有没有堵住？">全局 ROI 排兵</button>
                   <button class="chip-btn" type="button" data-q="请查当前题目的源码、探针与最近失败实验，给出一条可执行的单变量实验工单。">查源码出工单</button>
-                  <button class="chip-btn" type="button" data-q="结合踩坑墓地与近期连败情况，评估是否需要切换优化方向或派发探针。">评估换方向</button>
+                  <button class="chip-btn" type="button" data-q="结合踩坑墓地与近期连败情况，按 ascend-apex-probe 复核历史证据和缺口，只读分析，不派发。">评估换方向</button>
                 </div>
                 <div class="composer">
                   <textarea id="ai-input" rows="1" maxlength="4000" placeholder="输入作战目标或指令，Enter 发送，Shift+Enter 换行..."></textarea>
@@ -257,12 +257,22 @@
 
               <div class="scroll" id="rail-pane-probes" hidden>
                 <div class="rail-subhead">
-                  <span id="rail-probe-meta">按题隔离</span>
+                  <span id="rail-probe-meta">按题隔离 · 协议与回填分离</span>
                   <div class="toolbar-group">
+                    <button class="btn-link" type="button" id="btn-toggle-handoff-form">+ 导入交接</button>
                     <button class="btn-link" type="button" id="btn-toggle-fact-form" hidden>+ 事实</button>
-                    <button class="btn-link" type="button" id="btn-toggle-probe-form">+ 补录</button>
+                    <button class="btn-link" type="button" id="btn-toggle-probe-form">+ 回填</button>
                   </div>
                 </div>
+                <div class="soft-box probe-banner" id="probe-reserve-banner" hidden></div>
+                <form class="inline-form" id="probe-handoff-form" hidden>
+                  <textarea class="inp mono" id="probe-handoff-json" rows="4" placeholder="粘贴 A13 交接 JSON（包含题目范围、摘要、可用时间与数据表）"></textarea>
+                  <div class="form-end">
+                    <button class="btn-soft" type="button" id="btn-cancel-handoff-form">取消</button>
+                    <button class="btn-soft" type="button" id="btn-handoff-dryrun">预演 (dry_run)</button>
+                    <button class="btn-primary" type="submit">确认导入</button>
+                  </div>
+                </form>
                 <form class="inline-form" id="probe-fact-form" hidden>
                   <select class="inp mono" id="fact-rec-op" aria-label="事实算子"></select>
                   <div class="two-col">
@@ -306,12 +316,13 @@
                     <input class="inp mono" id="probe-rec-wbi" type="number" step="0.001" placeholder="大桶带宽比(可选)">
                   </div>
                   <input class="inp mono" id="probe-rec-node" type="text" maxlength="80" placeholder="配对节点标识 node_id(可选，如 fast_node_1)">
-                  <input class="inp" id="probe-rec-conclusion" type="text" placeholder="核心结论（自动提炼为共享事实）">
+                  <input class="inp" id="probe-rec-conclusion" type="text" placeholder="记录结论、来源与未知项，入账不等于验收">
                   <div class="form-end">
                     <button class="btn-soft" type="button" id="btn-cancel-probe-form">取消</button>
                     <button class="btn-primary" type="submit">写入账本</button>
                   </div>
                 </form>
+                <div id="rail-probe-protocol-box" class="stack-list"></div>
                 <div id="rail-probes-list"></div>
               </div>
 
@@ -360,6 +371,7 @@
               <button class="btn-primary" type="submit">提交并自动入库</button>
             </div>
           </form>
+          <div class="research-toolbar" id="kb-research-toolbar" hidden></div>
           <div class="kb-grid">
             <div class="card">
               <div class="scroll" id="kb-list"></div>
@@ -394,6 +406,14 @@
                 </div>
                 <div class="judge-box" id="compute-judge-box"></div>
               </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head bordered">
+                <h2>探针预算与通道核算（服务端）</h2>
+                <span class="tag c-muted">分单位独立统计</span>
+              </div>
+              <div class="pane-body" id="compute-budget-ledger"></div>
             </div>
 
             <div class="card runs-card">
@@ -442,6 +462,7 @@
               <button type="button" class="active" data-set="members">成员与邀请</button>
               <button type="button" data-set="policy">冲榜策略</button>
               <button type="button" data-set="llm">AI 模型与模板</button>
+              <button type="button" data-set="governance">探针与迁移</button>
             </div>
             <button class="btn-primary" type="button" id="btn-set-onboard">一键接入向导</button>
           </div>
@@ -580,6 +601,14 @@
                 <div class="stack-list" id="templates-list"></div>
               </div>
             </div>
+          </div>
+
+          <div class="card flex-card" id="set-pane-governance" hidden>
+            <div class="card-head bordered">
+              <h2>协议模式、材料策略与历史迁移</h2>
+              <span class="tag c-blue">服务端鉴权 · 外发关闭</span>
+            </div>
+            <div class="scroll pane-body stack-list" id="governance-body"></div>
           </div>
         </div>
 
