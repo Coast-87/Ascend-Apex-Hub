@@ -34,6 +34,7 @@ from app.platform.models import (
     OpSnapshot,
     OpState,
 )
+from app.platform.probe_budget import daily_used_on
 from app.platform.ranking import DEFAULT_CONTEST_OPS, compute_op_roi
 
 COOLDOWN_SECONDS = 180
@@ -341,6 +342,13 @@ def _effective_cooldown_seconds(submitter: JudgeSubmitter) -> int:
     return COOLDOWN_SECONDS
 
 
+def _touch_submitter(submitter: JudgeSubmitter, now: datetime) -> None:
+    # Roll the counter before replacing the UTC date stamp. A heartbeat at
+    # midnight must not carry yesterday's usage into every subsequent poll.
+    submitter.daily_used = daily_used_on(submitter, now)
+    submitter.last_heartbeat = now
+
+
 def _cooldown_remaining(submitter: JudgeSubmitter, now: datetime) -> int:
     if submitter.last_submit_at is None:
         return 0
@@ -357,14 +365,15 @@ def select_best_probe_submitter(
     """Select the healthiest online probe submitter using least-cooldown / fewest-inflight balancing (C2)."""
     cur = now or _utcnow()
     submitters = list(
-        session.scalars(
+        node
+        for node in session.scalars(
             select(JudgeSubmitter).where(
                 JudgeSubmitter.space_id == space_id,
                 JudgeSubmitter.kind == "probe",
                 JudgeSubmitter.status.in_(("online", "cooldown")),
-                JudgeSubmitter.daily_used < JudgeSubmitter.daily_limit,
             )
         ).all()
+        if daily_used_on(node, cur) < node.daily_limit
     )
     if not submitters:
         return None
@@ -384,7 +393,7 @@ def select_best_probe_submitter(
         key=lambda s: (
             dispatched_counts.get(s.id, 0),
             _cooldown_remaining(s, cur),
-            int(s.daily_used or 0),
+            daily_used_on(s, cur),
         )
     )
     best = submitters[0]
@@ -393,7 +402,7 @@ def select_best_probe_submitter(
         "label": best.label,
         "cooldown_remaining_sec": _cooldown_remaining(best, cur),
         "in_flight": dispatched_counts.get(best.id, 0),
-        "daily_remaining": max(0, int(best.daily_limit) - int(best.daily_used)),
+        "daily_remaining": max(0, int(best.daily_limit) - daily_used_on(best, cur)),
     }
 
 
@@ -571,7 +580,7 @@ def _serialize_submitter(submitter: JudgeSubmitter, now: datetime) -> dict[str, 
         "cookie_expiring_soon": _is_cookie_expiring_soon(
             submitter.cookie_expires_at, now
         ),
-        "daily_used": submitter.daily_used,
+        "daily_used": daily_used_on(submitter, now),
         "daily_limit": submitter.daily_limit,
         "last_submit_at": submitter.last_submit_at.isoformat()
         if submitter.last_submit_at
@@ -638,10 +647,12 @@ def register_submitter(
 
     now = _utcnow()
     submitter = session.scalar(
-        select(JudgeSubmitter).where(
+        select(JudgeSubmitter)
+        .where(
             JudgeSubmitter.space_id == space_id,
             JudgeSubmitter.label == clean_label,
         )
+        .with_for_update()
     )
     if submitter is None:
         submitter = JudgeSubmitter(
@@ -707,10 +718,12 @@ def heartbeat_submitter(
 ) -> dict[str, Any]:
     """Update submitter heartbeat/quota metadata and emit a warning if cookie expires within 48h."""
     submitter = session.scalar(
-        select(JudgeSubmitter).where(
+        select(JudgeSubmitter)
+        .where(
             JudgeSubmitter.space_id == space_id,
             JudgeSubmitter.id == submitter_id,
         )
+        .with_for_update()
     )
     if submitter is None:
         raise ApiError(
@@ -720,7 +733,7 @@ def heartbeat_submitter(
         )
 
     now = _utcnow()
-    submitter.last_heartbeat = now
+    _touch_submitter(submitter, now)
     if cookie_expires_at is not None:
         submitter.cookie_expires_at = cookie_expires_at
     if daily_used is not None:
@@ -826,7 +839,20 @@ def evaluate_auto_promote_main(
     )
     if op_cfg is None or op_state is None:
         return (False, ["op_not_found"])
+    return _promotion_check(session, space_id, run, op_cfg, op_state, now=_utcnow())
 
+
+def _promotion_check(
+    session: Session,
+    space_id: UUID,
+    run: ExperimentRun,
+    op_cfg: OpConfig,
+    op_state: OpState,
+    *,
+    now: datetime,
+    sender: JudgeSubmitter | None = None,
+) -> tuple[bool, list[str]]:
+    """Use the same live conditions at admission, pickup and final authorization."""
     from app.platform.probe_gate import is_main_diagnostic_run
 
     if is_main_diagnostic_run(run):
@@ -986,8 +1012,10 @@ def evaluate_auto_promote_main(
 
     # Condition 5: Online main submitter exists respecting daily_reserve_count
     # Enforce: daily_used + 1 <= daily_limit - daily_reserve_count
-    main_submitters = list(
-        session.scalars(
+    candidates = (
+        [sender]
+        if sender is not None
+        else session.scalars(
             select(JudgeSubmitter).where(
                 JudgeSubmitter.space_id == space_id,
                 JudgeSubmitter.kind == "main",
@@ -996,8 +1024,12 @@ def evaluate_auto_promote_main(
         ).all()
     )
     has_quota_submitter = any(
-        (sub.daily_used + 1) <= (sub.daily_limit - op_cfg.daily_reserve_count)
-        for sub in main_submitters
+        sub.space_id == space_id
+        and sub.kind == "main"
+        and sub.status in ("online", "cooldown")
+        and daily_used_on(sub, now) + 1
+        <= sub.daily_limit - max(0, op_cfg.daily_reserve_count)
+        for sub in candidates
     )
     if not has_quota_submitter:
         failed_reasons.append("main_submitter_quota_or_unavailable")
@@ -1012,7 +1044,13 @@ def evaluate_auto_promote_main(
         if op_state.best_snapshot_id is not None
         else None
     )
-    if best_snap is None or not (best_snap.archive_sha256 or "").strip():
+    if (
+        best_snap is None
+        or best_snap.space_id != space_id
+        or best_snap.op_slug != run.op_slug
+        or best_snap.track != "main"
+        or not (best_snap.archive_sha256 or "").strip()
+    ):
         failed_reasons.append("missing_golden_rollback_snapshot")
 
     return (len(failed_reasons) == 0, failed_reasons)
@@ -1158,22 +1196,15 @@ def _load_snapshot_source_files(
     return merged, ""
 
 
-def _enforce_probe_dispatch_gate(
+def _inspect_probe_dispatch(
     session: Session,
     space_id: UUID,
     sub: JudgeSubmission,
     op_cfg: OpConfig | None,
     op_state: OpState | None,
-    now: datetime,
-    *,
-    submitter_id: UUID | None = None,
-) -> tuple[bool, dict[str, Any]]:
-    """Final non-bypassable dispatch gate for target_kind='probe' submissions."""
-    from app.platform.probe_gate import (
-        _load_main_files,
-        is_main_diagnostic_run,
-        record_dispatch_gate_audit,
-    )
+) -> tuple[str, dict[str, Any]]:
+    """Read the current lineage, marker and main references without changing a queue row."""
+    from app.platform.probe_gate import _load_main_files, is_main_diagnostic_run
     from app.platform.probe_isolation import (
         get_probe_isolation_cfg,
         is_probe_shell_lineage,
@@ -1182,31 +1213,12 @@ def _enforce_probe_dispatch_gate(
 
     run = session.get(ExperimentRun, sub.run_id) if sub.run_id is not None else None
     if is_main_diagnostic_run(run):
-        sub.queue_status = "canceled"
-        sub.error_message = (
-            "PROBE_LINEAGE_VIOLATION: main_diagnostic_forbidden_on_probe_channel"
-        )
-        if run is not None:
-            run.decision = "canceled"
-            run.fail_reason = sub.error_message
-            run.updated_at = now
-        session.flush()
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_LINEAGE_VIOLATION",
-            details={"reason": "main_diagnostic_forbidden_on_probe_channel"},
-        )
-        return False, {}
-
+        return "PROBE_LINEAGE_VIOLATION", {
+            "reason": "main_diagnostic_forbidden_on_probe_channel"
+        }
     iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
     if not iso_cfg.is_strict:
-        return True, {}
+        return "LEGACY", {}
 
     snap = (
         session.get(OpSnapshot, sub.snapshot_id)
@@ -1218,8 +1230,6 @@ def _enforce_probe_dispatch_gate(
     lineage_violations: list[str] = []
     if sub.action != "probe":
         lineage_violations.append(f"invalid_action:{sub.action}")
-    if is_main_diagnostic_run(run):
-        lineage_violations.append("main_diagnostic_forbidden_on_probe_channel")
     if not _is_probe_only_run(run):
         lineage_violations.append("not_probe_only_run")
     if snap is None:
@@ -1241,83 +1251,14 @@ def _enforce_probe_dispatch_gate(
             lineage_violations.append(lineage_reason)
 
     if lineage_violations:
-        reason_str = "; ".join(lineage_violations)
-        sub.queue_status = "canceled"
-        sub.error_message = f"PROBE_LINEAGE_VIOLATION: {reason_str}"[:500]
-        if run is not None:
-            run.decision = "canceled"
-            run.fail_reason = sub.error_message
-            run.updated_at = now
-        session.flush()
-        emit_activity(
-            session,
-            space_id=space_id,
-            op_slug=sub.op_slug,
-            actor_name="探针隔离终闸",
-            kind="judge.probe_leak_blocked",
-            severity="error",
-            summary=f"已拦截 {sub.op_slug} 探针血统违规提交（{reason_str}）",
-            payload={
-                "code": "PROBE_LINEAGE_VIOLATION",
-                "submission_row_id": str(sub.id),
-                "run_id": str(run.id) if run is not None else None,
-                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
-                "violations": lineage_violations,
-            },
-        )
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_LINEAGE_VIOLATION",
-            details={"reason": reason_str},
-        )
-        return False, {}
+        return "PROBE_LINEAGE_VIOLATION", {"reason": "; ".join(lineage_violations)}
 
     # Hard Gate B: materialized source k-gram containment + contiguous line scan
     probe_files, probe_mat_err = _load_snapshot_source_files(
         session, space_id, sub.op_slug, snap, strict_probe_target=True
     )
     if probe_mat_err:
-        sub.queue_status = "canceled"
-        sub.error_message = f"PROBE_SIMILARITY_SCAN_ERROR: {probe_mat_err}"[:500]
-        if run is not None:
-            run.decision = "canceled"
-            run.fail_reason = sub.error_message
-            run.updated_at = now
-        session.flush()
-        emit_activity(
-            session,
-            space_id=space_id,
-            op_slug=sub.op_slug,
-            actor_name="探针隔离终闸",
-            kind="judge.probe_leak_blocked",
-            severity="error",
-            summary=f"已拦截 {sub.op_slug} 探针源码物化失败（{probe_mat_err}），拒绝盲发",
-            payload={
-                "code": "PROBE_SIMILARITY_SCAN_ERROR",
-                "submission_row_id": str(sub.id),
-                "run_id": str(run.id) if run is not None else None,
-                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
-                "error": probe_mat_err,
-            },
-        )
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_SIMILARITY_SCAN_ERROR",
-            details={"error": probe_mat_err},
-        )
-        return False, {}
+        return "PROBE_SIMILARITY_SCAN_ERROR", {"error": probe_mat_err}
 
     # Hard Gate A2: verify non-symlink .probe-shell-only marker directly on base tarball
     from app.platform.probe_isolation import inspect_tarball_has_probe_marker
@@ -1337,41 +1278,8 @@ def _enforce_probe_dispatch_gate(
         except Exception:
             marker_ok = False
     if not marker_ok:
-        sub.queue_status = "canceled"
-        sub.error_message = "PROBE_LINEAGE_VIOLATION: missing_probe_marker"
-        if run is not None:
-            run.decision = "canceled"
-            run.fail_reason = sub.error_message
-            run.updated_at = now
-        session.flush()
-        emit_activity(
-            session,
-            space_id=space_id,
-            op_slug=sub.op_slug,
-            actor_name="探针隔离终闸",
-            kind="judge.probe_leak_blocked",
-            severity="error",
-            summary=f"已拦截 {sub.op_slug} 缺失非符号链接 .probe-shell-only 标记的探针提交",
-            payload={
-                "code": "PROBE_LINEAGE_VIOLATION",
-                "submission_row_id": str(sub.id),
-                "run_id": str(run.id) if run is not None else None,
-                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
-                "violations": ["missing_probe_marker"],
-            },
-        )
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_LINEAGE_VIOLATION",
-            details={"reason": "missing_probe_marker"},
-        )
-        return False, {}
+        return "PROBE_LINEAGE_VIOLATION", {"reason": "missing_probe_marker"}
+
     common_snap: OpSnapshot | None = None
     if iso_cfg.probe_shell_rev is not None:
         common_snap = session.scalar(
@@ -1394,25 +1302,7 @@ def _enforce_probe_dispatch_gate(
         session, space_id, sub.op_slug, op_state, dispatch_snapshot_id=snap.id
     )
     if main_error:
-        sub.queue_status = "canceled"
-        sub.error_message = f"PROBE_SIMILARITY_SCAN_ERROR: {main_error}"
-        if run is not None:
-            run.decision = "canceled"
-            run.fail_reason = sub.error_message
-            run.updated_at = now
-        session.flush()
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_SIMILARITY_SCAN_ERROR",
-            details={"error": main_error},
-        )
-        return False, {}
+        return "PROBE_SIMILARITY_SCAN_ERROR", {"error": main_error}
 
     sim = scan_probe_similarity(
         probe_files,
@@ -1423,17 +1313,49 @@ def _enforce_probe_dispatch_gate(
         whitelist=iso_cfg.scaffold_whitelist_paths,
     )
     if sim["blocked"]:
-        detail = (
-            f"matched={sim['matched_ref']} {sim['reason']} "
-            f"files={','.join(sim['matched_files'][:3])}"
-        ).strip()
+        return "PROBE_SIMILARITY_BLOCKED", sim
+    return "ALLOW_PROBE_B", {"probe_shell_rev": iso_cfg.probe_shell_rev}
+
+
+def _enforce_probe_dispatch_gate(
+    session: Session,
+    space_id: UUID,
+    sub: JudgeSubmission,
+    op_cfg: OpConfig | None,
+    op_state: OpState | None,
+    now: datetime,
+    *,
+    submitter_id: UUID | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Final non-bypassable dispatch gate for target_kind='probe' submissions."""
+    from app.platform.probe_gate import record_dispatch_gate_audit
+
+    code, details = _inspect_probe_dispatch(session, space_id, sub, op_cfg, op_state)
+    if code == "LEGACY":
+        # Preserve legacy bookkeeping; it cannot authorize a live dispatch.
+        return True, {}
+    allowed = code == "ALLOW_PROBE_B"
+    if not allowed:
+        detail = details.get("reason") or details.get("error") or code
+        if code == "PROBE_SIMILARITY_BLOCKED":
+            detail = f"matched={details['matched_ref']} {detail} files={','.join(details['matched_files'][:3])}"
         sub.queue_status = "canceled"
-        sub.error_message = f"PROBE_SIMILARITY_BLOCKED: {detail}"[:500]
+        sub.error_message = f"{code}: {detail}"[:500]
+        run = session.get(ExperimentRun, sub.run_id) if sub.run_id is not None else None
         if run is not None:
             run.decision = "canceled"
             run.fail_reason = sub.error_message
             run.updated_at = now
         session.flush()
+        payload = {
+            "code": code,
+            "submission_row_id": str(sub.id),
+            "run_id": str(run.id) if run is not None else None,
+            "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
+            **details,
+        }
+        if code == "PROBE_LINEAGE_VIOLATION":
+            payload["violations"] = detail.split("; ")
         emit_activity(
             session,
             space_id=space_id,
@@ -1441,27 +1363,9 @@ def _enforce_probe_dispatch_gate(
             actor_name="探针隔离终闸",
             kind="judge.probe_leak_blocked",
             severity="error",
-            summary=f"已拦截 {sub.op_slug} 高雷同度探针提交（{detail}）",
-            payload={
-                "code": "PROBE_SIMILARITY_BLOCKED",
-                "submission_row_id": str(sub.id),
-                "run_id": str(run.id) if run is not None else None,
-                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
-                **sim,
-            },
+            summary=f"已拦截 {sub.op_slug} 探针提交（{code}）",
+            payload=payload,
         )
-        record_dispatch_gate_audit(
-            session,
-            space_id=space_id,
-            actor_id=submitter_id or sub.submitter_id or sub.id,
-            op_slug=sub.op_slug,
-            submission_row_id=sub.id,
-            snapshot_id=sub.snapshot_id,
-            allowed=False,
-            code="PROBE_SIMILARITY_BLOCKED",
-            details=sim,
-        )
-        return False, {}
 
     record_dispatch_gate_audit(
         session,
@@ -1470,14 +1374,16 @@ def _enforce_probe_dispatch_gate(
         op_slug=sub.op_slug,
         submission_row_id=sub.id,
         snapshot_id=sub.snapshot_id,
-        allowed=True,
-        code="ALLOW_PROBE_B",
-        details={"probe_shell_rev": iso_cfg.probe_shell_rev},
+        allowed=allowed,
+        code=code,
+        details=details,
     )
+    if not allowed:
+        return False, {}
     return True, {
         "snapshot_track": "probe_shell",
         "probe_gate_verified": True,
-        "probe_shell_rev": iso_cfg.probe_shell_rev,
+        **details,
     }
 
 
@@ -1501,7 +1407,7 @@ def poll_judge_submission(
         )
 
     now = _utcnow()
-    submitter.last_heartbeat = now
+    _touch_submitter(submitter, now)
     session.flush()
 
     reap_stale_judge_submissions(session, space_id)
@@ -1698,6 +1604,7 @@ def poll_judge_submission(
                 principal,
                 submitter,
                 sub,
+                now=now,
                 probe_verified=probe_gate_meta.get("probe_gate_verified") is True,
             )
         except ApiError as exc:
@@ -1710,7 +1617,6 @@ def poll_judge_submission(
                 "PROBE_ISOLATION_REQUIRED",
                 "INCOMPLETE_MATERIAL",
                 "LOCAL_PURPOSE_MISMATCH",
-                "STALE_PROMOTION",
             }:
                 raise
             skipped_rows.add(sub.id)
@@ -2063,7 +1969,7 @@ def report_judge_submission(
     sub.queue_status = "failed" if is_dispatch_error else "completed"
     if submission_id is not None:
         sub.submission_id = submission_id
-    settle_dispatch(session, sub, now)
+    charge_period = settle_dispatch(session, sub, now)
     sub.status = status[:32]
     sub.score = (
         float(score) if score is not None and math.isfinite(float(score)) else None
@@ -2080,15 +1986,21 @@ def report_judge_submission(
     sub.reported_at = now
 
     if sub.submitter_id is not None:
-        submitter = session.get(JudgeSubmitter, sub.submitter_id)
+        submitter = session.get(
+            JudgeSubmitter,
+            sub.submitter_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
         if submitter is not None:
-            submitter.last_heartbeat = now
+            _touch_submitter(submitter, now)
             if not is_dispatch_error:
                 submitter.last_submit_at = now
                 submitter.status = "cooldown"
                 if daily_used is not None:
                     submitter.daily_used = max(0, int(daily_used))
-                else:
+                elif charge_period is None or charge_period == now.date().isoformat():
+                    # A verdict for yesterday's send settles yesterday's reservation.
                     submitter.daily_used = int(submitter.daily_used) + 1
             elif daily_used is not None:
                 submitter.daily_used = max(0, int(daily_used))

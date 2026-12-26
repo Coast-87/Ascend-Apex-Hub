@@ -288,8 +288,21 @@ def test_evaluate_auto_promote_main_trusts_same_node_paired_delta_hv(
     probe_sub = SimpleNamespace(
         queue_status="completed", status="Pass", total_attempts=1
     )
-    main_sub = SimpleNamespace(daily_used=2, daily_limit=20, status="online")
-    golden_snap = SimpleNamespace(id=snap_id, archive_sha256="a" * 64)
+    main_sub = SimpleNamespace(
+        space_id=space_id,
+        kind="main",
+        daily_used=2,
+        daily_limit=20,
+        status="online",
+        last_heartbeat=None,
+    )
+    golden_snap = SimpleNamespace(
+        id=snap_id,
+        space_id=space_id,
+        op_slug=run.op_slug,
+        track="main",
+        archive_sha256="a" * 64,
+    )
 
     monkeypatch.setattr(
         judge, "_verified_fast_lane_probe_ok", lambda *a, **kw: (False, None)

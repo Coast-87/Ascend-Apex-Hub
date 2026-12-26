@@ -14,7 +14,8 @@ from app.platform.models import (
     ProbeAttempt,
     ProbeEvent,
 )
-from app.platform.probe_plans import digest
+from app.platform.probe_budget import daily_used_on, reservation_fits
+from app.platform.probe_plans import digest, lock_space
 
 
 def channels(principal):
@@ -64,9 +65,14 @@ def check_operator(principal, kind, label, *, receipt=False, required=False):
     return rules.revision, grant.approval_id, node.account_fingerprint
 
 
-def dispatch_key(db, principal, sender, sub, *, probe_verified):
+def dispatch_key(db, principal, sender, sub, *, now, probe_verified=None):
     """Seal exactly the checked dependency chain, intended agent, operator and purpose."""
-    from app.platform.judge import _is_probe_only_run, resolve_problem_object_id
+    from app.platform.judge import (
+        _inspect_probe_dispatch,
+        _is_probe_only_run,
+        _promotion_check,
+        resolve_problem_object_id,
+    )
     from app.platform.probe_gate import is_main_diagnostic_run
     from app.platform.probe_isolation import get_probe_isolation_cfg
 
@@ -116,6 +122,13 @@ def dispatch_key(db, principal, sender, sub, *, probe_verified):
         policy.deny(space, "dispatch", "INCOMPLETE_MATERIAL")
     if probe:
         iso = get_probe_isolation_cfg(cfg, session=db)
+        # Only pickup supplies a fresh verdict. Each read and confirmation
+        # must check the live reference set, including unpromoted main versions.
+        if probe_verified is None:
+            code, _ = _inspect_probe_dispatch(db, space, sub, cfg, state)
+            if code not in ("ALLOW_PROBE_B", "LEGACY"):
+                policy.deny(space, "dispatch", code, actor=principal.agent_id)
+            probe_verified = code == "ALLOW_PROBE_B"
         # Legacy mode has no proof of shell lineage or similarity checks.
         if (
             not probe_verified
@@ -125,29 +138,12 @@ def dispatch_key(db, principal, sender, sub, *, probe_verified):
         ):
             policy.deny(space, "dispatch", "PROBE_ISOLATION_REQUIRED")
     elif not rollback:
-        if run.base_rev != state.base_rev:
-            policy.deny(space, "dispatch", "STALE_PROMOTION")
-        # Queue admission may predate a rollback, local gate reversal or quota update.
-        golden = (
-            db.get(OpSnapshot, state.best_snapshot_id)
-            if state.best_snapshot_id
-            else None
+        approved, _ = _promotion_check(
+            db, space, run, cfg, state, sender=sender, now=now
         )
-        if not (
-            cfg.auto_promote_main
-            and not cfg.rollback_locked
-            and run.guard_passed is True
-            and run.accuracy_passed is True
-            and run.sanitizer_passed is True
-            and sender.daily_used + 1 <= sender.daily_limit - cfg.daily_reserve_count
-            and golden
-            and golden.space_id == space
-            and golden.op_slug == sub.op_slug
-            and golden.track == "main"
-            and (golden.archive_sha256 or "").strip()
-        ):
+        if not approved:
             policy.deny(space, "dispatch", "PROMOTION_BLOCKED")
-    if sender.daily_used >= sender.daily_limit:
+    if daily_used_on(sender, now) >= sender.daily_limit:
         policy.deny(space, "dispatch", "DAILY_LIMIT_REACHED")
     material = policy.manifest(
         db, snap, required_track="probe_shell" if probe else "main"
@@ -194,11 +190,15 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
         or attempt.origin != "judge"
         or attempt.state != "uncertain"
         or attempt.actor_id != sub.submitter_id
+        or attempt.account_ref != str(sub.submitter_id)
+        or attempt.op_slug != sub.op_slug
     ):
         policy.deny(space, "dispatch", "MISSING_DISPATCH")
+    from app.platform.judge import _utcnow
+
+    now = _utcnow()
     sender = db.get(JudgeSubmitter, sub.submitter_id)
-    # Only a dispatch sealed after the final gate has this execution key.
-    key = dispatch_key(db, principal, sender, sub, probe_verified=True)
+    key = dispatch_key(db, principal, sender, sub, now=now)
     if key != attempt.execution_key:
         policy.deny(space, "dispatch", "DISPATCH_CHANGED")
     if db.scalar(
@@ -212,6 +212,28 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
             409, "SEND_ALREADY_AUTHORIZED", "本次任务已经确认发送，请核对回执"
         )
     if confirm:
+        # Materialization can take time. Refresh the exact node after scanning
+        # and use the same node-before-budget lock order as a poll.
+        binding = (sender.space_id, sender.kind, sender.label, sender.owner_user_id)
+        sender = db.get(
+            JudgeSubmitter,
+            sub.submitter_id,
+            with_for_update=True,
+            populate_existing=True,
+        )
+        if not sender or binding != (
+            sender.space_id,
+            sender.kind,
+            sender.label,
+            sender.owner_user_id,
+        ):
+            policy.deny(space, "dispatch", "DISPATCH_CHANGED")
+        lock_space(db, space)
+        now = _utcnow()
+        if not reservation_fits(db, sub, sender, now):
+            policy.deny(
+                space, "dispatch", "DISPATCH_QUOTA_CHANGED", actor=principal.agent_id
+            )
         db.add(
             ProbeEvent(
                 space_id=space,
@@ -220,7 +242,11 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
                 actor_id=principal.agent_id,
                 kind="judge_send",
                 event_key=key,
-                payload={"submission_row_id": str(row_id), "kind": sender.kind},
+                payload={
+                    "submission_row_id": str(row_id),
+                    "kind": sender.kind,
+                    "period": now.date().isoformat(),
+                },
             )
         )
         db.flush()

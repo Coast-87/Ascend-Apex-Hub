@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -13,6 +14,7 @@ from test_material_policy import PAST
 from test_material_policy import env as env
 from test_material_policy import scenario as scenario
 
+from app.platform import judge
 from app.platform import material_policy as policy
 from app.platform.models import (
     ExperimentRun,
@@ -20,6 +22,7 @@ from app.platform.models import (
     JudgeSubmitter,
     OpConfig,
     OpSnapshot,
+    OpState,
     ProbeAttempt,
     ProbeEvent,
 )
@@ -49,7 +52,9 @@ def enroll(s, kind="probe"):
     )
 
 
-def queue(s, peer, *, wrong_track=False):
+def queue(
+    s, peer, *, wrong_track=False, probe_source=b"int demo = 0;\n", existing_probe=None
+):
     probe = peer.kind == "probe"
     with Session(s.engine) as db, db.begin():
         snap_id = s.snaps[1]
@@ -59,12 +64,22 @@ def queue(s, peer, *, wrong_track=False):
             )
         )
         cfg.auto_promote_main = not probe
-        if probe:
+        if not probe:
+            state = db.scalar(
+                select(OpState).where(
+                    OpState.space_id == s.space, OpState.op_slug == s.op
+                )
+            )
+            state.corr_rho = 0.95
+            cfg.bench_profile_json = {"probe_isolation": {"mode": "strict"}}
+        elif existing_probe is not None:
+            snap_id = existing_probe
+        else:
             cfg.bench_profile_json = {
                 "probe_isolation": {"mode": "strict", "probe_shell_rev": 3}
             }
             payload = make_tarball_from_files(
-                {".probe-shell-only": b"1\n", "op_kernel/demo.cpp": b"int demo = 0;\n"}
+                {".probe-shell-only": b"1\n", "op_kernel/demo.cpp": probe_source}
             )
             name, sha = s.storage.save_snapshot(
                 str(s.space), s.op, 3, tarball_bytes=payload
@@ -87,6 +102,7 @@ def queue(s, peer, *, wrong_track=False):
             level="L1",
             base_rev=1,
             guard_passed=True,
+            local_proxy=1.2,
             accuracy_passed=True,
             sanitizer_passed=True,
             snapshot_id=snap_id,
@@ -501,6 +517,9 @@ def test_no_mixed_credentials_or_wrong_account(tmp_path, monkeypatch):
         "accuracy_passed",
         "sanitizer_passed",
         "daily_reserve_count",
+        "sender_quota",
+        "local_proxy",
+        "disable_direct",
         "problem_object_id",
     ],
 )
@@ -523,6 +542,28 @@ def test_live_promotion_rechecked_on_send(scenario, flag):
             cfg.daily_reserve_count = db.get(
                 JudgeSubmitter, sub.submitter_id
             ).daily_limit
+        elif flag == "sender_quota":
+            db.get(JudgeSubmitter, sub.submitter_id).daily_used = 49
+            cfg.daily_reserve_count = 1
+            # Another eligible node must not stand in for this dispatch.
+            db.add(
+                JudgeSubmitter(
+                    space_id=s.space, kind="main", label="another", status="online"
+                )
+            )
+            db.flush()
+            assert judge.evaluate_auto_promote_main(
+                db, s.space, db.get(ExperimentRun, sub.run_id)
+            )[0]
+        elif flag == "local_proxy":
+            db.get(ExperimentRun, sub.run_id).local_proxy = 1.0
+        elif flag == "disable_direct":
+            cfg.bench_profile_json = {
+                "probe_isolation": {
+                    "mode": "strict",
+                    "allow_main_direct_from_local_gate": False,
+                }
+            }
         elif flag.endswith("_passed"):
             setattr(db.get(ExperimentRun, sub.run_id), flag, False)
         else:
@@ -543,6 +584,11 @@ def test_locked_promotion_waits_and_preserves_rollback(scenario):
             )
         )
         cfg.rollback_locked = True
+        cfg.daily_reserve_count = 50
+        state = db.scalar(
+            select(OpState).where(OpState.space_id == s.space, OpState.op_slug == s.op)
+        )
+        state.corr_rho = 0.1
     assert s.c.post(
         p.poll, headers=p.headers, json={"protocol": "judge-v1"}
     ).json() == {"job": None}
@@ -559,6 +605,10 @@ def test_locked_promotion_waits_and_preserves_rollback(scenario):
         db.flush()
         p.row = sub.id
     assert pickup(s, p)["action"] == "rollback_main"
+    confirmation = s.c.post(
+        f"/api/v1/judge/submissions/{p.row}/confirm", headers=p.headers
+    )
+    assert confirmation.json()["confirmed"]
 
 
 def test_concurrent_main_reserve_is_serialized_across_labels(scenario):
@@ -866,8 +916,7 @@ def test_exhausted_account_idles_before_pickup_and_blocks_confirmation(scenario)
     assert s.c.post(p.route + "/confirm", headers=p.headers).status_code == 403
 
 
-def test_registration_does_not_reopen_reserved_main_quota(scenario):
-    from datetime import UTC, datetime
+def _restarted_main(scenario, *, reserve_slots):
 
     from app.platform.probe_budget import reserve_dispatch, settle_dispatch
 
@@ -887,7 +936,7 @@ def test_registration_does_not_reopen_reserved_main_quota(scenario):
                 OpConfig.space_id == s.space, OpConfig.op_slug == s.op
             )
         )
-        cfg.daily_reserve_count = sender.daily_limit - 1
+        cfg.daily_reserve_count = reserve_slots
         prior = db.get(JudgeSubmission, p.row)
         now = datetime.now(UTC)
         assert reserve_dispatch(db, prior, sender, now) == "reserved"
@@ -897,6 +946,12 @@ def test_registration_does_not_reopen_reserved_main_quota(scenario):
         settle_dispatch(db, prior, now)
     queue(s, p)
     register(s, p)
+    return p
+
+
+def test_registration_does_not_reopen_reserved_main_quota(scenario):
+    s = scenario
+    p = _restarted_main(s, reserve_slots=49)
     assert s.c.post(
         p.poll, headers=p.headers, json={"protocol": "judge-v1"}
     ).json() == {"job": None}
@@ -946,3 +1001,293 @@ def test_daemon_inherits_only_selected_credentials(role, tmp_path, monkeypatch):
         == 0
     )
     assert len(captured) == 1
+
+
+def _no_authorization(s, p):
+    with Session(s.engine) as db:
+        attempt = db.get(ProbeAttempt, p.row)
+        assert attempt.state == "uncertain"
+        assert db.get(JudgeSubmission, p.row).queue_status == "dispatched"
+        assert not db.scalar(
+            select(ProbeEvent.id).where(
+                ProbeEvent.space_id == s.space,
+                ProbeEvent.event_key == attempt.execution_key,
+                ProbeEvent.kind == "judge_send",
+            )
+        )
+
+
+@pytest.mark.parametrize("stage", ["pickup", "confirm"])
+def test_live_rho_before_main_dispatch(scenario, stage):
+    s = scenario
+    p = enroll(s, "main")
+    queue(s, p)
+    register(s, p)
+    with Session(s.engine) as db:
+        run_id = db.get(JudgeSubmission, p.row).run_id
+        assert judge.evaluate_auto_promote_main(
+            db, s.space, db.get(ExperimentRun, run_id)
+        ) == (True, [])
+    if stage == "confirm":
+        pickup(s, p)
+    with Session(s.engine) as db, db.begin():
+        state = db.scalar(
+            select(OpState).where(OpState.space_id == s.space, OpState.op_slug == s.op)
+        )
+        state.corr_rho = 0.1
+        db.flush()
+        ok, reasons = judge.evaluate_auto_promote_main(
+            db, s.space, db.get(ExperimentRun, run_id)
+        )
+        assert not ok and any(x.startswith("insufficient_corr_rho") for x in reasons)
+    if stage == "pickup":
+        assert s.c.post(
+            p.poll, headers=p.headers, json={"protocol": "judge-v1"}
+        ).json() == {"job": None}
+        with Session(s.engine) as db:
+            assert db.get(ProbeAttempt, p.row) is None
+    else:
+        assert s.c.post(p.route + "/confirm", headers=p.headers).status_code == 403
+        _no_authorization(s, p)
+
+
+@pytest.mark.parametrize("matched", [True, False])
+def test_recent_main_rechecked_after_probe_pickup(scenario, matched):
+    s = scenario
+    p = enroll(s)
+    body = b"".join(
+        f"int cell{i} = values[{i}] + ({i} * step);\n".encode() for i in range(48)
+    )
+    queue(s, p, probe_source=body)
+    register(s, p)
+    job = pickup(s, p)
+    with Session(s.engine) as db, db.begin():
+        payload = make_tarball_from_files(
+            {"op_kernel/demo.cpp": body if matched else b"return;\n"}
+        )
+        path, sha = s.storage.save_snapshot(
+            str(s.space), s.op, 4, tarball_bytes=payload
+        )
+        db.add(
+            OpSnapshot(
+                space_id=s.space,
+                op_slug=s.op,
+                rev=4,
+                track="main",
+                archive_path=path,
+                archive_sha256=sha,
+            )
+        )
+        state = db.scalar(
+            select(OpState).where(OpState.space_id == s.space, OpState.op_slug == s.op)
+        )
+        assert (state.best_snapshot_id, state.base_rev) == (s.snaps[0], 1)
+    if matched:
+        result = s.c.post(p.route + "/confirm", headers=p.headers)
+        assert (
+            result.status_code == 403
+            and result.json()["code"] == "PROBE_SIMILARITY_BLOCKED"
+        )
+        assert s.c.get(job["download_path"], headers=p.headers).status_code == 403
+        _no_authorization(s, p)
+    else:
+        assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+
+
+@pytest.mark.parametrize("reserve", [48, 49])
+def test_restarted_main_rechecks_reserve_on_confirm(scenario, reserve):
+    s = scenario
+    p = _restarted_main(s, reserve_slots=48)
+    pickup(s, p)
+    with Session(s.engine) as db, db.begin():
+        sender = db.get(JudgeSubmitter, db.get(JudgeSubmission, p.row).submitter_id)
+        assert sender.daily_used == 0 and sender.daily_limit == 50
+        cfg = db.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == s.space, OpConfig.op_slug == s.op
+            )
+        )
+        cfg.daily_reserve_count = reserve
+    resp = s.c.post(p.route + "/confirm", headers=p.headers)
+    if reserve == 49:
+        assert resp.status_code == 403
+        _no_authorization(s, p)
+    else:
+        assert resp.json()["confirmed"]
+
+
+@pytest.mark.parametrize("heartbeat", [True, False])
+def test_resident_probe_day_rollover(scenario, monkeypatch, heartbeat):
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    now = datetime(2026, 12, 10, 23, 50, tzinfo=UTC)
+    monkeypatch.setattr(judge, "_utcnow", lambda: now)
+    register(s, p)
+    beat = p.poll.removesuffix("/poll") + "/heartbeat"
+    assert s.c.post(beat, headers=p.headers, json={"daily_limit": 1}).status_code == 200
+    pickup(s, p)
+    assert s.c.post(p.route + "/confirm", headers=p.headers).status_code == 200
+    assert (
+        s.c.post(
+            p.route + "/report",
+            headers=p.headers,
+            json={"status": "Pass", "score": 60, "submission_id": "previous-day"},
+        ).status_code
+        == 200
+    )
+    queue(s, p, existing_probe=p.snapshot)
+    now += timedelta(minutes=8)
+    assert s.c.post(
+        p.poll, headers=p.headers, json={"protocol": "judge-v1"}
+    ).json() == {"job": None}
+    now += timedelta(minutes=3)
+    if heartbeat:
+        assert s.c.post(beat, headers=p.headers, json={}).status_code == 200
+    pickup(s, p)
+    with Session(s.engine) as db:
+        assert db.get(ProbeAttempt, p.row).period == "2026-12-11"
+        assert (
+            db.get(
+                JudgeSubmitter, db.get(JudgeSubmission, p.row).submitter_id
+            ).daily_used
+            == 0
+        )
+
+
+@pytest.mark.parametrize("confirm_after_midnight", [True, False])
+def test_pending_across_midnight_is_charged_on_send_day(
+    scenario, monkeypatch, confirm_after_midnight
+):
+    from app.platform.probe_budget import attempts_on, remaining
+
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    now = datetime(2026, 12, 10, 23, 58, tzinfo=UTC)
+    monkeypatch.setattr(judge, "_utcnow", lambda: now)
+    register(s, p)
+    beat = p.poll.removesuffix("/poll") + "/heartbeat"
+    assert s.c.post(beat, headers=p.headers, json={"daily_limit": 1}).status_code == 200
+    pickup(s, p)
+    if not confirm_after_midnight:
+        assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+    now += timedelta(minutes=3)
+    assert s.c.post(beat, headers=p.headers, json={}).status_code == 200
+    with Session(s.engine) as db:
+        actor = db.get(JudgeSubmission, p.row).submitter_id
+        # Yesterday's pending reservation must still occupy the only slot.
+        assert (
+            remaining(db, s.space, now, str(actor), s.op, {"account": 1})["account"]
+            == 0
+        )
+    if confirm_after_midnight:
+        assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+    assert (
+        s.c.post(
+            p.route + "/report",
+            headers=p.headers,
+            json={"status": "Pass", "submission_id": "across", "score": 60},
+        ).status_code
+        == 200
+    )
+    with Session(s.engine) as db:
+        used = int(confirm_after_midnight)
+        assert db.get(JudgeSubmitter, actor).daily_used == used
+        attempt = db.get(ProbeAttempt, p.row)
+        assert attempt.period == "2026-12-10"
+        send = db.scalar(
+            select(ProbeEvent).where(
+                ProbeEvent.space_id == s.space,
+                ProbeEvent.kind == "judge_send",
+                ProbeEvent.event_key == attempt.execution_key,
+            )
+        )
+        assert send.payload["period"] == ("2026-12-11" if used else "2026-12-10")
+        assert (
+            bool(db.scalar(attempts_on(s.space, "2026-12-11")))
+            == confirm_after_midnight
+        )
+        assert (
+            remaining(db, s.space, now, str(actor), s.op, {"account": 1})["account"]
+            == 1 - used
+        )
+
+
+def test_rollover_respects_new_day_explicit_counter(scenario, monkeypatch):
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    now = datetime(2026, 12, 10, 23, 59, tzinfo=UTC)
+    monkeypatch.setattr(judge, "_utcnow", lambda: now)
+    register(s, p)
+    now += timedelta(minutes=3)
+    beat = p.poll.removesuffix("/poll") + "/heartbeat"
+    resp = s.c.post(beat, headers=p.headers, json={"daily_limit": 1, "daily_used": 1})
+    assert resp.json()["daily_used"] == 1
+    assert s.c.post(
+        p.poll, headers=p.headers, json={"protocol": "judge-v1"}
+    ).json() == {"job": None}
+
+
+def test_confirm_uses_day_after_lock_wait(scenario, monkeypatch):
+    from app.platform import judge_channels
+
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    now = datetime(2026, 12, 10, 23, 59, tzinfo=UTC)
+    monkeypatch.setattr(judge, "_utcnow", lambda: now)
+    register(s, p)
+    pickup(s, p)
+    original = judge_channels.lock_space
+
+    def wait(db, space):
+        nonlocal now
+        original(db, space)
+        now += timedelta(minutes=2)
+
+    monkeypatch.setattr(judge_channels, "lock_space", wait)
+    assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+    with Session(s.engine) as db:
+        attempt = db.get(ProbeAttempt, p.row)
+        assert attempt.period == "2026-12-10"
+        send = db.scalar(
+            select(ProbeEvent).where(
+                ProbeEvent.space_id == s.space,
+                ProbeEvent.kind == "judge_send",
+                ProbeEvent.event_key == attempt.execution_key,
+            )
+        )
+        assert send.payload["period"] == "2026-12-11"
+
+
+def test_confirm_refreshes_sender_after_scan(scenario, monkeypatch):
+    from sqlalchemy import text
+
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    original = judge._inspect_probe_dispatch
+
+    def adjust(*args, **kwargs):
+        meta = original(*args, **kwargs)
+        with Session(s.engine) as db, db.begin():
+            db.execute(text("SET LOCAL lock_timeout='2s'"))
+            sender = db.scalar(
+                select(JudgeSubmitter).where(
+                    JudgeSubmitter.space_id == s.space,
+                    JudgeSubmitter.label == p.node["label"],
+                )
+            )
+            sender.daily_used = sender.daily_limit
+        return meta
+
+    monkeypatch.setattr(judge, "_inspect_probe_dispatch", adjust)
+    result = s.c.post(p.route + "/confirm", headers=p.headers)
+    assert (
+        result.status_code == 403 and result.json()["code"] == "DISPATCH_QUOTA_CHANGED"
+    )
+    _no_authorization(s, p)
