@@ -90,6 +90,8 @@ class Principal:
     display_name: str | None = None
     is_global_admin: bool = False
     auth_method: str = "token"
+    probe_binding: str | None = None
+    probe_until: int = 0
 
 
 @dataclass(frozen=True)
@@ -191,10 +193,23 @@ def get_principal(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     session: Annotated[Session, Depends(get_session)],
 ) -> Principal:
-    from app.platform.material_policy import response_guard
+    from app.platform import probe_sessions
+    from app.platform.material_policy import SUBMITTER_ENDPOINTS, response_guard
 
-    principal = _authenticated(request, credentials, session)
     endpoint = request.scope.get("endpoint")
+    ticket = None
+    if credentials and credentials.credentials.startswith(probe_sessions.PREFIX):
+        # A local probe session can never authenticate as its parent on other APIs.
+        name = getattr(endpoint, "__name__", "")
+        if (
+            getattr(endpoint, "__module__", "") != "app.api.platform_routes"
+            or name not in SUBMITTER_ENDPOINTS
+        ):
+            raise ApiError(403, "PROBE_SESSION_SCOPE", "探针会话仅限本地提测端")
+        ticket = probe_sessions.decode(credentials.credentials)
+        if ticket.receipt_only and name != "judge_report_submission":
+            raise ApiError(403, "PROBE_RECEIPT_ONLY", "对账会话仅允许回报在途任务")
+    principal = _authenticated(request, credentials, session, ticket=ticket)
     private = getattr(endpoint, "__module__", "") in {
         "app.api.command_center_routes",
         "app.api.commander_routes",
@@ -214,7 +229,10 @@ def get_principal(
             else request.cookies.get(SESSION_COOKIE_NAME, "")
         )
         request.state.material_guard = credential_guard(
-            request.app.state.database_engine, principal, token_digest(raw), guard
+            request.app.state.database_engine,
+            principal,
+            ticket.parent_digest if ticket else token_digest(raw),
+            guard,
         )
     return principal
 
@@ -227,7 +245,7 @@ def credential_guard(engine, principal, digest, check_policy):
             return False
         try:
             with Session(engine) as db:
-                if principal.auth_method == "token":
+                if principal.auth_method in {"token", "probe_session"}:
                     db.execute(
                         text("SELECT set_config('apex.token_hash',:digest,true)"),
                         {"digest": digest},
@@ -245,7 +263,11 @@ def credential_guard(engine, principal, digest, check_policy):
                         and cred.owner_user_id == principal.user_id
                         and cred.space_id == principal.space_id
                         and cred.team_id == principal.team_id
-                        and frozenset(cred.scopes) == principal.scopes
+                        and (
+                            ("proposals:write" in cred.scopes)
+                            if principal.auth_method == "probe_session"
+                            else frozenset(cred.scopes) == principal.scopes
+                        )
                     )
                 else:
                     data = db.execute(
@@ -280,18 +302,20 @@ def _authenticated(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
     session: Annotated[Session, Depends(get_session)],
+    *,
+    ticket=None,
 ) -> Principal:
     error = ApiError(401, "UNAUTHENTICATED", "A valid agent credential is required")
     token = credentials.credentials if credentials else ""
 
     if token:
-        if (
+        if not ticket and (
             not token.startswith("apx_")
             or not 40 <= len(token) <= 128
             or not token.isascii()
         ):
             raise error
-        digest = token_digest(token)
+        digest = ticket.parent_digest if ticket else token_digest(token)
         session.execute(
             text("SELECT set_config('apex.token_hash', :digest, true)"),
             {"digest": digest},
@@ -303,7 +327,9 @@ def _authenticated(
                 AgentCredential.expires_at > func.now(),
             )
         )
-        if credential is None:
+        if credential is None or (
+            ticket and "proposals:write" not in credential.scopes
+        ):
             raise error
         _record_touch(
             request,
@@ -322,10 +348,12 @@ def _authenticated(
             credential.id,
             credential.space_id,
             credential.team_id,
-            frozenset(credential.scopes),
+            frozenset({"proposals:write"}) if ticket else frozenset(credential.scopes),
             user_id=credential.owner_user_id,
             display_name=credential.label,
-            auth_method="token",
+            auth_method="probe_session" if ticket else "token",
+            probe_binding=ticket.binding if ticket else None,
+            probe_until=ticket.expires if ticket else 0,
         )
 
     identity = resolve_session_cookie(request, session)

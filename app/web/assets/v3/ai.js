@@ -15,7 +15,7 @@ import {
   taskStatusMeta,
 } from './api.js?v=10';
 import { renderMarkdown } from '../markdown.js';
-import { openNewTaskModal } from './modals.js?v=11';
+import { openNewTaskModal } from './modals.js?v=12';
 import {
   classifyReserveResponse,
   renderProtocolOverviewRail,

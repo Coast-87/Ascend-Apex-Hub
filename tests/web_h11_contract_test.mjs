@@ -166,7 +166,7 @@ test('H11: resetWorkspaceState increments workspaceEpoch and clears stale caches
 test('D06 & H11 static checks: cache-busting coordinated, legacy commander copy retired, no scoring formulas in JS', () => {
   const html = fs.readFileSync(path.join(ROOT, 'app/web/index.html'), 'utf8');
   assert.match(html, /apex-v3\.css\?v=10/);
-  assert.match(html, /v3\/main\.js\?v=11/);
+  assert.match(html, /v3\/main\.js\?v=12/);
 
   const legacyCmd = fs.readFileSync(path.join(ROOT, 'app/web/assets/commander.js'), 'utf8');
   assert.equal(legacyCmd.includes('X-Ray 不设门禁'), false);
@@ -263,4 +263,29 @@ test('Judge onboarding stays closed on errors, quotes session paths and uses onl
   const fail = judgeStatus(async () => { throw Error('denied'); }, (v) => { latest = v; });
   await fail(true);
   assert.equal(latest, null);
+});
+
+test('Local probe enrollment uses the existing environment only, with an explicit preflight', async () => {
+  const { judgeSnippet } = await import('../app/web/assets/judge-onboarding.js');
+  const args = {origin: 'https://hub.invalid', kind:'probe', session:"~/a'b $(echo nope)", daemon:true, checkOnly:true};
+  for (const state of ['READY','SPACE_ENABLED']) {
+    const status = {probe:true,main:true,probe_enrollment:state,binding:{account_fingerprint:'sensitive'}};
+    const check = judgeSnippet(args, status);
+    assert.equal(check.enabled, true);
+    assert.match(check.text, /APEX_HUB_TOKEN.*--check-enrollment --role submitter --kind probe/);
+    assert.doesNotMatch(check.text, /--daemon|sensitive|--token|apx_|ajp_/);
+    const run = judgeSnippet({...args,checkOnly:false},status);
+    assert.match(run.text, /--daemon --role submitter --kind probe/);
+    assert.doesNotMatch(run.text, /--check-enrollment/);
+    const main = judgeSnippet({...args,kind:'main'},status);
+    assert.match(main.text, /APEX_JUDGE_TOKEN:\?/);
+    assert.doesNotMatch(main.text, /APEX_HUB_TOKEN:\?/);
+  }
+  for (const state of ['CHANNEL_CLOSED','PROBE_SESSION_DISABLED','PROBE_GRANT_EXPIRED','NO_ACTIVE_PROBE_GRANT']) {
+    const check = judgeSnippet(args,{probe:false,probe_enrollment:state});
+    assert.equal(check.enabled,false);
+    assert.doesNotMatch(check.text,/python3|curl/);
+  }
+  const html = fs.readFileSync(path.join(ROOT,'app/web/index.html'),'utf8');
+  assert.match(html,/id="ob-sub-mode".*value="check".*value="run"/);
 });

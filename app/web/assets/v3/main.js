@@ -11,12 +11,12 @@ import {
   showToast,
   state,
 } from './api.js?v=10';
-import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=11';
-import { initCompute, loadComputeView } from './compute.js?v=11';
-import { initHome, loadHomeView } from './home.js?v=11';
+import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=12';
+import { initCompute, loadComputeView } from './compute.js?v=12';
+import { initHome, loadHomeView } from './home.js?v=12';
 import { initKb, loadKbView } from './kb.js?v=10';
-import { initModals } from './modals.js?v=11';
-import { initSettings, loadSettingsView } from './settings.js?v=11';
+import { initModals } from './modals.js?v=12';
+import { initSettings, loadSettingsView } from './settings.js?v=12';
 
 const THEME_KEY = 'apex-theme';
 const VIEW_TITLES = {

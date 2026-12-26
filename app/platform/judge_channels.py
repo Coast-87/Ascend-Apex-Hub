@@ -1,9 +1,13 @@
 """Deployment-controlled Judge credentials and single-dispatch artifact access."""
 
-from sqlalchemy import select
+from datetime import UTC, datetime
+
+from sqlalchemy import func, select
 
 from app.errors import ApiError
+from app.models import AgentCredential
 from app.platform import material_policy as policy
+from app.platform import probe_sessions
 from app.platform.models import (
     ExperimentRun,
     JudgeSubmission,
@@ -31,7 +35,58 @@ def channels(principal):
     }
     if node and result[node.kind]:
         result["binding"] = node.model_dump()
+    if (
+        grant
+        and grant.role == "internal"
+        and any(g.probe_enrollment for g in rules.subjects.values())
+    ):
+        # A browser session may describe the space, never another token's binding.
+        result["probe_enrollment"] = enrollment_state(principal, rules, grant)
     return result
+
+
+def enrollment_state(principal, rules, grant):
+    if not rules.judge_channels.probe:
+        return "CHANNEL_CLOSED"
+    if not probe_sessions.configured():
+        return "PROBE_SESSION_DISABLED"
+    if principal.auth_method == "session":
+        return (
+            "SPACE_ENABLED"
+            if any(
+                g.probe_enrollment and policy.active_node(g)
+                for g in rules.subjects.values()
+            )
+            else "NO_ACTIVE_PROBE_GRANT"
+        )
+    if principal.auth_method != "token" or not grant.probe_enrollment:
+        return "PROBE_KEY_NOT_ENROLLED"
+    if grant.probe_enrollment.expires_at <= datetime.now(UTC):
+        return "PROBE_GRANT_EXPIRED"
+    return "READY"
+
+
+def enroll_probe(principal, parent_digest, *, label, account_fingerprint, receipt_only):
+    space = principal.space_id
+    rules = policy.policy(space)
+    grant = policy.binding(principal, rules)
+    if principal.auth_method != "token" or not grant or not grant.probe_enrollment:
+        raise ApiError(
+            403, "PROBE_KEY_NOT_ENROLLED", "需要已单独获准接入探针端的 Apex Key"
+        )
+    state = enrollment_state(principal, rules, grant)
+    if state != "READY" and not (state == "CHANNEL_CLOSED" and receipt_only):
+        raise ApiError(403, state, "请核对探针通道、会话服务及此 Key 的接入授权")
+    local = grant.probe_enrollment
+    if local.account_fingerprint != account_fingerprint or (
+        label and label != local.label
+    ):
+        raise ApiError(
+            403, "SUBMITTER_ACCOUNT_MISMATCH", "本机会话或节点标签与授权不符"
+        )
+    return probe_sessions.issue(
+        principal, grant, parent_digest, receipt_only=receipt_only
+    )
 
 
 def check_operator(principal, kind, label, *, receipt=False, required=False):
@@ -57,13 +112,15 @@ def _operator_identity(principal, kind, label, rules, *, receipt=False, required
         and rules
         and not getattr(rules.judge_channels, kind)
         and not any(
-            g.submitter and g.submitter.label == label for g in rules.subjects.values()
+            (g.submitter or g.probe_enrollment)
+            and (g.submitter or g.probe_enrollment).label == label
+            for g in rules.subjects.values()
         )
     ):
         return None
     if (
         not node
-        or principal.auth_method != "token"
+        or principal.auth_method not in {"token", "probe_session"}
         or node.kind != kind
         or node.label != label
         or (kind == "main" and "maintainer:write" not in principal.scopes)
@@ -73,7 +130,12 @@ def _operator_identity(principal, kind, label, rules, *, receipt=False, required
         )
     if not receipt and not policy.enabled(rules, kind):
         policy.deny(space, "judge", "EXTERNAL_GATE_DISABLED", actor=principal.agent_id)
-    return rules.revision, grant.approval_id, node.account_fingerprint
+    identity = (rules.revision, grant.approval_id, node.account_fingerprint)
+    return (
+        (*identity, principal.probe_binding)
+        if getattr(principal, "probe_binding", None)
+        else identity
+    )
 
 
 def dispatch_key(
@@ -214,6 +276,30 @@ def dispatch_key(
     )
 
 
+def recheck_local_session(db, principal, rules):
+    """Recheck the ticket and its parent after lock waits, without policy file I/O."""
+    if not getattr(principal, "probe_binding", None):
+        return
+    cred = db.scalar(
+        select(AgentCredential)
+        .where(
+            AgentCredential.id == principal.agent_id,
+            AgentCredential.token_hash == func.current_setting("apex.token_hash", True),
+            AgentCredential.space_id == principal.space_id,
+            AgentCredential.team_id == principal.team_id,
+            AgentCredential.owner_user_id == principal.user_id,
+            AgentCredential.revoked_at.is_(None),
+            AgentCredential.expires_at > func.clock_timestamp(),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if not cred or "proposals:write" not in cred.scopes:
+        policy.deny(principal.space_id, "dispatch", "PROBE_ENROLLMENT_REVOKED")
+    policy.binding(principal, rules)
+    if not rules.judge_channels.probe:
+        policy.deny(principal.space_id, "dispatch", "EXTERNAL_GATE_DISABLED")
+
+
 def _lock_confirmation(db, sub, sender):
     """Refresh the exact sender in the same node-before-space lock order as poll."""
     space = sub.space_id
@@ -283,7 +369,13 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
     if confirm:
         if not promotion:
             # Keep expensive probe comparisons outside the space lock.
+            local_rules = (
+                policy.policy(space)
+                if getattr(principal, "probe_binding", None)
+                else None
+            )
             sender = _lock_confirmation(db, sub, sender)
+            recheck_local_session(db, principal, local_rules)
         # Lock waits and material checks may have crossed UTC midnight.
         now = _utcnow()
         if not reservation_fits(db, sub, sender, now):
@@ -334,7 +426,19 @@ def receipt_operator(db, principal, sender, sub):
         if not grant or grant.role != "internal":
             policy.deny(sub.space_id, "report", "SUBMITTER_IDENTITY_MISMATCH")
         return None
-    if _pickup_actor(db, attempt) != principal.agent_id:
+    pickup = db.scalar(
+        select(ProbeEvent).where(
+            ProbeEvent.space_id == sub.space_id,
+            ProbeEvent.kind == "judge_transition",
+            ProbeEvent.event_key == attempt.execution_key,
+        )
+    )
+    if (
+        not pickup
+        or pickup.actor_id != principal.agent_id
+        or pickup.payload.get("probe_binding")
+        != getattr(principal, "probe_binding", None)
+    ):
         policy.deny(sub.space_id, "report", "SUBMITTER_IDENTITY_MISMATCH")
     return check_operator(
         principal, sender.kind, sender.label, receipt=True, required=True

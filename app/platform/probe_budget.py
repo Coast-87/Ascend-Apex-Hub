@@ -68,7 +68,7 @@ def remaining(db, space, now, account, op, limits, *, task_id=None, revision=Non
     return {name: limit - count for (name, limit), count in zip(limits.items(), counts)}
 
 
-def transition(db, a, reason, actor=None):
+def transition(db, a, reason, actor=None, *, probe_binding=None):
     db.add(
         ProbeEvent(
             space_id=a.space_id,
@@ -81,6 +81,7 @@ def transition(db, a, reason, actor=None):
             else digest(a.id, uuid4()),
             payload={
                 "attempt_id": str(a.id),
+                **({"probe_binding": probe_binding} if probe_binding else {}),
                 "state": a.state,
                 "reason": reason,
                 "period": a.period,
@@ -163,7 +164,9 @@ def reservation_fits(db, sub, submitter, now):
     )
 
 
-def reserve_dispatch(db, sub, submitter, now, *, execution_key=None, actor=None) -> str:
+def reserve_dispatch(
+    db, sub, submitter, now, *, execution_key=None, actor=None, probe_binding=None
+) -> str:
     """All existing Judge paths go through this final dequeue, including retries."""
     if daily_used_on(submitter, now) >= submitter.daily_limit:
         return "blocked"
@@ -212,7 +215,7 @@ def reserve_dispatch(db, sub, submitter, now, *, execution_key=None, actor=None)
     )
     # Once a dispatch response is committed we cannot prove whether it was sent.
     db.add(a)
-    transition(db, a, "judge_dispatch", actor=actor)
+    transition(db, a, "judge_dispatch", actor=actor, probe_binding=probe_binding)
     return "reserved"
 
 

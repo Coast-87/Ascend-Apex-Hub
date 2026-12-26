@@ -13,7 +13,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=10">
-  <script type="module" src="/manage/assets/v3/main.js?v=11"></script>
+  <script type="module" src="/manage/assets/v3/main.js?v=12"></script>
 </head>
 <body>
   <div id="wall" aria-hidden="true"></div>
@@ -667,6 +667,7 @@
               </div>
               <div class="inline-row" id="ob-sub-opts" hidden>
                 <select class="inp" id="ob-sub-kind" aria-label="提测通道"><option value="probe">探针端 (probe)</option><option value="main">主号端 (main)</option></select>
+                <select class="inp" id="ob-sub-mode" aria-label="提测端操作"><option value="check">仅检查接入</option><option value="run">启动并轮询</option></select>
                 <input class="inp mono" id="ob-sub-path" type="text" value="~/.cannjudge/session.json" aria-label="会话路径">
               </div>
               <pre class="code-snippet" id="onboard-code"></pre>

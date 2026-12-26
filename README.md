@@ -82,7 +82,7 @@ flowchart LR
 | `/manage` · **Tab 1 冲榜进度** | 5 指标 KPI 条、10 题 ROI 战局矩阵（含去噪榜首、路线轨道与分桶阶梯抽屉、本地/线上相关性散点）、SSE 实时动态流 |
 | `/manage` · **Tab 2 算力与提测** | NPU 算力池状态（`team_shared` / `personal_only`）、主号/探针本地提测端健康度与 Cookie 到期预警、实验与提测流水（支持 Diff 预览与队长手动回滚） |
 | `/manage` · **Tab 3 战队与知识库** | 成员列表、邀请链接签发/撤销、单题自动化策略与回滚保护锁解除、Skill 热更新观测台（生效规则效用表 / CANARY 灰度 / NPU A/B 冲突仲裁 / 紧急回滚） |
-| **全局「30 秒一键接入」弹窗** | 零 Scope 勾选一键签发 `apx_...` 凭证（`POST /api/v1/onboarding/quick-token`），用于 MCP、Skill 同步和 NPU。提测页单独核对通道，仅引用部署方专用令牌 |
+| **全局「30 秒一键接入」弹窗** | 零 Scope 勾选一键签发 `apx_...` 凭证（`POST /api/v1/onboarding/quick-token`），用于 MCP、Skill 同步和 NPU。提测页单独核对通道。获准队员可用已有 Apex Key [接入本地探针端](docs/judge-local-enrollment.md)，主号仍需专用令牌 |
 
 ---
 
@@ -159,6 +159,7 @@ flowchart LR
 | `GET /api/v1/compute/nodes` · `POST /api/v1/compute/nodes/register` · `{id}/heartbeat` · `{id}/poll-job` | 节点注册、心跳、掉线自动重排与单卡严格串行派单 |
 | `POST /api/v1/compute/jobs/{job_id}/report` · `GET /api/v1/compute/runs` · `POST /api/v1/compute/runs/{run_id}/rollback` | 上报评测门禁/PMU（大 Shape `w_bi_ratio >= 0.95` 自动封口 `SUFFICIENT`）、查询流水与手动触发回滚 |
 | `GET /api/v1/judge/channels` · `GET /api/v1/judge/submissions/{id}/material/{snapshot_id}` · `POST /api/v1/judge/submissions/{id}/confirm` | 查询通道状态、下载本单材料及发送前一次性确认 |
+| `POST /api/v1/judge/probe-session` | 已获准的 Agent 凭证按空间、账号指纹和节点标签换取短期探针会话，仅用于独立提测端 |
 | `GET /api/v1/judge/status` · `POST /api/v1/judge/submitters/register` · `{id}/heartbeat` · `{id}/poll` | 本地提测端注册与 180s 冷却串行领单（零 Cookie，含 48h Cookie 过期预警） |
 | `POST /api/v1/judge/submissions/{id}/report` · `POST /api/v1/judge/report-local` | 回传探针或主号结果。按原有晋升与回滚条件复核，未确认的结果保留在途。旧灰区任务不跨入严格探针通道 |
 | `GET /api/v1/skills/status` · `core.md` · `overlay.md` · `POST /api/v1/skills/evolve` · `releases/{seq}/rollback` | 6 门禁 Skill 热更新观测台、手动触发演化与版本回滚 |
@@ -168,7 +169,7 @@ flowchart LR
 
 ## 🛠️ `apex-edge` 通用边缘客户端
 
-**Judge 默认关闭。** 部署方须先按[提测通道与账号绑定](docs/material-policy.md#judge-channels)配置空间策略、专用令牌和 Edge 本机通道。主号和探针号分别启用。未获授权时一键接入不生成提测命令，普通个人凭证不能替代提测令牌。模型外发和主号诊断仍关闭。
+**Judge 默认关闭。** 部署方须先按[提测通道与账号绑定](docs/material-policy.md#judge-channels)配置空间策略、身份绑定和 Edge 本机通道。主号和探针号分别启用。仅当部署方[批准现有 Key 接入探针端](docs/judge-local-enrollment.md)时，独立探针端才会自动换取短期会话。仅有 MCP 访问权限不能提测。主号和混合模式继续使用独立的提测令牌。模型外发和主号诊断仍关闭。
 
 `clients/apex_edge.py` 为单文件边缘客户端，以下命令展示各角色的用法。
 
@@ -180,10 +181,11 @@ export APEX_HUB_TOKEN="apx_your_token_here"
 python3 clients/apex_edge.py run --role npu \
   --name npu-910b-0 --mode auto --device-id 0 --visibility team_shared
 
-# 2. 已授权的独立提测机，以下示例使用探针号。专用令牌由部署方注入。
+# 2. 获准的独立探针端先检查接入。复用 APEX_HUB_TOKEN 时请确保进程未配置优先级更高的 APEX_JUDGE_TOKEN。
 export APEX_EDGE_JUDGE_KIND=probe
-APEX_HUB_TOKEN="${APEX_JUDGE_TOKEN:?需要专用提测令牌}" python3 clients/apex_edge.py run \
-  --role submitter --kind probe --session ~/.cannjudge/session.json
+python3 clients/apex_edge.py run --role submitter --kind probe \
+  --session ~/.cannjudge/session.json --check-enrollment
+# 核对空间、账号和待处理任务，获准启动后再移除 --check-enrollment。原有专用令牌方式仍可用。
 
 # 3. 仅适用于受信任机器。both 分开使用 APEX_HUB_TOKEN 和 APEX_JUDGE_TOKEN，--once 也可能实际发送。
 python3 clients/apex_edge.py run --role both --name npu-910b-0 --kind probe

@@ -52,6 +52,22 @@ def enroll(s, kind="probe"):
     )
 
 
+def local_enroll(s, monkeypatch):
+    from cryptography.fernet import Fernet
+
+    monkeypatch.setenv("APEX_JUDGE_SESSION_KEY", Fernet.generate_key().decode("ascii"))
+    p = enroll(s)
+    grant = s.rules["subjects"][p.member]
+    grant["role"] = "internal"
+    grant["probe_enrollment"] = dict(
+        **grant.pop("submitter"),
+        approval_id=str(uuid4()),
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    s.save()
+    return p
+
+
 def queue(
     s, peer, *, wrong_track=False, probe_source=b"int demo = 0;\n", existing_probe=None
 ):
@@ -321,6 +337,7 @@ def test_wrong_track_never_charged_or_sent(scenario):
     "kind,mode",
     [
         ("probe", "normal"),
+        ("probe", "local"),
         ("probe", "interrupted"),
         ("main", "normal"),
         ("main", "id-only"),
@@ -328,14 +345,14 @@ def test_wrong_track_never_charged_or_sent(scenario):
         ("main", "no-id"),
     ],
 )
-def test_edge_cli_once_no_network(scenario, kind, mode, tmp_path, monkeypatch):
+def test_edge_cli_once_no_network(scenario, kind, mode, tmp_path, monkeypatch, capsys):
     """Run the downloaded script with the actual Hub routes and two fake transports."""
     import io
     import signal
     from urllib.parse import urlsplit
 
     s = scenario
-    p = enroll(s, kind)
+    p = local_enroll(s, monkeypatch) if mode == "local" else enroll(s, kind)
     queue(s, p)
     script = s.c.get("/api/v1/edge/apex_edge.py")
     assert script.status_code == 200
@@ -364,6 +381,19 @@ def test_edge_cli_once_no_network(scenario, kind, mode, tmp_path, monkeypatch):
             url = urlsplit(req.full_url)
             if url.hostname == "hub.invalid":
                 log.append(url.path)
+                if mode == "local":
+                    auth = req.get_header("Authorization")
+                    if url.path == "/api/v1/judge/probe-session":
+                        assert auth == p.headers["Authorization"]
+                        assert set(json.loads(req.data)) == {
+                            "label",
+                            "kind",
+                            "account_fingerprint",
+                            "receipt_only",
+                        }
+                    elif url.path != "/api/v1/judge/channels":
+                        assert auth.startswith("Bearer ajp_")
+                    assert p.account not in str(req.data)
                 assert "local-cookie-only" not in str(req.data) and not req.get_header(
                     "Cookie"
                 )
@@ -444,12 +474,30 @@ def test_edge_cli_once_no_network(scenario, kind, mode, tmp_path, monkeypatch):
     ]
     if kind == "main":
         cmd += ["--submit-cmd", "fake-submit"]
+    if mode == "local":
+        assert (
+            edge.main([x for x in cmd if x != "--once"] + ["--check-enrollment"]) == 0
+        )
+        assert set(log) == {"/api/v1/judge/channels", "/api/v1/judge/probe-session"}
+        with Session(s.engine) as db:
+            assert not db.get(ProbeAttempt, p.row)
+            assert not db.scalar(
+                select(JudgeSubmitter).where(JudgeSubmitter.space_id == s.space)
+            )
+        log.clear()
     assert edge.main(cmd) == 0
+    if mode == "local":
+        assert log.count("/api/v1/judge/probe-session") == 1
+        assert any(path.endswith("/heartbeat") for path in log)
+        out, err = capsys.readouterr()
+        assert all(
+            v not in out + err for v in ["local-cookie-only", "apx_", "ajp_", p.account]
+        )
     assert log[-1] == p.route + "/report" and len(sent) == 1
     assert log.count(p.route + "/confirm") == 1
     with Session(s.engine) as db:
         row = db.get(JudgeSubmission, p.row)
-        if mode != "normal":
+        if mode not in {"normal", "local"}:
             assert row.status == "PENDING_RECONCILIATION"
             expected = (
                 None

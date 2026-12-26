@@ -632,6 +632,7 @@ def register_submitter(
     cookie_expires_at: datetime | None = None,
     daily_used: int = 0,
     daily_limit: int = 50,
+    preserve_quota: bool = False,
     actor_name: str = "提测仲裁",
 ) -> dict[str, Any]:
     """Register or update a local CANNJudge submitter daemon (metadata only, zero cookies)."""
@@ -676,9 +677,10 @@ def register_submitter(
             submitter.owner_user_id = owner_user_id
         if cookie_expires_at is not None:
             submitter.cookie_expires_at = cookie_expires_at
-        submitter.daily_used = max(0, int(daily_used))
-        submitter.daily_limit = max(1, int(daily_limit))
-        submitter.last_heartbeat = now
+        _touch_submitter(submitter, now)
+        if not preserve_quota:
+            submitter.daily_used = max(0, int(daily_used))
+            submitter.daily_limit = max(1, int(daily_limit))
         submitter.status = (
             "cooldown" if _cooldown_remaining(submitter, now) > 0 else "online"
         )
@@ -1596,7 +1598,7 @@ def poll_judge_submission(
             if not allowed:
                 continue
 
-        from app.platform.judge_channels import dispatch_key
+        from app.platform.judge_channels import dispatch_key, recheck_local_session
 
         try:
             key = dispatch_key(
@@ -1621,6 +1623,11 @@ def poll_judge_submission(
                 raise
             skipped_rows.add(sub.id)
             continue
+        local_rules = (
+            policy.policy(space_id)
+            if getattr(principal, "probe_binding", None)
+            else None
+        )
         decision = reserve_dispatch(
             session,
             sub,
@@ -1628,6 +1635,7 @@ def poll_judge_submission(
             now,
             execution_key=key,
             actor=principal.agent_id if key else None,
+            probe_binding=getattr(principal, "probe_binding", None),
         )
         if decision == "skip_operator":
             skipped_ops.add(sub.op_slug)
@@ -1637,6 +1645,7 @@ def poll_judge_submission(
             continue
         if decision != "reserved":
             return None
+        recheck_local_session(session, principal, local_rules)
         sub.queue_status = "dispatched"
         sub.submitter_id = submitter.id
         sub.dispatched_at = now
