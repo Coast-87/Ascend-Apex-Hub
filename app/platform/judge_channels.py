@@ -65,7 +65,9 @@ def check_operator(principal, kind, label, *, receipt=False, required=False):
     return rules.revision, grant.approval_id, node.account_fingerprint
 
 
-def dispatch_key(db, principal, sender, sub, *, now, probe_verified=None):
+def dispatch_key(
+    db, principal, sender, sub, *, now, probe_verified=None, lock_promotion=False
+):
     """Seal exactly the checked dependency chain, intended agent, operator and purpose."""
     from app.platform.judge import (
         _inspect_probe_dispatch,
@@ -110,11 +112,16 @@ def dispatch_key(db, principal, sender, sub, *, now, probe_verified=None):
     ):
         policy.deny(space, "dispatch", "LOCAL_PURPOSE_MISMATCH", category="A")
 
-    cfg = db.scalar(
-        select(OpConfig).where(
-            OpConfig.space_id == space, OpConfig.op_slug == sub.op_slug
-        )
+    config = select(OpConfig).where(
+        OpConfig.space_id == space, OpConfig.op_slug == sub.op_slug
     )
+    if lock_promotion:
+        # Hold the current configuration through reservation_fits and judge_send.
+        # The reserve query cannot see a different revision from the promotion gate.
+        config = config.with_for_update(read=True).execution_options(
+            populate_existing=True
+        )
+    cfg = db.scalar(config)
     state = db.scalar(
         select(OpState).where(OpState.space_id == space, OpState.op_slug == sub.op_slug)
     )
@@ -169,6 +176,29 @@ def dispatch_key(db, principal, sender, sub, *, now, probe_verified=None):
     )
 
 
+def _lock_confirmation(db, sub, sender):
+    """Refresh the exact sender in the same node-before-space lock order as poll."""
+    space = sub.space_id
+    if sender is None:
+        policy.deny(space, "dispatch", "MISSING_DISPATCH")
+    binding = (sender.space_id, sender.kind, sender.label, sender.owner_user_id)
+    sender = db.get(
+        JudgeSubmitter,
+        sub.submitter_id,
+        with_for_update=True,
+        populate_existing=True,
+    )
+    if not sender or binding != (
+        sender.space_id,
+        sender.kind,
+        sender.label,
+        sender.owner_user_id,
+    ):
+        policy.deny(space, "dispatch", "DISPATCH_CHANGED")
+    lock_space(db, space)
+    return sender
+
+
 def active_dispatch(db, principal, row_id, *, confirm=False):
     """Authorize material reads and a single final send, never an arbitrary snapshot."""
     space = principal.space_id
@@ -196,9 +226,12 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
         policy.deny(space, "dispatch", "MISSING_DISPATCH")
     from app.platform.judge import _utcnow
 
-    now = _utcnow()
     sender = db.get(JudgeSubmitter, sub.submitter_id)
-    key = dispatch_key(db, principal, sender, sub, now=now)
+    promotion = confirm and sub.action == "promote_main"
+    if promotion:
+        sender = _lock_confirmation(db, sub, sender)
+    now = _utcnow()
+    key = dispatch_key(db, principal, sender, sub, now=now, lock_promotion=promotion)
     if key != attempt.execution_key:
         policy.deny(space, "dispatch", "DISPATCH_CHANGED")
     if db.scalar(
@@ -212,23 +245,10 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
             409, "SEND_ALREADY_AUTHORIZED", "本次任务已经确认发送，请核对回执"
         )
     if confirm:
-        # Materialization can take time. Refresh the exact node after scanning
-        # and use the same node-before-budget lock order as a poll.
-        binding = (sender.space_id, sender.kind, sender.label, sender.owner_user_id)
-        sender = db.get(
-            JudgeSubmitter,
-            sub.submitter_id,
-            with_for_update=True,
-            populate_existing=True,
-        )
-        if not sender or binding != (
-            sender.space_id,
-            sender.kind,
-            sender.label,
-            sender.owner_user_id,
-        ):
-            policy.deny(space, "dispatch", "DISPATCH_CHANGED")
-        lock_space(db, space)
+        if not promotion:
+            # Keep expensive probe comparisons outside the space lock.
+            sender = _lock_confirmation(db, sub, sender)
+        # Lock waits and material checks may have crossed UTC midnight.
         now = _utcnow()
         if not reservation_fits(db, sub, sender, now):
             policy.deny(

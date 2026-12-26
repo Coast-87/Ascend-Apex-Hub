@@ -1291,3 +1291,95 @@ def test_confirm_refreshes_sender_after_scan(scenario, monkeypatch):
         result.status_code == 403 and result.json()["code"] == "DISPATCH_QUOTA_CHANGED"
     )
     _no_authorization(s, p)
+
+
+def test_cannot_mix_promotion_and_reserve_across_transactions(scenario, monkeypatch):
+    from sqlalchemy import text
+
+    from app.platform import judge_channels
+
+    s = scenario
+    p = _restarted_main(s, reserve_slots=48)
+    pickup(s, p)
+    config = select(OpConfig).where(
+        OpConfig.space_id == s.space, OpConfig.op_slug == s.op
+    )
+    with Session(s.engine) as db, db.begin():
+        cfg = db.scalar(config)
+        assert cfg.auto_promote_main
+        cfg.daily_reserve_count = 49
+
+    original = judge_channels.lock_space
+
+    def swap_config(db, space):
+        with Session(s.engine) as other, other.begin():
+            other.execute(text("SET LOCAL lock_timeout='2s'"))
+            cfg = other.scalar(config)
+            cfg.daily_reserve_count = 48
+            cfg.auto_promote_main = False
+        original(db, space)
+
+    monkeypatch.setattr(judge_channels, "lock_space", swap_config)
+    result = s.c.post(p.route + "/confirm", headers=p.headers)
+    assert result.status_code == 403, result.text
+    with Session(s.engine) as db:
+        assert db.scalar(config).auto_promote_main is False
+    _no_authorization(s, p)
+
+
+@pytest.mark.parametrize("verdict", ["Error", "Compile Error", "System Error"])
+def test_remote_error_counts_once_and_enforces_cooldown(scenario, monkeypatch, verdict):
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    now = datetime(2026, 12, 10, 12, tzinfo=UTC)
+    monkeypatch.setattr(judge, "_utcnow", lambda: now)
+    monkeypatch.delenv("APEX_JUDGE_COOLDOWN_SECONDS", raising=False)
+    register(s, p)
+    pickup(s, p)
+    assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+
+    def report(status):
+        return s.c.post(
+            p.route + "/report",
+            headers=p.headers,
+            json={"status": status, "submission_id": "remote-error"},
+        )
+
+    assert report("PENDING_RECONCILIATION").json()["queue_status"] == "dispatched"
+    final = report(verdict)
+    assert final.status_code == 200, final.text
+    assert final.json()["status"] == verdict
+    assert report(verdict).json()["replayed"]
+    with Session(s.engine) as db:
+        assert db.get(ProbeAttempt, p.row).state == "consumed"
+        row = db.get(JudgeSubmission, p.row)
+        sender = db.get(JudgeSubmitter, row.submitter_id)
+        assert sender.daily_used == 1
+        assert row.queue_status == "completed"
+        assert sender.status == "cooldown" and sender.last_submit_at == now
+
+    queue(s, p, existing_probe=p.snapshot)
+    for elapsed in (1, 178):
+        now += timedelta(seconds=elapsed)
+        assert s.c.post(
+            p.poll, headers=p.headers, json={"protocol": "judge-v1"}
+        ).json() == {"job": None}
+    now += timedelta(seconds=1)
+    pickup(s, p)
+
+
+def test_error_without_external_id_stays_pending(scenario):
+    s = scenario
+    p = enroll(s)
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+    result = s.c.post(p.route + "/report", headers=p.headers, json={"status": "Error"})
+    assert result.json()["status"] == "PENDING_RECONCILIATION"
+    assert result.json()["queue_status"] == "dispatched"
+    with Session(s.engine) as db:
+        assert db.get(ProbeAttempt, p.row).state == "uncertain"
+        sender = db.get(JudgeSubmitter, db.get(JudgeSubmission, p.row).submitter_id)
+        assert sender.daily_used == 0 and sender.last_submit_at is None

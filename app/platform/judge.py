@@ -1937,6 +1937,9 @@ def report_judge_submission(
         raise ApiError(409, "RECEIPT_MISMATCH", "在途回执编号不一致")
     uncertain = is_dispatch_error and not submission_id
     if not uncertain and require_send_receipt(session, sub, submission_id):
+        # A confirmed remote "Error" is a verdict, just like "Compile Error".
+        # Charge the send and start cooldown irrespective of the verdict.
+        is_dispatch_error = False
         # Unknown or interim executor responses cannot unlock main or trigger rollback.
         uncertain = status.strip().casefold() not in {
             "pass",
