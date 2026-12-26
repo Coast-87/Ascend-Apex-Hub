@@ -4111,6 +4111,8 @@ def submit_probe_only(
     paired_with_baseline: bool = False,
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
+    problem_type: str = "P1",
+    account_purpose: str = "probe_b_candidate",
 ) -> dict[str, Any]:
     """Lightweight probe/X-Ray direct lane skipping NPU rmit_bench (P1-1 + C2)."""
     from app.platform import probes as probes_svc
@@ -4161,7 +4163,74 @@ def submit_probe_only(
     )
     iso_cfg = get_probe_isolation_cfg(op_cfg_for_probe, session=session)
     effective_parent_rev = int(parent_rev) if parent_rev is not None else int(base_rev)
+    clean_ptype = (problem_type or "P1").strip().upper()
+    clean_purpose = (account_purpose or "probe_b_candidate").strip().lower()
+    from app.platform.probe_gate import (
+        CLASS_B_PROBLEM_TYPES,
+        VALID_ACCOUNT_PURPOSES,
+        record_dispatch_gate_audit,
+    )
+
+    if clean_purpose not in VALID_ACCOUNT_PURPOSES:
+        raise ApiError(
+            422, "INVALID_ACCOUNT_PURPOSE", f"无效的账号用途: {clean_purpose}"
+        )
+    if clean_purpose == "probe_read_only":
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=user_id or op_state.id,
+            op_slug=clean_op,
+            submission_row_id=op_state.id,
+            snapshot_id=None,
+            allowed=False,
+            code="READ_ONLY_ACCOUNT_FORBIDS_CODE_SUBMISSION",
+            details={"account_purpose": clean_purpose},
+            stage="l4_submit_probe_only",
+        )
+        raise ApiError(
+            403,
+            "READ_ONLY_ACCOUNT_FORBIDS_CODE_SUBMISSION",
+            "只读探针账号严禁提交任何代码制品。",
+        )
+    if clean_purpose != "probe_b_candidate":
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=user_id or op_state.id,
+            op_slug=clean_op,
+            submission_row_id=op_state.id,
+            snapshot_id=None,
+            allowed=False,
+            code="PROBE_ACCOUNT_PURPOSE_FORBIDDEN",
+            details={"account_purpose": clean_purpose},
+            stage="l4_submit_probe_only",
+        )
+        raise ApiError(
+            403,
+            "PROBE_ACCOUNT_PURPOSE_FORBIDDEN",
+            f"探针通道仅接受 account_purpose='probe_b_candidate'，当前 '{clean_purpose}' 禁止入队探针轨。",
+        )
     if iso_cfg.is_strict:
+        if clean_ptype not in CLASS_B_PROBLEM_TYPES:
+            record_dispatch_gate_audit(
+                session,
+                space_id=space_id,
+                actor_id=user_id or op_state.id,
+                op_slug=clean_op,
+                submission_row_id=op_state.id,
+                snapshot_id=None,
+                allowed=False,
+                code="PROBE_PROBLEM_TYPE_FORBIDDEN",
+                details={"problem_type": clean_ptype},
+                stage="l4_submit_probe_only",
+            )
+            raise ApiError(
+                403,
+                "PROBE_PROBLEM_TYPE_FORBIDDEN",
+                f"strict 探针隔离下仅允许 P1/P2/P6 进入探针轨，当前 problem_type='{clean_ptype}' 属 A 类材料，"
+                "禁止进入探针通道。",
+            )
         if iso_cfg.probe_shell_rev is None:
             raise ApiError(
                 409,

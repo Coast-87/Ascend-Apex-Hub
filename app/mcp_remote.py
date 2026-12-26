@@ -940,8 +940,10 @@ def wf_submit_probe_only(
     paired_with_baseline: bool = False,
     force: bool = False,
     xray_spec: dict[str, Any] | None = None,
+    problem_type: str = "P1",
+    account_purpose: str = "probe_b_candidate",
 ) -> dict[str, Any]:
-    """Submit explicit authorized probe materials strictly rooted on `probe_shell_rev` (skipping NPU rmit_bench). Under strict probe isolation, mainline `base_rev`/`parent_rev`, `ab_verify`, empty templates, and patches exceeding `max_probe_added_lines` are rejected; pass `probe_shell_rev` from `commander_block.probe_isolation`. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
+    """Submit explicit authorized probe materials strictly rooted on `probe_shell_rev` (skipping NPU rmit_bench). Under strict probe isolation, mainline `base_rev`/`parent_rev`, non-P1/P2/P6 `problem_type`, `probe_read_only`, `ab_verify`, empty templates, and patches exceeding `max_probe_added_lines` are rejected; pass `probe_shell_rev` from `commander_block.probe_isolation`. Automatically claims caller's own prior wf_reserve_probe reservation without IN_FLIGHT_WAIT self-lock."""
     did = _parse_uuid(directive_id, "directive_id") if directive_id else None
     pid = _parse_uuid(probe_id, "probe_id") if probe_id else None
     clean_hyp = _compact_report_text(hypothesis, max_chars=360)
@@ -966,6 +968,89 @@ def wf_submit_probe_only(
             paired_with_baseline=paired_with_baseline,
             force=force,
             xray_spec=xray_spec,
+            problem_type=problem_type,
+            account_purpose=account_purpose,
+        )
+        return _normalize_wf_response(res)
+
+
+@mcp_server.tool()
+def wf_gate_evaluate(
+    op_slug: str,
+    probe_kind: str = "shape_bisect",
+    problem_type: str = "P1",
+    account_purpose: str = "probe_b_candidate",
+    snapshot_id: str | None = None,
+    parent_rev: int | None = None,
+    diff_patch: str = "",
+    file_overrides: dict[str, str] | None = None,
+    paired_with_main_baseline: bool = False,
+    overwrite_impact: str = "unknown",
+    human_confirmed: bool = False,
+    diagnostic_budget: int = 0,
+    recovery_budget: int = 0,
+    recovery_target_rev: int | None = None,
+    authorization_ref: str | None = None,
+    expires_at: str | None = None,
+) -> dict[str, Any]:
+    """Run deterministic C01-C03 A/B probe classification gate and record an immutable redacted C03 audit entry (external_budget=0)."""
+    from datetime import datetime
+
+    from app.platform import probe_gate
+
+    snap_uuid = _parse_uuid(snapshot_id, "snapshot_id") if snapshot_id else None
+    exp_dt = None
+    if expires_at:
+        raw_exp = expires_at.strip()
+        if raw_exp.endswith("Z"):
+            raw_exp = raw_exp[:-1] + "+00:00"
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp)
+        except ValueError as exc:
+            raise ToolError(f"INVALID_EXPIRES_AT: {exc}") from exc
+    with _scoped_session("proposals:write") as (session, principal):
+        res = _call_workflow(
+            probe_gate.evaluate_gate,
+            session,
+            principal,
+            op_slug=op_slug,
+            probe_kind=probe_kind,
+            problem_type=problem_type,
+            account_purpose=account_purpose,
+            snapshot_id=snap_uuid,
+            parent_rev=int(parent_rev) if parent_rev is not None else None,
+            diff_patch=diff_patch,
+            file_overrides=file_overrides,
+            paired_with_main_baseline=paired_with_main_baseline,
+            overwrite_impact=overwrite_impact,
+            human_confirmed=human_confirmed,
+            diagnostic_budget=int(diagnostic_budget),
+            recovery_budget=int(recovery_budget),
+            recovery_target_rev=int(recovery_target_rev)
+            if recovery_target_rev is not None
+            else None,
+            authorization_ref=authorization_ref,
+            expires_at=exp_dt,
+            record_audit=True,
+        )
+        return _normalize_wf_response(res)
+
+
+@mcp_server.tool()
+def wf_gate_audits(
+    op_slug: str | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Maintainer-only read of redacted C03 A/B probe gate audit entries (never exposes source code or secrets)."""
+    from app.platform import probe_gate
+
+    with _scoped_session("knowledge:read") as (session, principal):
+        res = _call_workflow(
+            probe_gate.list_gate_audits,
+            session,
+            principal,
+            op_slug=op_slug,
+            limit=max(1, min(200, int(limit))),
         )
         return _normalize_wf_response(res)
 
@@ -1366,6 +1451,8 @@ __all__ = [
     "resource_overlay_skill",
     "wf_ack_order",
     "wf_claim_task",
+    "wf_gate_audits",
+    "wf_gate_evaluate",
     "wf_get_op_overview",
     "wf_heartbeat",
     "wf_poll_run",

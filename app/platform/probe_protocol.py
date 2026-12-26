@@ -117,6 +117,21 @@ class Plan(Strict):
     material_ref: Key | None = None
     route_ref: Key | None = None
     authorization_ref: Key | None = None
+    # Drafts and historical plans remain readable. Measurement permits require both bindings.
+    account_purpose: (
+        Literal[
+            "probe_read_only", "probe_b_candidate", "main_diagnostic", "main_promote"
+        ]
+        | None
+    ) = None
+    overwrite_impact: (
+        Literal["no_overwrite", "overwrites_latest_with_recovery", "unknown"] | None
+    ) = None
+    human_confirmed: StrictBool = False
+    diagnostic_budget: Count = 0
+    recovery_budget: Count = 0
+    recovery_target_rev: Annotated[StrictInt, Field(ge=0)] | None = None
+    gate_snapshot_id: UUID | None = None
 
     @model_validator(mode="after")
     def check_parent(self):

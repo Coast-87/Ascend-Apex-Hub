@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from test_probe_protocol import URL, cmd, permit, plan, request
 from test_probe_protocol import env as env
+from test_probe_protocol import measured_plan as measured_plan
 
 from clients import apex_probe_runner as runner
 
@@ -16,7 +17,7 @@ def offer():
         protocol_version="2",
         evidence_version="1",
         op_slug="demo",
-        probe_kind="custom",
+        probe_kind="shape_bisect",
         problem_types=["P1"],
         capabilities=["trace"],
         materials=["fixture"],
@@ -25,8 +26,7 @@ def offer():
     )
 
 
-def begin(post, actor):
-    d = plan()
+def begin(post, actor, d):
     post(d)
     post(permit(d, actor))
     reservation = post(request(d), 1)
@@ -52,9 +52,9 @@ def decision(d, key, **changes):
     }
 
 
-def test_adapter_and_review(env, tmp_path, monkeypatch):
+def test_adapter_and_review(env, tmp_path, monkeypatch, measured_plan):
     c, post, h, _, _, actor, _ = env
-    d, r = begin(post, actor)
+    d, r = begin(post, actor, measured_plan())
     a = offer()
     for k in ["problem_types", "capabilities", "materials", "routes", "environments"]:
         assert not c.post(
@@ -94,7 +94,9 @@ print(json.dumps({"evidence_version":"1","observations":[dict(observation_id="ra
         json.dumps(
             {
                 "demo": {
-                    "custom": dict(a, argv=[sys.executable, str(script), str(count)])
+                    "shape_bisect": dict(
+                        a, argv=[sys.executable, str(script), str(count)]
+                    )
                 }
             }
         )
@@ -254,9 +256,9 @@ def test_consensus_ranges_and_unresolved(env):
     assert status["status"] == "accepted" and status["confirmed"] == ["rank"]
 
 
-def test_failed_attempt_can_resolve_unknown_without_confirmation(env):
+def test_failed_attempt_can_resolve_unknown_without_confirmation(env, measured_plan):
     c, post, h, _, _, actor, _ = env
-    d, r = begin(post, actor)
+    d, r = begin(post, actor, measured_plan())
     post(cmd(d, "claim", attempt_id=r["attempt_id"]), 1)
     report = cmd(
         d,
@@ -488,7 +490,7 @@ def test_no_adapter_downgrade():
     a = offer()
     with pytest.raises(ValueError, match="V2"):
         runner.run_one(
-            Old(), {("demo", "custom"): dict(a, argv=[sys.executable])}, timeout=1
+            Old(), {("demo", "shape_bisect"): dict(a, argv=[sys.executable])}, timeout=1
         )
     assert calls == [URL + "/offers"]
 
@@ -632,7 +634,9 @@ def test_dependency_requires_fresh_claim_after_correction(env):
         "future",
     ],
 )
-def test_v2_invalid_pickup_or_evidence_closes_claim(env, monkeypatch, fault):
+def test_v2_invalid_pickup_or_evidence_closes_claim(
+    env, monkeypatch, fault, measured_plan
+):
     from types import SimpleNamespace
     from uuid import UUID
 
@@ -641,7 +645,7 @@ def test_v2_invalid_pickup_or_evidence_closes_claim(env, monkeypatch, fault):
     from app.platform.models import ProbeAttempt
 
     c, post, h, engine, _, actor, _ = env
-    _, reservation = begin(post, actor)
+    _, reservation = begin(post, actor, measured_plan())
     adapter = offer()
     calls = []
     reports = []

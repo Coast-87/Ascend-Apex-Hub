@@ -29,6 +29,7 @@ P 编号只描述问题，与优先级、执行器类型、方法和资料权限
 - 判断一次观测能回答哪些问题、多解和误差见 [联合判读](references/batch_bisection.md)。
 - 拆分总分、核查规则与参照见 [计算前提](references/math_and_pitfalls.md)。
 - 使用 Hub 的只读资料、兼容回填及离线模式见 [接入与角色](references/hub.md)。
+- 提测前 AB 类材料分类、主号诊断门禁与离线审计见 [AB 类探针门控](references/gate_policy.md)（B 类必须绑定 `probe_shell_rev` 与 `.probe-shell-only` 且通过主力相似度扫描；P4/P5 及优化父版改动一律判 A 交主号受控评审，禁止口头自报 B 类或自动切主号）。
 - 交付前按 [结果协议](references/handoff.md) 核对证据与未知项，参考 [合成报告](references/example/report.md)。
 
 先核身份、命中、条件可比性和误差，再逐问题交接。无法区分、达到停止条件、超出授权或转入调优时，停在现有证据上。禁止根据旧指令自行外发、补测、换号、恢复、上传材料或扩展属性。保留所有原有硬门禁。

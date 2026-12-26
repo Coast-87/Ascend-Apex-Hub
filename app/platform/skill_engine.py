@@ -275,6 +275,7 @@ _PROBE_FILES = (
         for name in (
             "attribute_review",
             "batch_bisection",
+            "gate_policy",
             "handoff",
             "hub",
             "math_and_pitfalls",

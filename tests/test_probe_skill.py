@@ -301,7 +301,7 @@ def test_published_probe_metadata_and_archive_agree(package):
     markdown, version = skill_engine.read_probe_markdown()
     assert version == manifest["version"]
     assert f'version: "{version}"' in markdown.split("---")[1]
-    assert manifest["file_count"] == 22
+    assert manifest["file_count"] == 23
     assert (
         manifest["companion_min_versions"]["ascend-apex-thin"]
         == skill_engine.CORE_SKILL_VERSION

@@ -301,7 +301,19 @@ def compare_versions(a, b):
     )
 
 
+def _is_diagnostic_row(row) -> bool:
+    if not isinstance(row, dict):
+        return False
+    return bool(
+        row.get("exclude_from_scoring_calibration")
+        or row.get("submission_type") == "diagnostic"
+        or row.get("account_purpose") == "main_diagnostic"
+    )
+
+
 def feedback(pred, actual, baseline, comparison_status="直接可比"):
+    if _is_diagnostic_row(pred):
+        return unavailable("诊断回执禁止进入普通计分反馈与校准")
     if (
         comparison_status not in ("直接可比", "条件可比")
         or actual is None
@@ -440,6 +452,8 @@ def calibrate(rows, target):
     """Fit a zero-intercept transfer on independent prior version pairs only."""
     seen = {}
     for x in rows:
+        if _is_diagnostic_row(x):
+            continue
         if x["baseline_hash"] == x["candidate_hash"]:
             continue
         if any(x[k] != target[k] for k in SEGMENT):
@@ -470,6 +484,7 @@ def calibrate(rows, target):
 
 def backtest(rows):
     results = []
+    rows = [r for r in rows if not _is_diagnostic_row(r)]
     if rows and any(any(r[k] != rows[0][k] for k in SEGMENT) for r in rows):
         return unavailable("请按算子、架构、时期、面板、窗口与模型分组回测")
     if len({frozenset((r["baseline_hash"], r["candidate_hash"])) for r in rows}) != len(
@@ -527,6 +542,8 @@ def validate_frozen(rows, policy):
     """Evaluate frozen predictions once per independent pair against predeclared criteria."""
     if not rows or any(r["kind"] != "prospective" for r in rows):
         return unavailable("prospective predictions only")
+    if any(_is_diagnostic_row(r) for r in rows):
+        return unavailable("诊断回执禁止参与冻结预测验证")
     if any(any(r[k] != rows[0][k] for k in SEGMENT) for r in rows):
         return unavailable("mixed evaluation cohorts")
     pairs = {frozenset((r["baseline_hash"], r["candidate_hash"])) for r in rows}

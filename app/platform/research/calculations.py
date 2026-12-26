@@ -194,14 +194,25 @@ def _feedback(e, inputs, scope, rows):
     native = bool(a.get("hub_receipt_id") and b.get("hub_receipt_id"))
     if p["kind"] == "prospective" and not native:
         return s.unavailable("unverified ordinary receipt")
-    if b.get("submission_type") == "restore":
+    if (
+        a.get("submission_type") == "diagnostic"
+        or b.get("submission_type") == "diagnostic"
+        or a.get("exclude_from_scoring_calibration")
+        or b.get("exclude_from_scoring_calibration")
+    ):
+        return s.unavailable("diagnostic receipt excluded from scoring feedback")
+    if b.get("submission_type") == "restore" or a.get("submission_type") == "restore":
         return s.unavailable(
             "restoration recorded separately from independent candidates"
         )
-    if any(
-        not a.get(k) or a[k] != b.get(k)
-        for k in ("rule_id", "tbest_snapshot_id", "testset_id")
-    ) or b.get("submission_type") not in ("ordinary", "restore"):
+    if (
+        any(
+            not a.get(k) or a[k] != b.get(k)
+            for k in ("rule_id", "tbest_snapshot_id", "testset_id")
+        )
+        or a.get("submission_type") not in ("ordinary", "restore")
+        or b.get("submission_type") not in ("ordinary", "restore")
+    ):
         return s.unavailable("unaligned scoring snapshot")
     rule = _rule(rows[a["rule_id"]], scope)
     sa, sb = (_snapshot(row, scope, rule) for row in (base, target))

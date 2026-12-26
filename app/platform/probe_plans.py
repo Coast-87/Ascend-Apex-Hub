@@ -103,12 +103,31 @@ def preview(cmd):
                 "environment",
                 "window",
                 "material_ref",
+                "gate_snapshot_id",
+                "account_purpose",
                 "route_ref",
                 "authorization_ref",
                 "expected_cost",
             )
             if not getattr(plan, name)
         ]
+    elif plan.gate_snapshot_id is not None and plan.account_purpose is None:
+        needs.append("account_purpose")
+    if plan.account_purpose == "main_diagnostic":
+        if not plan.human_confirmed:
+            needs.append("human_confirmed")
+        if not plan.authorization_ref:
+            needs.append("authorization_ref")
+        if not plan.overwrite_impact or plan.overwrite_impact == "unknown":
+            needs.append("overwrite_impact")
+        if plan.diagnostic_budget < 1:
+            needs.append("diagnostic_budget")
+        if plan.overwrite_impact == "overwrites_latest_with_recovery":
+            if plan.recovery_budget < 1:
+                needs.append("recovery_budget")
+            if plan.recovery_target_rev is None:
+                needs.append("recovery_target_rev")
+        needs = list(dict.fromkeys(needs))
     return {
         "execution_mode": plan.execution_mode,
         "role": wire.ROLES[plan.execution_mode],
@@ -292,6 +311,68 @@ class Ledger:
             "TASK_STOPPED",
         )
 
+    def _enforce_plan_gate(
+        self,
+        save,
+        *,
+        authorization_ref=None,
+        expires_at=None,
+        permit_maintainer_verified: bool = False,
+    ) -> dict | None:
+        p = save.plan
+        ptypes = [q.problem_type for q in save.brief.questions]
+        if p.execution_mode in wire.MEASUREMENT:
+            check(p.account_purpose is not None, "MISSING_ACCOUNT_PURPOSE")
+            check(p.gate_snapshot_id is not None, "MISSING_GATE_SNAPSHOT")
+        elif p.account_purpose is None:
+            return None
+        from app.platform import probe_gate
+
+        # Highest-sensitivity problem_type wins across all questions in the brief (P4/P5/P3 > P1/P2/P6)
+        chosen_ptype = next(
+            (pt for pt in ("P4", "P5", "P3") if pt in ptypes),
+            ptypes[0] if ptypes else "P1",
+        )
+        gate_res = probe_gate.evaluate_gate(
+            self.db,
+            self.principal,
+            op_slug=save.brief.scope.op_slug,
+            probe_kind=save.brief.probe_kind,
+            problem_type=chosen_ptype,
+            account_purpose=p.account_purpose,
+            snapshot_id=p.gate_snapshot_id,
+            overwrite_impact=p.overwrite_impact or "unknown",
+            human_confirmed=bool(p.human_confirmed),
+            diagnostic_budget=int(p.diagnostic_budget),
+            recovery_budget=int(p.recovery_budget),
+            recovery_target_rev=p.recovery_target_rev,
+            authorization_ref=authorization_ref or p.authorization_ref,
+            expires_at=expires_at,
+            record_audit=False,
+            permit_maintainer_verified=permit_maintainer_verified,
+        )
+        if gate_res["gate_decision"] not in ("ALLOW_PROBE_B", "ROUTE_MAIN_A"):
+            probe_gate.persist_gate_audit_independent(
+                self.db,
+                space_id=self.space,
+                actor_id=self.actor,
+                payload=gate_res,
+            )
+            raise ApiError(
+                403 if gate_res["gate_decision"] == "DENY" else 409,
+                f"PROBE_GATE_{gate_res['gate_decision']}",
+                "C01–C03 探针门控拦截："
+                + ", ".join(gate_res["missing_items"] or gate_res["rules_triggered"]),
+            )
+        ev = probe_gate.record_gate_audit(
+            self.db,
+            space_id=self.space,
+            actor_id=self.actor,
+            payload=gate_res,
+        )
+        gate_res["audit_id"] = str(ev.id)
+        return gate_res
+
     def permit(self, cmd, save):
         check(self.admin, "MAINTAINER_REQUIRED", 403)
         p = save.plan
@@ -312,6 +393,11 @@ class Ledger:
             and not self.find("permit_ref", cmd.authorization_ref),
             "PERMIT_ALREADY_BOUND",
         )
+        gate_res = self._enforce_plan_gate(
+            save,
+            authorization_ref=cmd.authorization_ref,
+            expires_at=cmd.expires_at,
+        )
         if p.execution_mode == "external_measurement":
             from app.platform.material_policy import require_external
 
@@ -330,13 +416,37 @@ class Ledger:
             cmd.revision,
             {"ref": cmd.authorization_ref},
         )
+        # Keep permit event payload strictly compliant with wire.Permit (extra="forbid")
         self.record(
             "permit",
             (self.task, cmd.revision),
             cmd.revision,
             cmd.model_dump(mode="json"),
         )
-        return {"authorized_role": cmd.role, "expires_at": cmd.expires_at}
+        out = {"authorized_role": cmd.role, "expires_at": cmd.expires_at}
+        if gate_res is not None:
+            self.record(
+                "permit_gate",
+                (self.task, cmd.revision),
+                cmd.revision,
+                {
+                    "authorization_ref": cmd.authorization_ref,
+                    "gate_audit_id": gate_res.get("audit_id"),
+                    "gate_decision": gate_res["gate_decision"],
+                    "material_class": gate_res["material_class"],
+                    "isolate_from_promote_main": gate_res["isolate_from_promote_main"],
+                    "exclude_from_scoring_calibration": gate_res[
+                        "exclude_from_scoring_calibration"
+                    ],
+                },
+            )
+            out["gate_decision"] = gate_res["gate_decision"]
+            out["gate_audit_id"] = gate_res.get("audit_id")
+            out["isolate_from_promote_main"] = gate_res["isolate_from_promote_main"]
+            out["exclude_from_scoring_calibration"] = gate_res[
+                "exclude_from_scoring_calibration"
+            ]
+        return out
 
     def granted(self, save):
         p = save.plan
@@ -371,7 +481,66 @@ class Ledger:
             )
         )
         check(halted != "HALT_FOR_HUMAN", "OP_HALTED")
+        if p.execution_mode in wire.MEASUREMENT:
+            self._recheck_measurement_gate(save, g, row.actor_id)
         return g
+
+    def _recheck_measurement_gate(self, save, grant, issuer):
+        """Reservations, claims and renewals require the original material approval."""
+        proof = self.find("permit_gate", self.task, save.revision)
+        check(
+            proof is not None
+            and proof.actor_id == issuer
+            and isinstance(proof.payload, dict)
+            and proof.payload.get("authorization_ref") == grant.authorization_ref
+            and proof.payload.get("gate_decision") in ("ALLOW_PROBE_B", "ROUTE_MAIN_A"),
+            "PERMIT_GATE_REQUIRED",
+            403,
+        )
+        try:
+            audit_id = UUID(proof.payload["gate_audit_id"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise ApiError(
+                403, "PERMIT_GATE_REQUIRED", "缺少有效的材料审批记录"
+            ) from None
+        prior = self.db.scalar(
+            self.events("gate_decision").where(
+                Event.id == audit_id, Event.actor_id == issuer
+            )
+        )
+        check(
+            prior is not None and isinstance(prior.payload, dict),
+            "PERMIT_GATE_REQUIRED",
+            403,
+        )
+        approved = prior.payload
+        lineage = approved.get("lineage_proof") or {}
+        check(
+            save.plan.gate_snapshot_id is not None
+            and save.plan.account_purpose is not None
+            and isinstance(lineage, dict)
+            and lineage.get("snapshot_id") == str(save.plan.gate_snapshot_id)
+            and lineage.get("artifact_manifest_sha256")
+            and approved.get("account_purpose") == save.plan.account_purpose
+            and approved.get("authorization_ref")
+            == grant.authorization_ref
+            == save.plan.authorization_ref
+            and approved.get("gate_decision") == proof.payload["gate_decision"],
+            "PERMIT_GATE_MISMATCH",
+            403,
+        )
+        current = self._enforce_plan_gate(
+            save,
+            authorization_ref=grant.authorization_ref,
+            expires_at=grant.expires_at,
+            permit_maintainer_verified=True,
+        )
+        check(
+            current["gate_decision"] == approved["gate_decision"]
+            and current["lineage_proof"]["artifact_manifest_sha256"]
+            == lineage["artifact_manifest_sha256"],
+            "GATE_MATERIAL_CHANGED",
+        )
 
     def available(self, save, grant):
         from app.platform.probe_budget import remaining

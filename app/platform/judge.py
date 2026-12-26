@@ -752,7 +752,15 @@ def enqueue_probe_submission(
     expected_gain: float | None = None,
 ) -> list[JudgeSubmission]:
     """Enqueue 1..3 probe submissions for median denoising based on expected gain & bucket band."""
+    from app.platform.probe_gate import is_main_diagnostic_run
     from app.platform.probe_isolation import get_probe_isolation_cfg
+
+    if is_main_diagnostic_run(run):
+        raise ApiError(
+            403,
+            "MAIN_DIAGNOSTIC_PROBE_FORBIDDEN",
+            "主号诊断运行禁止入队探针号通道。",
+        )
 
     op_cfg = session.scalar(
         select(OpConfig).where(
@@ -818,6 +826,11 @@ def evaluate_auto_promote_main(
     )
     if op_cfg is None or op_state is None:
         return (False, ["op_not_found"])
+
+    from app.platform.probe_gate import is_main_diagnostic_run
+
+    if is_main_diagnostic_run(run):
+        return (False, ["main_diagnostic_isolated_from_promote_main"])
 
     failed_reasons: list[str] = []
 
@@ -1115,20 +1128,25 @@ def _load_snapshot_source_files(
 
     mat_err = ""
     try:
-        meta = fetch_materialization_meta(session, space_id, op_slug, snap)
+        meta = fetch_materialization_meta(
+            session, space_id, op_slug, snap, strict=strict_probe_target
+        )
         if meta:
-            mat = materialize_source_from_meta(meta, use_cache=False)
+            mat = materialize_source_from_meta(
+                meta, use_cache=False, verify_base=strict_probe_target
+            )
             if mat.materialized and mat.file_sources:
                 return mat.file_sources, ""
             mat_err = mat.error or "materialization_empty"
     except Exception as exc:
         mat_err = f"materialization_exception:{type(exc).__name__}"
 
-    if strict_probe_target and mat_err:
-        return {}, mat_err
-
-    if strict_probe_target and _is_tarball_path(snap.archive_path):
-        return {}, "probe_tarball_unreadable"
+    if strict_probe_target:
+        return {}, mat_err or (
+            "probe_tarball_unreadable"
+            if _is_tarball_path(snap.archive_path)
+            else "missing_materialization_base"
+        )
 
     chain_info = resolve_base_tarball_and_patches(session, space_id, op_slug, snap)
     merged: dict[str, str] = {}
@@ -1147,29 +1165,61 @@ def _enforce_probe_dispatch_gate(
     op_cfg: OpConfig | None,
     op_state: OpState | None,
     now: datetime,
+    *,
+    submitter_id: UUID | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Final non-bypassable dispatch gate for target_kind='probe' submissions."""
+    from app.platform.probe_gate import (
+        _load_main_files,
+        is_main_diagnostic_run,
+        record_dispatch_gate_audit,
+    )
     from app.platform.probe_isolation import (
         get_probe_isolation_cfg,
         is_probe_shell_lineage,
         scan_probe_similarity,
     )
 
+    run = session.get(ExperimentRun, sub.run_id) if sub.run_id is not None else None
+    if is_main_diagnostic_run(run):
+        sub.queue_status = "canceled"
+        sub.error_message = (
+            "PROBE_LINEAGE_VIOLATION: main_diagnostic_forbidden_on_probe_channel"
+        )
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_LINEAGE_VIOLATION",
+            details={"reason": "main_diagnostic_forbidden_on_probe_channel"},
+        )
+        return False, {}
+
     iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
     if not iso_cfg.is_strict:
         return True, {}
 
-    run = session.get(ExperimentRun, sub.run_id) if sub.run_id is not None else None
     snap = (
         session.get(OpSnapshot, sub.snapshot_id)
         if sub.snapshot_id is not None
         else None
     )
 
-    # Hard Gate A: action, run type, non-golden, non-best, strict probe_shell lineage
+    # Hard Gate A: action, run type, non-diagnostic, non-golden, non-best, strict probe_shell lineage
     lineage_violations: list[str] = []
     if sub.action != "probe":
         lineage_violations.append(f"invalid_action:{sub.action}")
+    if is_main_diagnostic_run(run):
+        lineage_violations.append("main_diagnostic_forbidden_on_probe_channel")
     if not _is_probe_only_run(run):
         lineage_violations.append("not_probe_only_run")
     if snap is None:
@@ -1215,6 +1265,17 @@ def _enforce_probe_dispatch_gate(
                 "violations": lineage_violations,
             },
         )
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_LINEAGE_VIOLATION",
+            details={"reason": reason_str},
+        )
         return False, {}
 
     # Hard Gate B: materialized source k-gram containment + contiguous line scan
@@ -1245,6 +1306,71 @@ def _enforce_probe_dispatch_gate(
                 "error": probe_mat_err,
             },
         )
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_SIMILARITY_SCAN_ERROR",
+            details={"error": probe_mat_err},
+        )
+        return False, {}
+
+    # Hard Gate A2: verify non-symlink .probe-shell-only marker directly on base tarball
+    from app.platform.probe_isolation import inspect_tarball_has_probe_marker
+    from app.platform.snapshots import SnapshotStore
+    from app.platform.source_materialize import fetch_materialization_meta
+
+    mat_meta = fetch_materialization_meta(
+        session, space_id, sub.op_slug, snap, strict=True
+    )
+    base_arc = str(mat_meta.get("base_archive_path") or "") if mat_meta else ""
+    base_sha = (str(mat_meta.get("base_sha256") or "") or None) if mat_meta else None
+    marker_ok = False
+    if base_arc:
+        try:
+            raw_base = SnapshotStore().read_snapshot(base_arc, expected_sha256=base_sha)
+            marker_ok = inspect_tarball_has_probe_marker(raw_base)
+        except Exception:
+            marker_ok = False
+    if not marker_ok:
+        sub.queue_status = "canceled"
+        sub.error_message = "PROBE_LINEAGE_VIOLATION: missing_probe_marker"
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        emit_activity(
+            session,
+            space_id=space_id,
+            op_slug=sub.op_slug,
+            actor_name="探针隔离终闸",
+            kind="judge.probe_leak_blocked",
+            severity="error",
+            summary=f"已拦截 {sub.op_slug} 缺失非符号链接 .probe-shell-only 标记的探针提交",
+            payload={
+                "code": "PROBE_LINEAGE_VIOLATION",
+                "submission_row_id": str(sub.id),
+                "run_id": str(run.id) if run is not None else None,
+                "snapshot_id": str(sub.snapshot_id) if sub.snapshot_id else None,
+                "violations": ["missing_probe_marker"],
+            },
+        )
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_LINEAGE_VIOLATION",
+            details={"reason": "missing_probe_marker"},
+        )
         return False, {}
     common_snap: OpSnapshot | None = None
     if iso_cfg.probe_shell_rev is not None:
@@ -1264,44 +1390,29 @@ def _enforce_probe_dispatch_gate(
         # Fail more conservatively: do not subtract an unreadable scaffold snapshot.
         common_files = {}
 
-    main_snaps: list[OpSnapshot] = []
-    seen_main_ids: set[UUID] = set()
-    if op_state is not None and op_state.best_snapshot_id is not None:
-        best_s = session.get(OpSnapshot, op_state.best_snapshot_id)
-        if best_s is not None:
-            main_snaps.append(best_s)
-            seen_main_ids.add(best_s.id)
-
-    recent_candidates = list(
-        session.scalars(
-            select(OpSnapshot)
-            .where(
-                OpSnapshot.space_id == space_id,
-                OpSnapshot.op_slug == sub.op_slug,
-                OpSnapshot.track == "main",
-            )
-            .order_by(OpSnapshot.rev.desc())
-            .limit(10)
-        ).all()
+    main_files_list, main_error = _load_main_files(
+        session, space_id, sub.op_slug, op_state, dispatch_snapshot_id=snap.id
     )
-    for cand in recent_candidates:
-        if len(main_snaps) >= 6:
-            break
-        if cand.id in seen_main_ids:
-            continue
-        if snap is not None and cand.id == snap.id:
-            continue
-        cand_sum = str(getattr(cand, "summary", "") or "")
-        if cand_sum.startswith("[probe_shell:") or cand_sum.startswith("[probe_only:"):
-            continue
-        main_snaps.append(cand)
-        seen_main_ids.add(cand.id)
-
-    main_files_list: list[tuple[str, dict[str, str]]] = []
-    for ms in main_snaps:
-        m_files, _ = _load_snapshot_source_files(session, space_id, sub.op_slug, ms)
-        if m_files:
-            main_files_list.append((f"rev{ms.rev}", m_files))
+    if main_error:
+        sub.queue_status = "canceled"
+        sub.error_message = f"PROBE_SIMILARITY_SCAN_ERROR: {main_error}"
+        if run is not None:
+            run.decision = "canceled"
+            run.fail_reason = sub.error_message
+            run.updated_at = now
+        session.flush()
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_SIMILARITY_SCAN_ERROR",
+            details={"error": main_error},
+        )
+        return False, {}
 
     sim = scan_probe_similarity(
         probe_files,
@@ -1339,8 +1450,30 @@ def _enforce_probe_dispatch_gate(
                 **sim,
             },
         )
+        record_dispatch_gate_audit(
+            session,
+            space_id=space_id,
+            actor_id=submitter_id or sub.submitter_id or sub.id,
+            op_slug=sub.op_slug,
+            submission_row_id=sub.id,
+            snapshot_id=sub.snapshot_id,
+            allowed=False,
+            code="PROBE_SIMILARITY_BLOCKED",
+            details=sim,
+        )
         return False, {}
 
+    record_dispatch_gate_audit(
+        session,
+        space_id=space_id,
+        actor_id=submitter_id or sub.submitter_id or sub.id,
+        op_slug=sub.op_slug,
+        submission_row_id=sub.id,
+        snapshot_id=sub.snapshot_id,
+        allowed=True,
+        code="ALLOW_PROBE_B",
+        details={"probe_shell_rev": iso_cfg.probe_shell_rev},
+    )
     return True, {
         "snapshot_track": "probe_shell",
         "probe_gate_verified": True,
@@ -1542,7 +1675,13 @@ def poll_judge_submission(
                 )
             )
             allowed, probe_gate_meta = _enforce_probe_dispatch_gate(
-                session, space_id, sub, gate_cfg, gate_state, now
+                session,
+                space_id,
+                sub,
+                gate_cfg,
+                gate_state,
+                now,
+                submitter_id=submitter.id,
             )
             if not allowed:
                 continue
@@ -1794,10 +1933,13 @@ def report_judge_submission(
             "replayed": True,
         }
 
+    from app.platform.probe_gate import is_main_diagnostic_run
+
+    _sub_run = session.get(ExperimentRun, sub.run_id) if sub.run_id else None
     if (sub.action == "probe") != (sub.target_kind == "probe") or (
         sub.action == "promote_main"
-        and sub.run_id
-        and _is_probe_only_run(session.get(ExperimentRun, sub.run_id))
+        and _sub_run is not None
+        and (_is_probe_only_run(_sub_run) or is_main_diagnostic_run(_sub_run))
     ):
         policy.deny(space_id, "report", "LOCAL_PURPOSE_MISMATCH", category="A")
     if sub.target_kind == "main":
@@ -3174,7 +3316,11 @@ def report_local_submission(
     run = session.get(ExperimentRun, run_id) if run_id is not None else None
     if not run or run.space_id != space_id or run.op_slug != op_slug:
         raise ApiError(409, "LOCAL_RUN_MISMATCH", "运行来源不符")
-    if target_kind == "main" and _is_probe_only_run(run):
+    from app.platform.probe_gate import is_main_diagnostic_run
+
+    if target_kind == "main" and (
+        _is_probe_only_run(run) or is_main_diagnostic_run(run)
+    ):
         policy.deny(space_id, "local_report", "LOCAL_PURPOSE_MISMATCH", category="A")
     submission_id = _receipt_id(
         session, space_id, submission_id, exclude=submission_row_id
