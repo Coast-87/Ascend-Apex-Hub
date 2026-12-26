@@ -388,7 +388,36 @@ def require_external(space, stage, action, **context):
         raise ApiError(403, "EXTERNAL_GATE_DISABLED", "外发关闭，材料未进入提测队列")
 
 
-def manifest(db, snap, *, required_track=None):
+def _snapshot_binding(row):
+    return (
+        row.rev,
+        row.parent_rev,
+        row.archive_path,
+        row.archive_sha256,
+        row.track,
+        row.is_golden,
+        row.patch_text,
+    )
+
+
+def lock_verified_snapshots(db, space, op_slug, verified):
+    """Pin the exact database rows verified before locking, without reopening files."""
+    rows = db.scalars(
+        select(OpSnapshot)
+        .where(
+            OpSnapshot.space_id == space,
+            OpSnapshot.op_slug == op_slug,
+            OpSnapshot.id.in_(verified),
+        )
+        .order_by(OpSnapshot.id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    if not verified or {row.id: _snapshot_binding(row) for row in rows} != verified:
+        deny(space, "dispatch", "DISPATCH_CHANGED")
+
+
+def manifest(db, snap, *, required_track=None, verified=None):
     """Fingerprint the reconstruction closure, not just the final patch."""
     space = snap.space_id
     rows = []
@@ -416,6 +445,10 @@ def manifest(db, snap, *, required_track=None):
             break
         if not tar and current.patch_text.encode() != data:
             break
+        if verified is not None:
+            # Private in-memory binding only; never add archive paths or patch data
+            # to the manifest returned to callers.
+            verified[current.id] = _snapshot_binding(current)
         rows.append(
             [str(current.id), current.rev, current.parent_rev, current.archive_sha256]
         )

@@ -1383,3 +1383,106 @@ def test_error_without_external_id_stays_pending(scenario):
         assert db.get(ProbeAttempt, p.row).state == "uncertain"
         sender = db.get(JudgeSubmitter, db.get(JudgeSubmission, p.row).submitter_id)
         assert sender.daily_used == 0 and sender.last_submit_at is None
+
+
+@pytest.mark.parametrize("kind", ["main", "probe"])
+def test_confirm_releases_space_for_file_io(scenario, monkeypatch, kind):
+    from sqlalchemy import text
+
+    from app.platform import judge_channels
+    from app.platform.snapshots import SnapshotStore
+
+    s = scenario
+    p = enroll(s, kind)
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    reads = []
+    policies = []
+    budgets = []
+
+    def available():
+        # Separate connection and transaction, using the real space lock key.
+        with Session(s.engine) as other, other.begin():
+            return other.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"),
+                {"name": f"probe-budget:{s.space}"},
+            )
+
+    original_read = SnapshotStore.read_snapshot
+    original_policy = policy.policy
+    original_budget = judge_channels.reservation_fits
+
+    def read(store, path, *args, **kwargs):
+        reads.append((path, available()))
+        return original_read(store, path, *args, **kwargs)
+
+    def load_policy(space):
+        policies.append(available())
+        return original_policy(space)
+
+    def budget(*args, **kwargs):
+        budgets.append(available())
+        return original_budget(*args, **kwargs)
+
+    monkeypatch.setattr(SnapshotStore, "read_snapshot", read)
+    monkeypatch.setattr(policy, "policy", load_policy)
+    monkeypatch.setattr(judge_channels, "reservation_fits", budget)
+    assert available()
+    result = s.c.post(p.route + "/confirm", headers=p.headers)
+    assert result.json()["confirmed"], result.text
+    assert available()
+    assert budgets == [False]
+    if kind == "main":
+        assert {Path(path).name for path, _ in reads} == {"rev_2.patch", "rev_1.tar.gz"}
+    assert reads and all(free for _, free in reads), reads
+    assert policies and all(policies), policies
+
+
+def test_confirm_rejects_changed_parent_between_read_and_lock(scenario, monkeypatch):
+    from sqlalchemy import text
+
+    from app.platform import judge_channels
+
+    s = scenario
+    p = enroll(s, "main")
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    original = judge_channels.lock_space
+
+    def change_parent(db, space):
+        with Session(s.engine) as other, other.begin():
+            other.execute(text("SET LOCAL lock_timeout='2s'"))
+            other.get(OpSnapshot, s.snaps[0]).archive_sha256 = "b" * 64
+        original(db, space)
+
+    monkeypatch.setattr(judge_channels, "lock_space", change_parent)
+    result = s.c.post(p.route + "/confirm", headers=p.headers)
+    assert result.status_code == 403, result.text
+    _no_authorization(s, p)
+
+
+def test_promotion_grant_expires_during_lock_wait(scenario, monkeypatch):
+    from app.platform import judge_channels
+
+    s = scenario
+    p = enroll(s, "main")
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    original = judge_channels.lock_space
+
+    class ExpiredClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2100, 1, 1, tzinfo=tz)
+
+    def wait(db, space):
+        original(db, space)
+        monkeypatch.setattr(policy, "datetime", ExpiredClock)
+
+    monkeypatch.setattr(judge_channels, "lock_space", wait)
+    result = s.c.post(p.route + "/confirm", headers=p.headers)
+    assert result.status_code == 403 and result.json()["code"] == "UNBOUND_OR_EXPIRED"
+    _no_authorization(s, p)

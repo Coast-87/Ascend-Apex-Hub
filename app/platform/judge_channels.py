@@ -36,8 +36,19 @@ def channels(principal):
 
 def check_operator(principal, kind, label, *, receipt=False, required=False):
     """Keep legacy offline bookkeeping. Live lanes require their exact token and label."""
+    return _operator_identity(
+        principal,
+        kind,
+        label,
+        policy.policy(principal.space_id),
+        receipt=receipt,
+        required=required,
+    )
+
+
+def _operator_identity(principal, kind, label, rules, *, receipt=False, required=False):
+    """Check a loaded policy, including expiry, without accessing the policy file."""
     space = principal.space_id
-    rules = policy.policy(space)
     grant = policy.binding(principal, rules)
     node = grant.submitter if grant else None
     if (
@@ -73,6 +84,7 @@ def dispatch_key(
         _inspect_probe_dispatch,
         _is_probe_only_run,
         _promotion_check,
+        _utcnow,
         resolve_problem_object_id,
     )
     from app.platform.probe_gate import is_main_diagnostic_run
@@ -90,7 +102,6 @@ def dispatch_key(
         policy.deny(space, "dispatch", "SUBMITTER_IDENTITY_MISMATCH")
     identity = check_operator(principal, sender.kind, sender.label, required=True)
     snap = db.get(OpSnapshot, sub.snapshot_id) if sub.snapshot_id else None
-    run = db.get(ExperimentRun, sub.run_id) if sub.run_id else None
     probe = sender.kind == "probe"
     rollback = sub.action == "rollback_main"
     if (
@@ -98,7 +109,26 @@ def dispatch_key(
         or snap.space_id != space
         or snap.op_slug != sub.op_slug
         or sub.action not in ({"probe"} if probe else {"promote_main", "rollback_main"})
-        or is_main_diagnostic_run(run)
+    ):
+        policy.deny(space, "dispatch", "LOCAL_PURPOSE_MISMATCH", category="A")
+
+    if lock_promotion:
+        # Read the entire patch chain and recheck the deployment policy before
+        # taking the shared budget lock. Only database work follows that lock.
+        verified = {}
+        material = policy.manifest(db, snap, required_track="main", verified=verified)
+        rules = policy.policy(space)
+        sender = _lock_confirmation(db, sub, sender)
+        policy.lock_verified_snapshots(db, space, sub.op_slug, verified)
+        now = _utcnow()
+
+    run = (
+        db.get(ExperimentRun, sub.run_id, populate_existing=lock_promotion)
+        if sub.run_id
+        else None
+    )
+    if (
+        is_main_diagnostic_run(run)
         or (sub.run_id and not run)
         or (
             run
@@ -123,7 +153,9 @@ def dispatch_key(
         )
     cfg = db.scalar(config)
     state = db.scalar(
-        select(OpState).where(OpState.space_id == space, OpState.op_slug == sub.op_slug)
+        select(OpState)
+        .where(OpState.space_id == space, OpState.op_slug == sub.op_slug)
+        .execution_options(populate_existing=lock_promotion)
     )
     if not cfg or not state:
         policy.deny(space, "dispatch", "INCOMPLETE_MATERIAL")
@@ -152,9 +184,15 @@ def dispatch_key(
             policy.deny(space, "dispatch", "PROMOTION_BLOCKED")
     if daily_used_on(sender, now) >= sender.daily_limit:
         policy.deny(space, "dispatch", "DAILY_LIMIT_REACHED")
-    material = policy.manifest(
-        db, snap, required_track="probe_shell" if probe else "main"
-    )
+    if lock_promotion:
+        # Expiry can change while waiting for the sender, space or row locks.
+        identity = _operator_identity(
+            principal, sender.kind, sender.label, rules, required=True
+        )
+    else:
+        material = policy.manifest(
+            db, snap, required_track="probe_shell" if probe else "main"
+        )
     return digest(
         "judge-v1",
         space,
@@ -228,8 +266,6 @@ def active_dispatch(db, principal, row_id, *, confirm=False):
 
     sender = db.get(JudgeSubmitter, sub.submitter_id)
     promotion = confirm and sub.action == "promote_main"
-    if promotion:
-        sender = _lock_confirmation(db, sub, sender)
     now = _utcnow()
     key = dispatch_key(db, principal, sender, sub, now=now, lock_promotion=promotion)
     if key != attempt.execution_key:
