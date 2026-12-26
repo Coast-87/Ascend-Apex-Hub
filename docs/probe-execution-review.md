@@ -33,7 +33,7 @@ V2 显式流程如下。
 1. 通过原协议保存计划，维护者授权，指定主体先申请额度。MCP 的 wf_reserve_probe 可显式传 protocol 执行 preview、save 或 request，外层题目、签名必须相同，禁止混用旧强制标记。
 2. POST /api/v1/command-center/probe-protocol/offers 传配置中的协商字段，去掉 argv，加 op_slug、probe_kind。没有匹配时返回 waiting_compatible_runner。只列出分配给当前主体的设备预留，材料只传引用。
 3. POST 同前缀 /pickup 追加 task_id、revision、attempt_id、offer。服务重新验证计划、授权、能力、环境、预留和报价摘要。只有领取成功且内容未变才调用本地命令。输入含 scope、plan、questions、request_id、attempt_id、purpose、variant、baseline 和版本字段。无授权正文。
-4. 程序返回下例 JSON。Runner 绑定任务、尝试和来源引用，向 /report 回报。可重试同一份回报，不能再启动命令。数据库在单个事务内结算并保存观测。超时或解析失败留下失败尝试。领取后失联且无法确认状态时，租约进入待核，核对原尝试后再处理。
+4. 程序返回下例 JSON。Runner 绑定任务、尝试和来源引用，向 /report 回报。可重试同一份回报，不能再启动命令。数据库在单个事务内结算并保存观测。本地命令超时、领取内容不符或观测校验失败时，Runner 用原预约回报失败。服务端明确返回 422 或观测校验类 409 时，也使用同一回执回报失败。传输超时或回执冲突时不得改写结果。领取后失联且无法确认状态时，租约进入待核，核对原尝试后再处理。
 
 ```json
 {"evidence_version":"1","observations":[{"observation_id":"obs-1","question_ids":["rank"],"measured_at":"2023-01-01T00:00:00Z","value":3,"unit":"axes","version":"A","window":"warm","hit":"yes"}]}

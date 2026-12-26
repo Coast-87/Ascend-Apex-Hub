@@ -11,7 +11,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from pydantic import ValidationError
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.auth import Principal
@@ -35,6 +36,7 @@ from app.platform.models import (
     ResearchEntry,
 )
 from app.platform.research import ledger as research_ledger
+from app.platform.research.index import fingerprint
 from app.platform.research.schema import Batch, Entry, Scope
 
 MIGRATION_TASK_ID = UUID("00000000-0000-4000-8000-00000000a120")
@@ -89,15 +91,17 @@ def _resolve_scope(
         missing.append("problem_id")
     if missing:
         return None, missing
-    return (
-        Scope(
+    try:
+        scope = Scope(
             platform=platform,
             competition_id=competition_id,
             problem_id=problem_id,
             op_slug=op_slug,
-        ),
-        [],
-    )
+        )
+    except ValidationError as exc:
+        # Only identify unusable fields, never return their raw values.
+        return None, [str(e["loc"][0]) for e in exc.errors() if e["loc"]]
+    return scope, []
 
 
 def _existing_mappings(session: Session, space_id: UUID) -> dict[str, dict[str, Any]]:
@@ -416,7 +420,7 @@ def _plan_legacy_items(
         exec_map = {
             "completed": "success",
             "failed": "failed",
-            "canceled": "interrupted",
+            "cancelled": "interrupted",
             "reserved": "pending",
             "queued": "pending",
             "running": "running",
@@ -449,35 +453,46 @@ def _plan_legacy_items(
             }
         }
         overclaim = _detect_overclaim_metadata(r.conclusion or "")
-        entry = Entry(
-            id=entry_id,
-            kind="observation",
-            subject=r.target_signature or r.probe_kind or r.op_slug,
-            attribute=r.probe_kind or "legacy_probe",
-            observed_at=observed_at,
-            available_at=available_at,
-            execution=execution,  # type: ignore[arg-type]
-            validity=validity,  # type: ignore[arg-type]
-            verdict="unknown",
-            acceptance="pending",
-            grade="D",
-            value_state="VALUE" if r.score is not None else "UNKNOWN",
-            data={
-                "legacy_source": "probe_record",
-                "legacy_id": str(r.id),
-                "legacy_status": r.status,
-                "legacy_probe_kind": r.probe_kind,
-                "target_signature": r.target_signature,
-                "score": r.score,
-                "est_hid": r.est_hid,
-                "is_noise_only": bool(r.is_noise_only),
-                "node_noise_tag": r.node_noise_tag,
-                **({"submission_id": sub_id} if sub_id else {}),
-                "conclusion_raw": (r.conclusion or "")[:500],
-                "metrics": safe_rm,
-                **overclaim,
-            },
-        )
+        try:
+            entry = Entry(
+                id=entry_id,
+                kind="observation",
+                subject=r.target_signature or r.probe_kind or r.op_slug,
+                attribute=r.probe_kind or "legacy_probe",
+                observed_at=observed_at,
+                available_at=available_at,
+                execution=execution,  # type: ignore[arg-type]
+                validity=validity,  # type: ignore[arg-type]
+                verdict="unknown",
+                acceptance="pending",
+                grade="D",
+                value_state="VALUE" if r.score is not None else "UNKNOWN",
+                data={
+                    "legacy_source": "probe_record",
+                    "legacy_id": str(r.id),
+                    "legacy_status": r.status,
+                    "legacy_probe_kind": r.probe_kind,
+                    "target_signature": r.target_signature,
+                    "score": r.score,
+                    "est_hid": r.est_hid,
+                    "is_noise_only": bool(r.is_noise_only),
+                    "node_noise_tag": r.node_noise_tag,
+                    **({"submission_id": sub_id} if sub_id else {}),
+                    "conclusion_raw": (r.conclusion or "")[:500],
+                    "metrics": safe_rm,
+                    **overclaim,
+                },
+            )
+        except ValidationError:
+            quarantined_record_ids.add(r.id)
+            quarantined.append(
+                {
+                    "legacy_key": legacy_key,
+                    "op_slug": r.op_slug,
+                    "reason": "invalid_legacy_entry",
+                }
+            )
+            continue
         planned.append(
             {
                 "legacy_key": legacy_key,
@@ -600,34 +615,44 @@ def _plan_legacy_items(
         overclaim = _detect_overclaim_metadata(f.fact_text or "")
         # Legacy verified/pinned retains old semantics in data, never auto-promoted to accepted confirmed claim
         supports = [f"legacy-rec-{f.probe_record_id}"] if f.probe_record_id else []
-        entry = Entry(
-            id=entry_id,
-            kind="claim",
-            subject=f.target_signature or f.op_slug,
-            attribute=f.category or "legacy_fact",
-            observed_at=observed_at,
-            available_at=available_at,
-            execution="unknown",
-            validity="unknown",
-            verdict="unknown",
-            acceptance="pending",
-            grade="D",
-            value_state="UNKNOWN",
-            supports=supports,
-            reason="legacy_migration_pending_review",
-            data={
-                "legacy_source": "probe_fact",
-                "legacy_id": str(f.id),
-                "legacy_status": f.status,
-                "legacy_verified": f.status in {"verified", "pinned"},
-                "legacy_pinned": f.status == "pinned",
-                "legacy_confidence": f.confidence,
-                "fact_text_raw": (f.fact_text or "")[:600],
-                "target_signature": f.target_signature,
-                "created_by": f.created_by,
-                **overclaim,
-            },
-        )
+        try:
+            entry = Entry(
+                id=entry_id,
+                kind="claim",
+                subject=f.target_signature or f.op_slug,
+                attribute=f.category or "legacy_fact",
+                observed_at=observed_at,
+                available_at=available_at,
+                execution="unknown",
+                validity="unknown",
+                verdict="unknown",
+                acceptance="pending",
+                grade="D",
+                value_state="UNKNOWN",
+                supports=supports,
+                reason="legacy_migration_pending_review",
+                data={
+                    "legacy_source": "probe_fact",
+                    "legacy_id": str(f.id),
+                    "legacy_status": f.status,
+                    "legacy_verified": f.status in {"verified", "pinned"},
+                    "legacy_pinned": f.status == "pinned",
+                    "legacy_confidence": f.confidence,
+                    "fact_text_raw": (f.fact_text or "")[:600],
+                    "target_signature": f.target_signature,
+                    "created_by": f.created_by,
+                    **overclaim,
+                },
+            )
+        except ValidationError:
+            quarantined.append(
+                {
+                    "legacy_key": legacy_key,
+                    "op_slug": f.op_slug,
+                    "reason": "invalid_legacy_entry",
+                }
+            )
+            continue
         planned.append(
             {
                 "legacy_key": legacy_key,
@@ -786,8 +811,9 @@ def migrate_legacy(
         try:
             with session.begin_nested():
                 res = research_ledger.ingest(session, principal, batch)
-                imported_count += int(res.get("new", 0))
-                replayed_count += int(res.get("duplicates", 0))
+                batch_new = int(res.get("new", 0))
+                batch_replayed = int(res.get("duplicates", 0))
+                batch_watermarks = {}
                 for g in group:
                     ev_key = probe_plans.digest("migration_map", g["legacy_key"])
                     existing_map = session.scalar(
@@ -819,9 +845,10 @@ def migrate_legacy(
                                 },
                             )
                         )
-                    watermarks[g["op_slug"]] = list(g["watermark"])
+                    batch_watermarks[g["op_slug"]] = list(g["watermark"])
                 session.flush()
         except Exception:
+            remaining += len(group)
             # Shared by the API response and the audit log. Driver errors can
             # contain SQL parameters or the original private record.
             failed_items.append(
@@ -831,6 +858,12 @@ def migrate_legacy(
                     "error": "MIGRATION_BATCH_FAILED",
                 }
             )
+
+        else:
+            # Count a group only after the savepoint itself has committed.
+            imported_count += batch_new
+            replayed_count += batch_replayed
+            watermarks.update(batch_watermarks)
 
     # Record batch audit event
     session.add(
@@ -888,25 +921,31 @@ def verify_migration(
     if op_slug:
         mappings = {k: v for k, v in mappings.items() if v.get("op_slug") == op_slug}
 
-    entry_ids = [str(v.get("entry_id")) for v in mappings.values() if v.get("entry_id")]
+    expected = {
+        (fingerprint(v.get("scope")), str(v.get("entry_id") or "")): v.get("scope")
+        for v in mappings.values()
+    }
     found_rows = (
         {
-            r.entry_id: r
-            for r in session.scalars(
+            (row.scope_hash, row.entry_id): row
+            for row in session.scalars(
                 select(ResearchEntry).where(
                     ResearchEntry.space_id == space_id,
-                    ResearchEntry.entry_id.in_(entry_ids),
+                    tuple_(ResearchEntry.scope_hash, ResearchEntry.entry_id).in_(
+                        list(expected)
+                    ),
                 )
-            ).all()
+            )
+            if row.scope_json == expected[(row.scope_hash, row.entry_id)]
         }
-        if entry_ids
+        if expected
         else {}
     )
 
-    missing_entries = [eid for eid in entry_ids if eid not in found_rows]
+    missing_entries = sorted(eid for _, eid in expected.keys() - found_rows.keys())
     auto_confirmed_legacy = [
         eid
-        for eid, row in found_rows.items()
+        for (_, eid), row in found_rows.items()
         if isinstance(row.record_json, dict)
         and row.record_json.get("kind") == "claim"
         and row.record_json.get("acceptance") == "accepted"
@@ -921,7 +960,7 @@ def verify_migration(
             )
         ).all()
     }
-    leaked_deprecated = sorted(deprecated_fact_ids & set(found_rows.keys()))
+    leaked_deprecated = sorted(deprecated_fact_ids & {eid for _, eid in found_rows})
 
     plan = _plan_legacy_items(
         session, space_id, op_slug=op_slug, scope_defaults=scope_defaults

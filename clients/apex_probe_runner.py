@@ -9,6 +9,7 @@ import math
 import os
 import subprocess
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -121,6 +122,58 @@ def measure(argv: list[str], task: dict, *, timeout: float) -> dict:
 PROTOCOL = "/api/v1/command-center/probe-protocol"
 
 
+def _valid_key(value):
+    return (
+        isinstance(value, str)
+        and 1 <= len(value.strip()) <= 200
+        and all(ord(c) >= 32 for c in value.strip())
+    )
+
+
+def _validate_observation(obs, questions):
+    # The standalone Edge client uses the standard library only. Keep the
+    # adapter fields aligned with wire.Observation; the runner supplies identity.
+    keys = {"observation_id", "unit", "window", "version"}
+    allowed = keys | {"measured_at", "question_ids", "value", "hit", "missing_reason"}
+    if (
+        not isinstance(obs, dict)
+        or set(obs) - allowed
+        or any(not _valid_key(obs.get(k)) for k in keys)
+        or obs.get("hit") not in ("yes", "no", "unknown")
+    ):
+        raise ValueError("invalid observation")
+    refs = obs.get("question_ids")
+    if (
+        not isinstance(refs, list)
+        or not 1 <= len(refs) <= 64
+        or not all(_valid_key(k) and k in questions for k in refs)
+        or len(set(refs)) != len(refs)
+    ):
+        raise ValueError("invalid question references")
+    at = obs.get("measured_at")
+    if not isinstance(at, str) or datetime.fromisoformat(at).tzinfo is None:
+        raise ValueError("expected a timestamp with time zone")
+    value, missing = obs.get("value"), obs.get("missing_reason")
+    if value is None:
+        if not _valid_key(missing):
+            raise ValueError("expected missing_reason")
+    elif missing is not None or (
+        type(value) not in (int, float) and not _valid_key(value)
+    ):
+        raise ValueError("invalid observation value")
+
+
+def _send_report(client, payload):
+    for retry in range(3):
+        try:
+            client.request_json("POST", PROTOCOL + "/report", payload)
+            return
+        except EdgeError as error:
+            if not error.retryable or retry == 2:
+                raise
+            time.sleep(1 + retry)
+
+
 def _run_v2(client, op, kind, config, timeout):
     # Standalone and embedded Edge share the exact same negotiation path.
     adapter = {k: v for k, v in config.items() if k != "argv"}
@@ -140,24 +193,7 @@ def _run_v2(client, op, kind, config, timeout):
             if error.status_code == 409:
                 continue
             raise
-        plan = work["plan"]
-        if (
-            work != offer
-            or work["protocol_version"] != "2"
-            or work["evidence_version"] != "1"
-            or work["scope"]["op_slug"] != op
-            or work["probe_kind"] != kind
-            or plan["execution_mode"] != "device_measurement"
-            or plan["environment"] not in adapter["environments"]
-            or plan["route_ref"] not in adapter["routes"]
-            or plan["material_ref"] not in adapter["materials"]
-            or not set(plan["required_capabilities"]) <= set(adapter["capabilities"])
-            or not all(
-                q["problem_type"] in adapter["problem_types"] for q in work["questions"]
-            )
-        ):
-            raise ValueError("unapproved work")
-        receipt = "local-" + work["attempt_id"]
+        receipt = "local-" + identity["attempt_id"]
         result = {
             **identity,
             "protocol_version": "2",
@@ -165,6 +201,25 @@ def _run_v2(client, op, kind, config, timeout):
             "receipt": receipt,
         }
         try:
+            plan = work["plan"]
+            if (
+                work != offer
+                or work["protocol_version"] != "2"
+                or work["evidence_version"] != "1"
+                or work["scope"]["op_slug"] != op
+                or work["probe_kind"] != kind
+                or plan["execution_mode"] != "device_measurement"
+                or plan["environment"] not in adapter["environments"]
+                or plan["route_ref"] not in adapter["routes"]
+                or plan["material_ref"] not in adapter["materials"]
+                or not set(plan["required_capabilities"])
+                <= set(adapter["capabilities"])
+                or not all(
+                    q["problem_type"] in adapter["problem_types"]
+                    for q in work["questions"]
+                )
+            ):
+                raise ValueError("unapproved work")
             output = subprocess.run(
                 config["argv"],
                 input=json.dumps(work),
@@ -188,19 +243,14 @@ def _run_v2(client, op, kind, config, timeout):
             ):
                 raise ValueError("invalid evidence")
             observations = []
+            questions = {q["question_id"] for q in work["questions"]}
+            seen = set()
             for obs in raw["observations"]:
-                if not isinstance(obs, dict) or set(obs) - {
-                    "observation_id",
-                    "question_ids",
-                    "measured_at",
-                    "value",
-                    "unit",
-                    "window",
-                    "version",
-                    "hit",
-                    "missing_reason",
-                }:
-                    raise ValueError("invalid observation")
+                _validate_observation(obs, questions)
+                key = obs["observation_id"].strip()
+                if key in seen:
+                    raise ValueError("duplicate observation")
+                seen.add(key)
                 observations.append(
                     {
                         **obs,
@@ -212,18 +262,45 @@ def _run_v2(client, op, kind, config, timeout):
                     }
                 )
             result.update(execution="success", observations=observations)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError) as exc:
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            TypeError,
+            KeyError,
+            RecursionError,
+            OverflowError,
+        ) as exc:
             result.update(
                 execution="failed", failure=type(exc).__name__, observations=[]
             )
-        for retry in range(3):
-            try:
-                client.request_json("POST", PROTOCOL + "/report", result)
-                return True
-            except EdgeError as error:
-                if not error.retryable or retry == 2:
-                    raise
-                time.sleep(1 + retry)
+        try:
+            _send_report(client, result)
+        except EdgeError as error:
+            # A definitive rejection did not commit the successful report.
+            # Never change the receipt on a timeout or ambiguous response.
+            rejected = error.status_code == 422 or (
+                error.status_code == 409
+                and error.code
+                in {
+                    "FUTURE_OBSERVATION",
+                    "IMMUTABLE_RECORD",
+                    "UNKNOWN_QUESTION",
+                    "OUTSIDE_REQUEST",
+                }
+            )
+            if result["execution"] != "success" or error.retryable or not rejected:
+                raise
+            _send_report(
+                client,
+                dict(
+                    result,
+                    execution="failed",
+                    failure="INVALID_REPORT",
+                    observations=[],
+                ),
+            )
+        return True
     return False
 
 

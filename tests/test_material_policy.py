@@ -527,3 +527,108 @@ def test_policy_rechecked_after_identity_query(scenario):
     assert credential_guard(s.engine, principal, digest, lambda: True)()
     checks = iter([True, False])
     assert not credential_guard(s.engine, principal, digest, lambda: next(checks))()
+
+
+def test_tokens_cannot_inherit_owner_material_policy(scenario):
+    s = scenario
+    rules = policy.policy(s.space)
+    admin_id = next(k for k, v in rules.subjects.items() if v.role == "internal")
+    info_id = next(k for k, v in rules.subjects.items() if v.role == "information")
+    actor = SimpleNamespace(space_id=s.space, agent_id=uuid4(), user_id=admin_id)
+    with pytest.raises(ApiError, match="材料") as denied:
+        policy.binding(actor, rules)
+    assert denied.value.code == "UNBOUND_OR_EXPIRED"
+    actor.agent_id = info_id
+    assert policy.binding(actor, rules).role == "information"
+    actor.agent_id = admin_id
+    assert policy.binding(actor, rules).role == "internal"
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["symlink", "group", "world", "directory", "oversize", "fifo"]
+)
+def test_policy_rejects_insecure_files(scenario, monkeypatch, unsafe):
+    s = scenario
+    path = s.path
+    assert policy.policy(s.space)
+    if unsafe == "symlink":
+        link = path.with_suffix(".link")
+        link.symlink_to(path)
+        path = link
+    elif unsafe == "directory":
+        path = path.parent
+    elif unsafe == "fifo":
+        path = path.with_suffix(".fifo")
+        os.mkfifo(path)
+    elif unsafe == "oversize":
+        path.write_text(path.read_text() + " " * (1 << 20))
+    else:
+        path.chmod(0o620 if unsafe == "group" else 0o602)
+    monkeypatch.setenv("APEX_MATERIAL_POLICY_FILE", str(path))
+    with pytest.raises(ApiError) as denied:
+        policy.policy(s.space)
+    assert denied.value.code == "POLICY_UNAVAILABLE"
+
+
+def test_normalized_local_receipt_never_counts_as_a_probe_attempt(scenario):
+    s = scenario
+    with Session(s.engine) as db, db.begin():
+        run = ExperimentRun(
+            space_id=s.space,
+            op_slug=s.op,
+            level="L1",
+            base_rev=1,
+            snapshot_id=s.snaps[1],
+            decision="queued_probe",
+        )
+        db.add(run)
+        db.flush()
+
+        def local(receipt):
+            return judge.report_local_submission(
+                db,
+                s.space,
+                op_slug=s.op,
+                actor_name="fixture",
+                target_kind="probe",
+                status="Pass",
+                submission_id=receipt,
+                run_id=run.id,
+            )
+
+        for receipt in ("    ", "x" * 81):
+            with pytest.raises(ApiError) as invalid:
+                local(receipt)
+            assert invalid.value.status_code == 422
+        local("  case-1\t")
+        old = db.scalars(
+            select(JudgeSubmission).where(JudgeSubmission.run_id == run.id)
+        ).one()
+        assert old.submission_id == "case-1"
+        with pytest.raises(ApiError) as duplicate:
+            local("case-1 ")
+        assert duplicate.value.code == "RECEIPT_ALREADY_BOUND"
+        first = JudgeSubmission(
+            space_id=s.space,
+            op_slug=s.op,
+            action="probe",
+            target_kind="probe",
+            run_id=run.id,
+            queue_status="dispatched",
+            attempt_no=1,
+            total_attempts=2,
+        )
+        db.add(first)
+        db.flush()
+        old.submission_id = " case-1 "
+        db.flush()
+        with pytest.raises(ApiError) as previous:
+            judge.report_judge_submission(
+                db, s.space, first.id, status="SUBMIT_ERROR", submission_id="case-1"
+            )
+        assert previous.value.code == "RECEIPT_ALREADY_BOUND"
+        result = judge.report_judge_submission(
+            db, s.space, first.id, status="SUBMIT_ERROR", submission_id="  case-2  "
+        )
+        assert result["queue_status"] == "failed" and first.submission_id == "case-2"
+        assert run.decision == "queued_probe"

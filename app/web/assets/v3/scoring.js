@@ -56,10 +56,12 @@ export function buildServerScoringView(item) {
   if (res.hidden_remainder !== undefined && res.hidden_remainder !== null) {
     metrics.push(`隐藏余差 ${fmtNum(res.hidden_remainder, 4)}`);
   }
-  if (res.recovery_rate === null && res.actual_delta === 0) {
+  // Keep a server-supplied null for zero actual gain, even on legacy records.
+  const recovery = Object.hasOwn(res, 'recovery_pct') ? res.recovery_pct : res.recovery_rate;
+  if (recovery === null && res.actual_delta === 0) {
     metrics.push('还原率：未定义（实增为零）');
-  } else if (res.recovery_rate !== undefined && res.recovery_rate !== null) {
-    metrics.push(`还原率 ${fmtNum(res.recovery_rate, 1)}%`);
+  } else if (recovery !== undefined && recovery !== null) {
+    metrics.push(`还原率 ${fmtNum(recovery, 1)}%`);
   }
   if (res.direction_match === true) metrics.push('方向命中：是');
   if (res.direction_match === false) metrics.push('方向命中：否（反向）');
@@ -78,7 +80,8 @@ export function buildServerScoringView(item) {
   if (sum.missing_reason) {
     headBox.appendChild(el('span', 'lbl', `缺口说明：${sum.missing_reason}`));
   }
-  if (res.rule_id || res.model_version || res.model_level) {
+  const level = res.level ?? res.model_level;
+  if (res.rule_id || res.model_version || level) {
     headBox.appendChild(
       el(
         'span',
@@ -86,7 +89,7 @@ export function buildServerScoringView(item) {
         [
           res.rule_id ? `规则 ${res.rule_id}` : null,
           res.model_version ? `模型 ${res.model_version}` : null,
-          res.model_level ? `能力 ${res.model_level}` : null,
+          level ? `能力 ${level}` : null,
         ]
           .filter(Boolean)
           .join(' · '),

@@ -5,6 +5,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { resetWorkspaceState, state } from '../app/web/assets/v3/api.js';
+import { loadResearchPage, renderResearchToolbar } from '../app/web/assets/v3/research.js';
+import { buildServerScoringView } from '../app/web/assets/v3/scoring.js';
 import { summarizeAttributeCoverage } from '../app/web/assets/v3/probe-review.js';
 import {
   classifyReserveResponse,
@@ -181,5 +183,54 @@ test('D06 & H11 static checks: cache-busting coordinated, legacy commander copy 
     if (text.includes('./api.js')) {
       assert.match(text, /\.\/api\.js\?v=10/, `${name} must use coordinated api.js?v=10 import`);
     }
+  }
+});
+
+
+function fixtureDOM(t) {
+  const previous = globalThis.document;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  globalThis.document = {
+    createElement: () => ({
+      children: [],
+      appendChild(child) { this.children.push(child); },
+      setAttribute(k, v) { this[k] = v; },
+      addEventListener() {},
+    }),
+  };
+  return globalThis.document.createElement('div');
+}
+
+test('Scoring displays server fields, including a zero gain and legacy aliases', (t) => {
+  fixtureDOM(t);
+  const show = (result) => JSON.stringify(buildServerScoringView({ result }));
+  const text = show({ level: 'M2', recovery_pct: 84.25, model_level: 'M0' });
+  assert.match(text, /能力 M2/);
+  assert.match(text, /还原率 84.3%/);
+  assert.match(show({ actual_delta: 0, recovery_pct: null, recovery_rate: 37 }), /未定义（实增为零）/);
+  assert.match(show({ model_level: 'M1', recovery_rate: 25 }), /还原率 25.0%/);
+});
+
+test('Research errors replace stale rows and appear in the toolbar', async (t) => {
+  fixtureDOM(t);
+  const cache = { data: { items: [{ id: 'old' }] } };
+  for (const view of ['evidence_trace', 'case_profile']) {
+    let called = false;
+    Object.assign(cache, await loadResearchPage({ view }, async () => {
+      called = true;
+      throw new Error('fixture error');
+    }));
+    assert.equal(called, view !== 'evidence_trace');
+    assert.equal(cache.data, null);
+    const root = document.createElement('div');
+    renderResearchToolbar(root, { scopes: [{ scope: {} }], error: cache.error });
+    const alert = root.children.find((node) => node.role === 'alert');
+    assert.match(alert.textContent, called ? /fixture error/ : /选择一条研究条目/);
+    Object.assign(cache, await loadResearchPage({ view, entryId: 'current' }, async () => ({ items: [] })));
+    assert.equal(cache.error, null);
+    assert.deepEqual(cache.data, { items: [] });
   }
 });

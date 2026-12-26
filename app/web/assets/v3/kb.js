@@ -16,7 +16,7 @@ import {
 } from './api.js?v=10';
 import { renderMarkdown } from '../markdown.js';
 import {
-  queryResearchView,
+  loadResearchPage,
   renderResearchDetail,
   renderResearchToolbar,
 } from './research.js?v=10';
@@ -1031,13 +1031,18 @@ async function fetchAllPublishedKbEntries() {
   return { releaseSeq, total: Math.max(total, all.length), items: all };
 }
 
+let researchRequest = 0;
+
 async function refreshResearchForKb() {
+  const request = ++researchRequest;
   const epoch = state.workspaceEpoch;
   const tb = byId('kb-research-toolbar');
   if (tb) tb.hidden = state.kbStage !== 'probes';
   if (state.kbStage !== 'probes') return;
   const scopes = state.researchCache.scopes || [];
   if (state.researchCache.scopesError) {
+    state.researchCache.data = null;
+    state.researchCache.entryId = null;
     clear(tb);
     const errBox = el('div', 'soft-box');
     errBox.appendChild(el('b', '', '研究索引十视图加载失败'));
@@ -1048,6 +1053,7 @@ async function refreshResearchForKb() {
   }
   if (!scopes.length) {
     state.researchCache.data = null;
+    state.researchCache.entryId = null;
     renderResearchToolbar(tb, {
       scopes: [],
       selectedIdx: 0,
@@ -1064,38 +1070,19 @@ async function refreshResearchForKb() {
   const idx = Math.min(state.researchCache.scopeIdx, scopes.length - 1);
   state.researchCache.scopeIdx = Math.max(0, idx);
   const scope = scopes[state.researchCache.scopeIdx].scope;
-  // evidence_trace requires entry_id; resolve from current selection or prompt cleanly without firing 422
-  let traceEntryId = state.researchCache.entryId;
-  if (state.researchCache.view === 'evidence_trace' && !traceEntryId) {
-    if (state.kbSelectedKey && state.kbSelectedKey.startsWith('res:')) {
-      traceEntryId = state.kbSelectedKey.slice(4);
-      state.researchCache.entryId = traceEntryId;
-    } else if (Array.isArray(state.researchCache.data?.items) && state.researchCache.data.items[0]?.id) {
-      traceEntryId = state.researchCache.data.items[0].id;
-      state.researchCache.entryId = traceEntryId;
-    }
-  }
-  if (state.researchCache.view === 'evidence_trace' && !traceEntryId) {
-    state.researchCache.error = '请先在左侧选择一条研究条目，再切换到证据溯源视图';
-  } else {
-    try {
-      const res = await queryResearchView({
-        scope,
-        view: state.researchCache.view,
-        role: state.researchCache.role,
-        level: 2,
-        entryId: state.researchCache.view === 'evidence_trace' ? traceEntryId : null,
-        offset: state.researchCache.offset,
-        limit: state.researchCache.limit,
-      });
-      if (epoch !== state.workspaceEpoch) return;
-      state.researchCache.data = res;
-      state.researchCache.error = null;
-    } catch (err) {
-      if (epoch !== state.workspaceEpoch) return;
-      state.researchCache.error = err.message;
-    }
-  }
+  const cache = state.researchCache;
+  const page = await loadResearchPage({
+    scope,
+    view: cache.view,
+    role: cache.role,
+    level: 2,
+    entryId: cache.view === 'evidence_trace' ? cache.entryId : null,
+    offset: cache.offset,
+    limit: cache.limit,
+  });
+  if (epoch !== state.workspaceEpoch || request !== researchRequest) return;
+  Object.assign(cache, page);
+  if (cache.error && state.kbSelectedKey?.startsWith('res:')) state.kbSelectedKey = null;
   renderResearchToolbar(tb, {
     scopes,
     selectedIdx: state.researchCache.scopeIdx,
@@ -1103,12 +1090,18 @@ async function refreshResearchForKb() {
     role: state.researchCache.role,
     offset: state.researchCache.offset,
     total: Number(state.researchCache.data?.total || 0),
+    error: cache.error,
     limit: state.researchCache.limit,
     onChange: async (patch) => {
-      if (patch.scopeIdx !== undefined) state.researchCache.scopeIdx = patch.scopeIdx;
+      if (patch.scopeIdx !== undefined) {
+        cache.scopeIdx = patch.scopeIdx;
+        cache.entryId = null;
+        if (state.kbSelectedKey?.startsWith('res:')) state.kbSelectedKey = null;
+      }
       if (patch.view !== undefined) {
-        state.researchCache.view = patch.view;
-        if (patch.view !== 'evidence_trace') state.researchCache.entryId = null;
+        cache.view = patch.view;
+        cache.entryId = patch.view === 'evidence_trace' && state.kbSelectedKey?.startsWith('res:')
+          ? state.kbSelectedKey.slice(4) : null;
       }
       if (patch.role !== undefined) state.researchCache.role = patch.role;
       if (patch.offset !== undefined) state.researchCache.offset = patch.offset;
@@ -1167,7 +1160,7 @@ export async function loadKbView(opts = {}) {
   }
   state.kbCache.probesByOp = {};
   if (scopesRes === null) {
-    state.researchCache.scopesError = '研究范围接口暂不可用，保留上次状态';
+    state.researchCache.scopesError = '研究范围暂不可用，请重试。';
   } else if (Array.isArray(scopesRes.scopes)) {
     state.researchCache.scopesError = null;
     state.researchCache.scopes = scopesRes.scopes;

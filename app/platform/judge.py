@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -1729,6 +1729,27 @@ def _sync_probe_ledger(
     )
 
 
+def _receipt_id(
+    session: Session, space_id: UUID, value: str | None, *, exclude: UUID | None = None
+) -> str | None:
+    cleaned = (value or "").strip()
+    if len(cleaned) > 80:
+        raise ApiError(422, "INVALID_SUBMISSION_ID", "来源回执不能超过 80 个字符")
+    if not cleaned:
+        return None
+    # Older clients could persist surrounding whitespace. New rows always use
+    # the normalized id and the existing unique index handles concurrent writers.
+    query = select(JudgeSubmission.id).where(
+        JudgeSubmission.space_id == space_id,
+        func.btrim(JudgeSubmission.submission_id, " \t\n\r\v\f") == cleaned,
+    )
+    if exclude is not None:
+        query = query.where(JudgeSubmission.id != exclude)
+    if session.scalar(query):
+        raise ApiError(409, "RECEIPT_ALREADY_BOUND", "来源回执已记录")
+    return cleaned
+
+
 def report_judge_submission(
     session: Session,
     space_id: UUID,
@@ -1821,6 +1842,7 @@ def report_judge_submission(
     }
     from app.platform.probe_budget import PENDING, settle_dispatch
 
+    submission_id = _receipt_id(session, space_id, submission_id, exclude=sub.id)
     if is_dispatch_error and not submission_id:
         # A transport error cannot tell whether the remote action happened.
         sub.status = PENDING
@@ -1835,7 +1857,7 @@ def report_judge_submission(
         }
     sub.queue_status = "failed" if is_dispatch_error else "completed"
     if submission_id is not None:
-        sub.submission_id = str(submission_id)[:80]
+        sub.submission_id = submission_id
     settle_dispatch(session, sub, now)
     sub.status = status[:32]
     sub.score = (
@@ -1975,6 +1997,7 @@ def report_judge_submission(
                             JudgeSubmission.space_id == space_id,
                             JudgeSubmission.run_id == run.id,
                             JudgeSubmission.action == "probe",
+                            JudgeSubmission.error_message != "UNVERIFIED_LOCAL_RECEIPT",
                         )
                     ).all()
                 )
@@ -3153,15 +3176,11 @@ def report_local_submission(
         raise ApiError(409, "LOCAL_RUN_MISMATCH", "运行来源不符")
     if target_kind == "main" and _is_probe_only_run(run):
         policy.deny(space_id, "local_report", "LOCAL_PURPOSE_MISMATCH", category="A")
-    if not submission_id or not submission_id.strip():
+    submission_id = _receipt_id(
+        session, space_id, submission_id, exclude=submission_row_id
+    )
+    if not submission_id:
         raise ApiError(422, "LOCAL_RECEIPT_REQUIRED", "缺少来源回执")
-    if session.scalar(
-        select(JudgeSubmission.id).where(
-            JudgeSubmission.space_id == space_id,
-            JudgeSubmission.submission_id == submission_id,
-        )
-    ):
-        raise ApiError(409, "RECEIPT_ALREADY_BOUND", "来源回执已记录")
     if submission_row_id is None:
         if target_kind == "main":
             policy.deny(space_id, "local_report", "MISSING_DISPATCH", category="A")

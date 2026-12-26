@@ -4,8 +4,8 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -99,7 +99,18 @@ def policy(space):
     if path is None:
         return None
     try:
-        raw = Path(path).read_bytes()
+        # Inspect and read the same descriptor. Never follow a symlink or block
+        # on a FIFO supplied in place of the private policy.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path, flags)
+        try:
+            mode = os.fstat(fd).st_mode
+            if not stat.S_ISREG(mode) or mode & 0o022:
+                raise ValueError
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                raw = stream.read((1 << 20) + 1)
+        finally:
+            os.close(fd)
         if len(raw) > 2**20:
             raise ValueError
         data = json.loads(raw, object_pairs_hook=_unique)
@@ -107,7 +118,7 @@ def policy(space):
         if any(str(UUID(k)) != k for k in item["subjects"]):
             raise ValueError
         return Policy.model_validate(item)
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError):
         pass
     deny(space, "policy", "POLICY_UNAVAILABLE")
 
@@ -115,18 +126,16 @@ def policy(space):
 def binding(principal, rules):
     if rules is None:
         return None
-    ids = {principal.agent_id}
-    if principal.user_id:
-        ids.add(principal.user_id)
-    matches = [rules.subjects[k] for k in ids if k in rules.subjects]
-    if len(matches) != 1 or matches[0].expires_at <= datetime.now(UTC):
+    # Web sessions use the user id as their agent id. Tokens need their own grant.
+    match = rules.subjects.get(principal.agent_id)
+    if match is None or match.expires_at <= datetime.now(UTC):
         deny(
             principal.space_id,
             "identity",
             "UNBOUND_OR_EXPIRED",
             actor=principal.agent_id,
         )
-    return matches[0]
+    return match
 
 
 DOWNLOADS = {"workflow_download_snapshot", "platform_download_snapshot_by_id"}

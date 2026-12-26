@@ -447,12 +447,14 @@ def test_judge_timeout_holds_quota_until_evidence(env, monkeypatch):
         assert job2 and job2["attempt_no"] == 2
         sid = UUID(job2["submission_row_id"])
         assert (
-            judge.report_judge_submission(db, space, sid, status="SUBMIT_ERROR")[
-                "queue_status"
-            ]
+            judge.report_judge_submission(
+                db, space, sid, status="SUBMIT_ERROR", submission_id=" \t "
+            )["queue_status"]
             == "dispatched"
         )
         assert db.get(ProbeAttempt, sid).state == "uncertain"
+        assert db.get(JudgeSubmission, sid).status == "PENDING_RECONCILIATION"
+        assert not db.get(JudgeSubmission, sid).submission_id
         assert not judge.poll_judge_submission(db, space, actor)
 
 

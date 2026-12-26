@@ -637,6 +637,9 @@ def test_phase1_invite_join_quick_token_and_rls_isolation(platform_hub) -> None:
     assert hijack_resp.json()["code"] == "USERNAME_TAKEN"
 
     # 5. Populate Team A resources (ops, lease, run, node, submitter, skill release)
+    unbound = client.get("/api/v1/workflow/overview", headers=alice_headers)
+    assert unbound.status_code == 403 and unbound.json()["code"] == "UNBOUND_OR_EXPIRED"
+    enroll(identities[0][0], qt_data["id"])
     ov_a = client.get("/api/v1/workflow/overview", headers=alice_headers)
     assert ov_a.status_code == 200
     assert len(ov_a.json()["ops"]) == 10
@@ -2292,6 +2295,7 @@ def test_review_fixes_regression(platform_hub, monkeypatch) -> None:
             json={"label": f"{name}-agent", "days": 7},
         )
         assert qt.status_code == 201, qt.text
+        enroll(identities[0][0], qt.json()["id"])
         tok = qt.json()["token"]
         user_tokens.append((tok, {"Authorization": f"Bearer {tok}"}))
         client.cookies.clear()

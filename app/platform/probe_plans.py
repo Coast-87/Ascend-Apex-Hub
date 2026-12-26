@@ -411,7 +411,7 @@ class Ledger:
                     "limit",
                     key,
                     save.revision,
-                    {"level": name, "limit": limit, "period": key[0]},
+                    {"level": name, "key": scope, "limit": limit, "period": key[0]},
                 )
 
     def matching(self, save, ids):

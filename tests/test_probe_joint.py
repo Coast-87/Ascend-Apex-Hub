@@ -617,3 +617,96 @@ def test_dependency_requires_fresh_claim_after_correction(env):
         )
     )
     assert not c.get(path, headers=h()).json()["review"]["confirmed"]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "pickup",
+        "required",
+        "hit",
+        "missing",
+        "timestamp",
+        "questions",
+        "rejected",
+        "future",
+    ],
+)
+def test_v2_invalid_pickup_or_evidence_closes_claim(env, monkeypatch, fault):
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from sqlalchemy.orm import Session
+
+    from app.platform.models import ProbeAttempt
+
+    c, post, h, engine, _, actor, _ = env
+    _, reservation = begin(post, actor)
+    adapter = offer()
+    calls = []
+    reports = []
+
+    class Client:
+        def request_json(self, method, url, body):
+            if url.endswith("/report"):
+                reports.append(body)
+                if fault == "rejected" and body["execution"] == "success":
+                    # Simulate the server refusing a newer/unsupported result shape.
+                    bad = c.post(url, headers=h(1), json=dict(body, unknown="x"))
+                    assert bad.status_code == 422
+                    raise runner.EdgeError("validation", status_code=422)
+            response = c.post(url, json=body, headers=h(1))
+            if fault == "future" and body.get("execution") == "success":
+                assert (
+                    response.status_code == 409
+                    and response.json()["code"] == "FUTURE_OBSERVATION"
+                )
+                raise runner.EdgeError(
+                    response.json()["code"], status_code=response.status_code
+                )
+            assert response.status_code == 200, response.text
+            doc = response.json()
+            if fault == "pickup" and url.endswith("/pickup"):
+                doc.pop("plan")
+            return doc
+
+    def fake_run(*args, **kwargs):
+        calls.append(1)
+        obs = dict(
+            observation_id="rank",
+            question_ids=["rank"],
+            measured_at="2023-01-01T00:00:00Z",
+            value=3,
+            unit="axes",
+            window="warm",
+            version="A",
+            hit="yes",
+        )
+        if fault == "required":
+            del obs["window"]
+        elif fault == "hit":
+            obs["hit"] = "maybe"
+        elif fault == "missing":
+            obs["missing_reason"] = "cannot be combined"
+        elif fault == "timestamp":
+            obs["measured_at"] = "2024-01-01"
+        elif fault == "future":
+            obs["measured_at"] = "2099-01-01T00:00:00Z"
+        elif fault == "questions":
+            obs["question_ids"] = ["unrequested"]
+        return SimpleNamespace(
+            stdout=json.dumps(dict(evidence_version="1", observations=[obs]))
+        )
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    config = dict(adapter, argv=["synthetic"])
+    assert runner._run_v2(
+        Client(), adapter["op_slug"], adapter["probe_kind"], config, 1
+    )
+    assert len(calls) == (0 if fault == "pickup" else 1)
+    assert [r["execution"] for r in reports] == (
+        ["success", "failed"] if fault in ("rejected", "future") else ["failed"]
+    )
+    assert len({r["receipt"] for r in reports}) == 1 and not reports[-1]["observations"]
+    with Session(engine) as db:
+        assert db.get(ProbeAttempt, UUID(reservation["attempt_id"])).state == "consumed"

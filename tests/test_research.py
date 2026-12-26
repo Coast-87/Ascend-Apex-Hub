@@ -1,6 +1,7 @@
 """Synthetic, isolated cases for the shared evidence and scoring protocol."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from test_platform_refactor import (
@@ -11,8 +12,8 @@ from test_platform_refactor import platform_hub as platform_hub
 
 from app.platform.research import scoring as s
 from app.platform.research.handoff import convert
-from app.platform.research.index import connected, consensus, graph
-from app.platform.research.schema import Entry, Handoff
+from app.platform.research.index import connected, consensus, graph, render
+from app.platform.research.schema import Entry, Handoff, Lookup
 
 URL = "/api/v1/probes/research/"
 SCOPE = dict(
@@ -1014,3 +1015,79 @@ def test_native_ordinary_feedback_and_corrections(platform_hub, monkeypatch):
         "again"
     ]["missing"]
     assert read(client, headers, view="prediction_review")["items"]
+
+
+def _reviewed_claim(*decisions):
+    rows = [
+        item("ev", "observation"),
+        item(
+            "fact",
+            "claim",
+            {"value": 1},
+            subject="x",
+            attribute="width",
+            supports=["ev"],
+            verdict="confirmed",
+            validity="valid",
+            grade="B",
+            value_state="VALUE",
+        ),
+        *decisions,
+    ]
+    view = render(
+        {r["id"]: SimpleNamespace(record_json=r, result_json={}) for r in rows},
+        Lookup(scope=SCOPE),
+    )
+    return next(x for x in view["items"] if x["id"] == "fact")
+
+
+@pytest.mark.parametrize("action", ["withdraw", "review", "supersede"])
+def test_inactive_acceptance_cannot_confirm_parent(action):
+    accepted = item("ok", "acceptance", depends_on=["fact"], acceptance="accepted")
+    assert _reviewed_claim(accepted)["usable_as_confirmed"]
+    change = dict(supersedes="ok", reason="recheck")
+    if action == "supersede":
+        new = item(
+            "next", "acceptance", depends_on=["fact"], acceptance="pending", **change
+        )
+    else:
+        new = item("next", "revision", {"action": action}, **change)
+    for decisions in [(accepted, new), (new, accepted)]:
+        claim = _reviewed_claim(*decisions)
+        assert claim["acceptance"] == "pending"
+        assert claim["acceptance_id"] != "ok"
+        assert not claim["usable_as_confirmed"]
+
+
+def test_withdrawal_outranks_return_and_retracted_return_is_inactive():
+    back = item("back", "acceptance", depends_on=["fact"], acceptance="returned")
+    gone = item("gone", "acceptance", depends_on=["fact"], acceptance="withdrawn")
+    for decisions in [(gone, back), (back, gone)]:
+        claim = _reviewed_claim(*decisions)
+        assert claim["applicability"] == claim["acceptance"] == "withdrawn"
+        assert claim["acceptance_id"] == "gone"
+    undo = item(
+        "undo", "revision", {"action": "withdraw"}, supersedes="back", reason="error"
+    )
+    assert _reviewed_claim(back, undo)["applicability"] == "current"
+    returned = item("undo", "acceptance", depends_on=["gone"], acceptance="returned")
+    for decisions in [(gone, returned), (returned, gone)]:
+        restored = _reviewed_claim(*decisions)
+        assert restored["applicability"] == "current"
+        assert restored["acceptance_id"] is None
+
+
+def test_empty_public_points_are_unavailable():
+    result = s.score_snapshot(
+        dict(
+            scope="same",
+            rule=dict(RULE, public_ids=[]),
+            observed_at=T,
+            submission_id="1",
+            snapshot_id="v",
+            tbest_snapshot_id="ref",
+            testset_id="t",
+            points=[],
+        )
+    )
+    assert result["status"] == "不可计算" and result["missing"]

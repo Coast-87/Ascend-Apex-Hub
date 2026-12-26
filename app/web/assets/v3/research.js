@@ -46,6 +46,18 @@ export async function queryResearchView({
   });
 }
 
+export async function loadResearchPage(options, query = queryResearchView) {
+  if (options.view === 'evidence_trace' && !options.entryId) {
+    return { data: null, error: '请先在算子概览选择一条研究条目，再打开证据溯源。' };
+  }
+  try {
+    const data = await query(options);
+    return { data, error: null };
+  } catch (err) {
+    return { data: null, error: err?.message || '研究视图加载失败，请重试。' };
+  }
+}
+
 export function renderResearchDetail(container, item, { onTraceEntry } = {}) {
   if (!container) return;
   clear(container);
@@ -146,9 +158,14 @@ export function renderResearchDetail(container, item, { onTraceEntry } = {}) {
   }
 }
 
-export function renderResearchToolbar(container, { scopes, selectedIdx, view, role, offset, total, limit, onChange }) {
+export function renderResearchToolbar(container, { scopes, selectedIdx, view, role, offset, total, limit, error, onChange }) {
   if (!container) return;
   clear(container);
+  if (error) {
+    const notice = el('div', 'soft-box', error);
+    notice.setAttribute('role', 'alert');
+    container.appendChild(notice);
+  }
 
   if (!Array.isArray(scopes) || !scopes.length) {
     const empty = el('div', 'soft-box');

@@ -92,7 +92,8 @@ def score_snapshot(s):
     ids = {p["id"] for p in s["points"]}
     n = r["total_cases"]
     if (
-        len(ids) != len(s["points"])
+        not ids
+        or len(ids) != len(s["points"])
         or ids != set(r["public_ids"])
         or len(ids) != len(r["public_ids"])
         or type(n) is not int

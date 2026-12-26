@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 from test_probe_protocol import cmd, permit, plan, request
 from test_probe_protocol import env as env
@@ -253,6 +253,12 @@ def test_h11_probe_overview_stop_separation_and_unit_budget(env):
     assert t1["stopped"] is False
     assert t1["open_attempts"] == 1
     assert ov1["budget"]["attempts"]["unit"] == "attempts"
+    limits = ov1["budget"]["attempts"]["limits"]
+    assert {x["level"]: x["key"] for x in limits} == {
+        "space": "all",
+        "operator": "demo",
+        "account": "runner",
+    }
     assert ov1["budget"]["judge_submissions"]["unit"] == "judge_submissions"
     assert ov1["budget"]["judge_submissions"]["external_budget"] == 0
     assert ov1["budget"]["attempts"]["pending_reconciliation"] == 1
@@ -700,3 +706,111 @@ def test_review_fixes_conflicted_parent_fact_and_overview_accuracy(env, monkeypa
     ov_all = c.get("/api/v1/command-center/probe-overview", headers=h(0)).json()
     t = next(x for x in ov_all["tasks"] if x["task_id"] == task_id)
     assert t["task_status"] == "queued"
+
+
+def test_migration_late_failure_rolls_back_counters_and_watermark(env, monkeypatch):
+    c, _, h, engine, space, _, _ = env
+    monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "cannjudge-sim")
+    monkeypatch.setenv("APEX_RESEARCH_COMPETITION_ID", "comp-2026")
+    _seed_legacy_data(engine, space)
+
+    def fail_map(mapper, connection, row):
+        if row.space_id == space and row.kind == "migration_map":
+            raise RuntimeError("synthetic map failure")
+
+    event.listen(ProbeEvent, "after_insert", fail_map)
+    try:
+        result = _import_previewed_batch(c, h(), 10).json()
+    finally:
+        event.remove(ProbeEvent, "after_insert", fail_map)
+    with Session(engine) as db:
+        audit = db.scalars(
+            select(ProbeEvent.payload).where(
+                ProbeEvent.space_id == space, ProbeEvent.kind == "migration_batch"
+            )
+        ).one()
+        for data in (result, audit):
+            assert data["failed_batches"][0]["count"] == 3
+            assert data["imported"] == data["replayed_zero_new"] == 0
+            assert data["watermarks"] == {}
+            assert data["remaining_after_batch"] == 3
+        assert not db.scalar(
+            select(ResearchEntry.id).where(ResearchEntry.space_id == space)
+        )
+        assert not db.scalar(
+            select(ProbeEvent.id).where(
+                ProbeEvent.space_id == space, ProbeEvent.kind == "migration_map"
+            )
+        )
+    assert _import_previewed_batch(c, h(), 10).json()["imported"] == 3
+
+
+def test_migration_quarantines_invalid_rows_and_verifies_scope(env, monkeypatch):
+    c, _, h, engine, space, _, _ = env
+    monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "cannjudge-sim")
+    monkeypatch.setenv("APEX_RESEARCH_COMPETITION_ID", "comp-2026")
+    ids = _seed_legacy_data(engine, space)
+    with Session(engine) as db, db.begin():
+        db.get(ProbeRecord, UUID(ids["rec1_id"])).status = "cancelled"
+        other = db.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space, OpConfig.op_slug == ids["op2"]
+            )
+        )
+        other.problem_id = "bad\nidentity"
+        db.add(
+            ProbeRecord(
+                space_id=space,
+                op_slug=ids["op1"],
+                probe_kind="custom",
+                target_signature="bad\nkey",
+                status="completed",
+                author_name="user",
+            )
+        )
+        db.add(
+            ProbeFact(
+                space_id=space,
+                op_slug=ids["op1"],
+                probe_record_id=UUID(ids["rec1_id"]),
+                target_signature="bad\nkey",
+                fact_text="malformed",
+                category="general",
+                confidence="low",
+                status="verified",
+                created_by="user",
+            )
+        )
+    root = "/api/v1/probe-governance/migration/"
+    dry = c.post(
+        root + "run", headers=h(), json={"dry_run": True, "batch_size": 10}
+    ).json()
+    assert sum(x["reason"] == "invalid_legacy_entry" for x in dry["quarantined"]) == 2
+    assert any(
+        x.get("missing") == ["problem_id"] and x["op_slug"] == ids["op2"]
+        for x in dry["quarantined"]
+    )
+    assert _import_previewed_batch(c, h(), 10).json()["imported"] == 3
+    assert c.get(root + "verify", headers=h()).json()["passed"]
+    eid = "legacy-rec-" + ids["rec1_id"]
+    with Session(engine) as db, db.begin():
+        row = db.scalars(
+            select(ResearchEntry).where(
+                ResearchEntry.space_id == space, ResearchEntry.entry_id == eid
+            )
+        ).one()
+        assert row.record_json["execution"] == "interrupted"
+        # An existing entry with the same id in another scope cannot fulfil the map.
+        from app.platform.research.index import fingerprint
+
+        row.scope_json = dict(row.scope_json, problem_id="other")
+    assert not c.get(root + "verify", headers=h()).json()["passed"]
+    with Session(engine) as db, db.begin():
+        row = db.scalars(
+            select(ResearchEntry).where(
+                ResearchEntry.space_id == space, ResearchEntry.entry_id == eid
+            )
+        ).one()
+        row.scope_hash = fingerprint(row.scope_json)
+    verify = c.get(root + "verify", headers=h()).json()
+    assert not verify["passed"] and verify["missing_entries"] == [eid]

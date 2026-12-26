@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter, defaultdict
+from graphlib import TopologicalSorter
 from hashlib import sha256
 
 from .schema import Entry, Lookup
@@ -66,6 +67,11 @@ def distinct_key(e):
 
 
 def graph(entries, context):
+    state, conflicts, _ = _reviewed_graph(entries, context)
+    return state, conflicts
+
+
+def _reviewed_graph(entries, context):
     state = {}
     conflicts = defaultdict(set)
     groups = defaultdict(list)
@@ -79,13 +85,9 @@ def graph(entries, context):
             state[e.supersedes] = {"withdraw": "withdrawn", "review": "review"}.get(
                 e.data.get("action"), "superseded"
             )
-        if e.kind == "acceptance":
-            for dep in e.depends_on:
-                if e.acceptance in ("returned", "withdrawn"):
-                    state[dep] = (
-                        "withdrawn" if e.acceptance == "withdrawn" else "review"
-                    )
-        if e.acceptance == "withdrawn":
+        # A withdrawal decision targets its dependencies. A revision of that
+        # decision targets the decision itself and must be applied first.
+        if e.acceptance == "withdrawn" and e.kind != "acceptance":
             state[key] = "withdrawn"
         elif e.validity == "invalid" or e.execution in ("failed", "interrupted"):
             state.setdefault(key, "review")
@@ -100,6 +102,30 @@ def graph(entries, context):
         if e.verdict == "conflict" or e.value_state == "CONFLICT":
             state.setdefault(key, "conflict")
     _propagate(state, children)
+    # An acceptance can itself be reviewed. Decide its status before applying
+    # it to any of its targets, independently of the input dictionary order.
+    decisions = defaultdict(list)
+    for key, decision in entries.items():
+        if decision.kind == "acceptance" and key not in state:
+            for target in decision.depends_on:
+                decisions[target].append(key)
+    reviews = {}
+    priority = {"withdrawn": 2, "returned": 1}
+    for target in TopologicalSorter(decisions).static_order():
+        active = (
+            entries[i] for i in reversed(decisions.get(target, ())) if i not in state
+        )
+        decision = max(
+            active, key=lambda e: priority.get(e.acceptance, 0), default=None
+        )
+        if decision is None:
+            continue
+        reviews[target] = decision
+        if decision.acceptance == "withdrawn":
+            state[target] = "withdrawn"
+        elif decision.acceptance == "returned":
+            state.setdefault(target, "review")
+    _propagate(state, children)
     for items in groups.values():
         active = [
             e
@@ -113,7 +139,14 @@ def graph(entries, context):
                 conflicts[e.id].update(x.id for x in active if x.id != e.id)
                 state[e.id] = "conflict"
     _propagate(state, children)
-    return state, conflicts
+    # Keep effective negative decisions visible even though invalidating the
+    # target also propagates to its dependants, including the decision itself.
+    reviews = {
+        k: review
+        for k, review in reviews.items()
+        if review.id not in state or review.acceptance in priority
+    }
+    return state, conflicts, reviews
 
 
 def _propagate(state, children):
@@ -214,7 +247,7 @@ def summary(entries, results, state):
 
 def render(rows, q: Lookup):
     entries = {k: Entry.model_validate(row.record_json) for k, row in rows.items()}
-    state, conflicts = graph(entries, q.context)
+    state, conflicts, reviews = _reviewed_graph(entries, q.context)
     results = {k: r.result_json for k, r in rows.items()}
     trace = connected(entries, q.entry_id) if q.entry_id else None
     role_kinds = {
@@ -314,11 +347,6 @@ def render(rows, q: Lookup):
 
     visible = {k: e for k, e in entries.items() if selected(e)}
     out = []
-    reviews = {}
-    for item in entries.values():
-        if item.kind == "acceptance":
-            for target in item.depends_on:
-                reviews[target] = item
     for key in list(visible)[::-1][q.offset : q.offset + q.limit]:
         e = entries[key]
         x = dict(
