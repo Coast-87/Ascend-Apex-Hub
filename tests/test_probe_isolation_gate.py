@@ -1188,7 +1188,18 @@ def test_edge_probe_rejects_unverified_payload_and_missing_marker(
     reports: list[dict] = []
 
     class _FakeClient:
-        def request_json(self, method: str, path: str, body: dict):
+        def request_json(self, method: str, path: str, body=None):
+            if path == "/api/v1/judge/channels":
+                return {
+                    "probe": True,
+                    "binding": {
+                        "kind": "probe",
+                        "label": "probe-test",
+                        "account_fingerprint": apex_edge.read_session_metadata(
+                            session_file
+                        )["account_fingerprint"],
+                    },
+                }
             reports.append(body)
             return {}
 
@@ -1206,17 +1217,23 @@ def test_edge_probe_rejects_unverified_payload_and_missing_marker(
     session_file = tmp_path / "session.json"
     session_file.write_text(
         json.dumps(
-            {"cookie_expires_at": (datetime.now(UTC) + timedelta(days=1)).isoformat()}
+            {
+                "user_id": "synthetic",
+                "cookie_expires_at": (
+                    datetime.now(UTC) + timedelta(days=1)
+                ).isoformat(),
+            }
         )
     )
 
     # Simulate active judge channel in this unit test to exercise Edge's L5 double-check
-    monkeypatch.setattr(apex_edge, "_hold_judge_channel", lambda: None)
+    monkeypatch.setenv("APEX_EDGE_JUDGE_KIND", "probe")
+    row_id, snapshot = str(uuid4()), str(uuid4())
 
     # Case 1: Missing probe_gate_verified
     apex_edge._execute_judge_job(
         _FakeClient(),
-        {"submission_row_id": "sub-1", "action": "probe"},
+        {"submission_row_id": str(uuid4()), "action": "probe"},
         kind="probe",
         session_path=session_file,
         submit_cmd="echo ok",
@@ -1229,11 +1246,14 @@ def test_edge_probe_rejects_unverified_payload_and_missing_marker(
     apex_edge._execute_judge_job(
         _FakeClient(),
         {
-            "submission_row_id": "sub-2",
+            "submission_row_id": row_id,
+            "target_kind": "probe",
             "action": "probe",
             "snapshot_track": "probe_shell",
             "probe_gate_verified": True,
-            "download_path": "/api/v1/platform/snapshots/x/download",
+            "download_path": f"/api/v1/judge/submissions/{row_id}/material/{snapshot}",
+            "snapshot_id": snapshot,
+            "snapshot_sha256": "a" * 64,
         },
         kind="probe",
         session_path=session_file,

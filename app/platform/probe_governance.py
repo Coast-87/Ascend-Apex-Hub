@@ -391,18 +391,15 @@ def probe_overview(
     tasks_out.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
 
     # 2. Unit-separated budgets: Unit A = probe_attempts (UTC day), Unit B = judge_submissions
-    all_attempts = session.scalars(
-        select(ProbeAttempt).where(ProbeAttempt.space_id == space_id)
-    ).all()
+    active_attempts = session.scalars(probe_budget.attempts_on(space_id, period)).all()
     space_state_counts = Counter()
     state_counts = Counter()
     by_op_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    for a in all_attempts:
-        if a.period == period or a.state in OPEN:
-            space_state_counts[a.state] += 1
-            if not op_slug or a.op_slug == op_slug:
-                state_counts[a.state] += 1
-                by_op_counts[a.op_slug][a.state] += 1
+    for a in active_attempts:
+        space_state_counts[a.state] += 1
+        if not op_slug or a.op_slug == op_slug:
+            state_counts[a.state] += 1
+            by_op_counts[a.op_slug][a.state] += 1
 
     limits = _active_budget_limits(session, space_id, period)
     space_limit = next((x["limit"] for x in limits if x["level"] == "space"), None)
@@ -493,7 +490,20 @@ def probe_overview(
         },
     }
 
-    # Unit B: Judge submitter channels (explicitly separate unit, external closed per H10)
+    # Unit B is distinct from the protocol's zero external runner budget.
+    rules = material_policy.policy(space_id)
+    lanes = {k: material_policy.enabled(rules, k) for k in ("probe", "main")}
+    enrolled = (
+        {
+            (g.submitter.kind, g.submitter.label)
+            for g in rules.subjects.values()
+            if g.submitter
+            and lanes[g.submitter.kind]
+            and g.expires_at > datetime.now(UTC)
+        }
+        if rules
+        else set()
+    )
     submitters = session.scalars(
         select(JudgeSubmitter)
         .where(JudgeSubmitter.space_id == space_id)
@@ -509,8 +519,10 @@ def probe_overview(
 
     judge_channels = {
         "unit": "judge_submissions",
-        "external_enabled": False,
-        "external_budget": 0,
+        "channels": lanes,
+        "external_enabled": any(lanes.values()),
+        # An open channel isn't a grant of quota. Only reserve_dispatch can decide.
+        "external_budget": None if any(lanes.values()) else 0,
         "pending_reconciliation": pending_reconcile_subs,
         "submitters": [
             {
@@ -518,9 +530,11 @@ def probe_overview(
                 "name": s.label,
                 "kind": s.kind,
                 "status": s.status,
-                "daily_used": int(s.daily_used or 0),
+                "daily_used": probe_budget.daily_used_on(s, now),
                 "daily_limit": int(s.daily_limit or 0),
-                "effective_external_available": 0,
+                "effective_external_available": None
+                if (s.kind, s.label) in enrolled
+                else 0,
             }
             for s in submitters
         ],
@@ -719,6 +733,9 @@ def _material_policy_summary(
         "revision": str(rules.revision),
         "caller_role": caller_role,
         "caller_expires_at": caller_expires_at,
+        "judge_channels": {
+            k: material_policy.enabled(rules, k) for k in ("probe", "main")
+        },
         "external_enabled": False,
         "external_budget": 0,
         "summary_available": bool(

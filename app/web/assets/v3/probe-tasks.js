@@ -1,3 +1,5 @@
+import { channelText } from '../judge-onboarding.js?v=1';
+
 /* H11: Probe task rail, strict V1/V2 reserve/complete branching, A13 handoff import, and stop-state separation */
 
 import { apiFetch, clear, el, fmtNum, showToast, state, tagEl } from './api.js?v=10';
@@ -172,7 +174,7 @@ export function renderProtocolOverviewRail(container, overviewData, { onRefresh 
   const bBox = el('div', 'soft-box');
   const bTop = el('div', 'row-between');
   bTop.appendChild(el('b', '', '探针预算与通道（服务端核算）'));
-  bTop.appendChild(tagEl('外发关闭 · 预算 0', 'c-muted'));
+  bTop.appendChild(tagEl(channelText(jdg.channels), 'c-muted'));
   bBox.appendChild(bTop);
   const availTxt = att.available === null || att.available === undefined ? '未设硬顶' : String(att.available);
   bBox.appendChild(
@@ -186,7 +188,7 @@ export function renderProtocolOverviewRail(container, overviewData, { onRefresh 
     el(
       'span',
       'lbl mono',
-      `提测通道(独立单位)：外部可用 0 · 待对账 ${jdg.pending_reconciliation ?? 0} · 历史复用 ${att.reused_count ?? 0}`,
+      `提测通道独立核算 · 待对账 ${jdg.pending_reconciliation ?? 0} · 历史复用 ${att.reused_count ?? 0}`,
     ),
   );
   container.appendChild(bBox);

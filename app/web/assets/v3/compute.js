@@ -13,8 +13,8 @@ import {
   state,
   tagEl,
 } from './api.js?v=10';
-import { openDiffModal, openOnboardModal } from './modals.js?v=10';
-import { renderComputeBudgetLedger } from './probe-policy.js?v=10';
+import { openDiffModal, openOnboardModal } from './modals.js?v=11';
+import { renderComputeBudgetLedger } from './probe-policy.js?v=11';
 
 let savedOnJumpAi = () => {};
 

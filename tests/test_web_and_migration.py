@@ -152,7 +152,7 @@ def test_h11_web_assets_csp_and_governance_permissions(env):
     # Static page & assets served with strict CSP and coordinated cache version
     page = c.get("/manage")
     assert page.status_code == 200
-    assert "v3/main.js?v=10" in page.text
+    assert "v3/main.js?v=11" in page.text
     assert "apex-v3.css?v=10" in page.text
     assert "script-src 'self'" in page.headers.get("content-security-policy", "")
 

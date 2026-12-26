@@ -3,18 +3,47 @@
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 
-from app.platform.models import JudgeSubmission, ProbeAttempt, ProbeEvent
+from app.platform.models import JudgeSubmission, OpConfig, ProbeAttempt, ProbeEvent
 from app.platform.probe_plans import OPEN, check, digest, lock_space
 
 PENDING = "PENDING_RECONCILIATION"
 
 
+def _send_event():
+    # UNIQUE(space_id, kind, event_key) keeps this a one-to-zero-or-one join.
+    return and_(
+        ProbeAttempt.origin == "judge",
+        ProbeEvent.space_id == ProbeAttempt.space_id,
+        ProbeEvent.kind == "judge_send",
+        ProbeEvent.event_key == ProbeAttempt.execution_key,
+    )
+
+
+def _charged_period():
+    # Reservations are immutable. Older events and non-Judge attempts have
+    # no send period and retain their original accounting date.
+    return func.coalesce(ProbeEvent.payload["period"].astext, ProbeAttempt.period)
+
+
+def _active_on(period):
+    return or_(ProbeAttempt.state.in_(OPEN), _charged_period() == period)
+
+
+def attempts_on(space, period):
+    """The overview and enforcement use the same UTC day and pending reservations."""
+    return (
+        select(ProbeAttempt)
+        .outerjoin(ProbeEvent, _send_event())
+        .where(ProbeAttempt.space_id == space, _active_on(period))
+    )
+
+
 def remaining(db, space, now, account, op, limits, *, task_id=None, revision=None):
     """Each active/charged attempt contributes once per applicable dimension."""
     period = now.date().isoformat()
-    day = or_(ProbeAttempt.period == period, ProbeAttempt.state.in_(OPEN))
+    day = _active_on(period)
     filters = {
         "space": day,
         "account": day & (ProbeAttempt.account_ref == account),
@@ -29,6 +58,7 @@ def remaining(db, space, now, account, op, limits, *, task_id=None, revision=Non
     counts = db.execute(
         select(*(func.count().filter(filters[name]) for name in limits))
         .select_from(ProbeAttempt)
+        .outerjoin(ProbeEvent, _send_event())
         .where(
             ProbeAttempt.space_id == space,
             ProbeAttempt.state != "released",
@@ -46,7 +76,9 @@ def transition(db, a, reason, actor=None):
             revision=a.revision,
             kind="judge_transition" if a.origin == "judge" else "transition",
             actor_id=actor or a.actor_id,
-            event_key=digest(a.id, uuid4()),
+            event_key=a.execution_key
+            if reason == "judge_dispatch"
+            else digest(a.id, uuid4()),
             payload={
                 "attempt_id": str(a.id),
                 "state": a.state,
@@ -72,15 +104,31 @@ def expire_attempts(db, space, now):
         transition(db, a, "lease_expired")
 
 
-def reserve_dispatch(db, sub, submitter, now) -> str:
-    """All existing Judge paths go through this final dequeue, including retries."""
-    if submitter.daily_used >= submitter.daily_limit:
-        return "blocked"
-    lock_space(db, sub.space_id)
-    expire_attempts(db, sub.space_id, now)
+def daily_used_on(submitter, now):
+    """The node counter is stamped by its last heartbeat; open ledger rows never expire here."""
+    stamp = submitter.last_heartbeat
+    if stamp and stamp.astimezone(UTC).date() < now.astimezone(UTC).date():
+        return 0
+    return int(submitter.daily_used or 0)
+
+
+def _dispatch_remaining(db, sub, submitter, now, *, protect_reserve):
+    """Shared account, space and operator headroom, including all pending attempts."""
     period = now.date().isoformat()
     account = str(submitter.id)
-    limits = {"account": submitter.daily_limit}
+    account_limit = submitter.daily_limit
+    if protect_reserve and sub.action == "promote_main":
+        # A restarted Edge can report zero daily_used. Respect the durable ledger
+        # as well, leaving the configured quota available for an approved rollback.
+        reserve = db.scalar(
+            select(OpConfig.daily_reserve_count).where(
+                OpConfig.space_id == sub.space_id, OpConfig.op_slug == sub.op_slug
+            )
+        )
+        if reserve is None:
+            return {"account": -1}, -1
+        account_limit -= max(0, reserve)
+    limits = {"account": account_limit}
     for level, key in (
         ("space", "all"),
         ("account", account),
@@ -98,8 +146,51 @@ def reserve_dispatch(db, sub, submitter, now) -> str:
                 cap.payload["limit"], limits.get(level, cap.payload["limit"])
             )
     left = remaining(db, sub.space_id, now, account, sub.op_slug, limits)
-    if left["account"] <= 0 or left.get("space", 1) <= 0:
+    return left, account_limit
+
+
+def reservation_fits(db, sub, submitter, now):
+    # The caller has verified this exact outstanding attempt. Zero remaining
+    # after counting it is valid; only a deficit requires withholding consent.
+    left, account_limit = _dispatch_remaining(
+        db, sub, submitter, now, protect_reserve=True
+    )
+    # The ledger includes this reservation, but the node reports only actual usage.
+    return (
+        submitter.status in ("online", "cooldown")
+        and daily_used_on(submitter, now) + 1 <= account_limit
+        and all(balance >= 0 for balance in left.values())
+    )
+
+
+def reserve_dispatch(db, sub, submitter, now, *, execution_key=None, actor=None) -> str:
+    """All existing Judge paths go through this final dequeue, including retries."""
+    if daily_used_on(submitter, now) >= submitter.daily_limit:
         return "blocked"
+    lock_space(db, sub.space_id)
+    # Two different main nodes can lock different queue rows before either reserves.
+    # Recheck under the same space lock held through the dispatch commit.
+    if sub.target_kind == "main" and db.scalar(
+        select(JudgeSubmission.id)
+        .where(
+            JudgeSubmission.space_id == sub.space_id,
+            JudgeSubmission.target_kind == "main",
+            JudgeSubmission.queue_status == "dispatched",
+            JudgeSubmission.id != sub.id,
+        )
+        .limit(1)
+    ):
+        return "blocked"
+    expire_attempts(db, sub.space_id, now)
+    period = now.date().isoformat()
+    account = str(submitter.id)
+    left, account_limit = _dispatch_remaining(
+        db, sub, submitter, now, protect_reserve=bool(execution_key)
+    )
+    if left.get("space", 1) <= 0:
+        return "blocked"
+    if left["account"] <= 0:
+        return "skip_row" if account_limit < submitter.daily_limit else "blocked"
     if left.get("operator", 1) <= 0:
         return "skip_operator"
     if db.get(ProbeAttempt, sub.id):
@@ -110,7 +201,7 @@ def reserve_dispatch(db, sub, submitter, now) -> str:
         space_id=sub.space_id,
         task_id=sub.run_id or sub.id,
         revision=1,
-        execution_key=digest("judge", sub.space_id, sub.id),
+        execution_key=execution_key or digest("judge", sub.space_id, sub.id),
         actor_id=submitter.id,
         request_id=str(sub.id),
         account_ref=account,
@@ -121,7 +212,7 @@ def reserve_dispatch(db, sub, submitter, now) -> str:
     )
     # Once a dispatch response is committed we cannot prove whether it was sent.
     db.add(a)
-    transition(db, a, "judge_dispatch")
+    transition(db, a, "judge_dispatch", actor=actor)
     return "reserved"
 
 
@@ -153,6 +244,14 @@ def settle_dispatch(db, sub, now, *, released=False):
         row.receipt_key = receipt
     row.state = "released" if released else "consumed"
     transition(db, row, "judge_" + row.state)
+    if not released:
+        return db.scalar(
+            select(_charged_period())
+            .select_from(ProbeAttempt)
+            .outerjoin(ProbeEvent, _send_event())
+            .where(ProbeAttempt.space_id == sub.space_id, ProbeAttempt.id == sub.id)
+        )
+    return None
 
 
 def release_unsent(db, principal, submission_id: UUID, proof: str):

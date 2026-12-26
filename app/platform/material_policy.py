@@ -1,4 +1,4 @@
-"""Server-side material routing. No submit capability or client-controlled role flag."""
+"""Server-side material routing. Only private deployment policy can enable Judge channels."""
 
 import hashlib
 import json
@@ -9,7 +9,15 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictInt
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictInt,
+    model_validator,
+)
 from sqlalchemy import select
 
 from app.errors import ApiError
@@ -45,17 +53,76 @@ class ReviewGrant(Closed):
     external_budget: Literal[0]
 
 
+class JudgeChannels(Closed):
+    probe: StrictBool = False
+    main: StrictBool = False
+
+
+class SubmitterIdentity(Closed):
+    kind: Literal["probe", "main"]
+    label: Annotated[str, Field(min_length=1, max_length=80, pattern=r"^[\w.-]+$")]
+    account_fingerprint: Annotated[str, Field(pattern=r"^[a-f0-9]{16}$")]
+
+
 class Binding(Closed):
     approval_id: UUID
-    role: Literal["internal", "information", "main_review"]
+    role: Literal["internal", "information", "main_review", "submitter"]
     expires_at: AwareDatetime
     reviews: list[ReviewGrant] = Field(default_factory=list, max_length=64)
+    submitter: SubmitterIdentity | None = None
+
+    @model_validator(mode="after")
+    def check_submitter(self):
+        if (self.role == "submitter") != (self.submitter is not None) or (
+            self.submitter and self.reviews
+        ):
+            raise ValueError("A submitter requires a dedicated credential")
+        return self
 
 
 class Policy(Closed):
     revision: UUID
     subjects: dict[UUID, Binding]
     summary: Summary | None = None
+    judge_channels: JudgeChannels = Field(default_factory=JudgeChannels)
+
+    @model_validator(mode="after")
+    def check_accounts(self):
+        labels, accounts = set(), set()
+        for grant in self.subjects.values():
+            node = grant.submitter
+            if not node:
+                continue
+            if node.label in labels or node.account_fingerprint in accounts:
+                raise ValueError("Duplicate Judge label or account")
+            labels.add(node.label)
+            accounts.add(node.account_fingerprint)
+        return self
+
+
+def enabled(rules, kind):
+    return bool(
+        rules
+        and kind in {"main", "probe"}
+        and getattr(rules.judge_channels, kind)
+        and any(
+            g.submitter
+            and g.submitter.kind == kind
+            and g.expires_at > datetime.now(UTC)
+            for g in rules.subjects.values()
+        )
+    )
+
+
+SUBMITTER_ENDPOINTS = {
+    "judge_channels_status",
+    "judge_register_submitter",
+    "judge_heartbeat_submitter",
+    "judge_poll_submission",
+    "judge_dispatch_artifact",
+    "judge_confirm_dispatch",
+    "judge_report_submission",
+}
 
 
 def audit(
@@ -166,6 +233,13 @@ def authorize(principal, endpoint, *, channel="rest", rules=_UNSET):
         return principal
     if grant.role == "internal":
         return principal
+    if (
+        grant.submitter
+        and channel == "private"
+        and principal.auth_method == "token"
+        and endpoint in SUBMITTER_ENDPOINTS
+    ):
+        return principal
     if channel in {"rest", "private"} and (
         endpoint == "material_public_summary"
         or (grant.role == "main_review" and endpoint in DOWNLOADS)
@@ -263,6 +337,15 @@ def classify(
     return "B"
 
 
+# Permit only the existing Judge state transitions. No switch for model traffic,
+# external runner plans, diagnostic submissions or unknown future operations.
+JUDGE_STAGES = {
+    "probe": {"probe_only", "probe_pair", "pickup"},
+    "promote_main": {"fast_lane", "direct_main_promote", "promotion", "pickup"},
+    "rollback_main": {"manual_rollback", "auto_rollback", "pickup"},
+}
+
+
 def external(
     space,
     stage,
@@ -273,12 +356,22 @@ def external(
     independent_source=False,
     actor=None,
 ):
-    """Closed release interlock. There is deliberately no enabling flag in this release."""
+    """This check permits queueing only. Pickup must also validate the material and agent."""
     category = classify(
         protected=protected,
         unresolved=unresolved,
         independent_source=independent_source,
     )
+    if (
+        not unresolved
+        and protected
+        and stage in JUDGE_STAGES.get(action, ())
+        and enabled(policy(space), "probe" if action == "probe" else "main")
+    ):
+        audit(
+            space, stage, "CHANNEL_OPEN", category=category, actor=actor, channel=action
+        )
+        return True
     reason = (
         "DEPENDENCY_UNRESOLVED"
         if unresolved or category == "UNKNOWN"
@@ -295,7 +388,36 @@ def require_external(space, stage, action, **context):
         raise ApiError(403, "EXTERNAL_GATE_DISABLED", "外发关闭，材料未进入提测队列")
 
 
-def manifest(db, snap):
+def _snapshot_binding(row):
+    return (
+        row.rev,
+        row.parent_rev,
+        row.archive_path,
+        row.archive_sha256,
+        row.track,
+        row.is_golden,
+        row.patch_text,
+    )
+
+
+def lock_verified_snapshots(db, space, op_slug, verified):
+    """Pin the exact database rows verified before locking, without reopening files."""
+    rows = db.scalars(
+        select(OpSnapshot)
+        .where(
+            OpSnapshot.space_id == space,
+            OpSnapshot.op_slug == op_slug,
+            OpSnapshot.id.in_(verified),
+        )
+        .order_by(OpSnapshot.id)
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    )
+    if not verified or {row.id: _snapshot_binding(row) for row in rows} != verified:
+        deny(space, "dispatch", "DISPATCH_CHANGED")
+
+
+def manifest(db, snap, *, required_track=None, verified=None):
     """Fingerprint the reconstruction closure, not just the final patch."""
     space = snap.space_id
     rows = []
@@ -308,6 +430,8 @@ def manifest(db, snap):
         expected = f"{space}/{snap.op_slug}/rev_{current.rev}.{ext}"
         if (
             current.archive_path != expected
+            or (required_track is not None and current.track != required_track)
+            or (required_track == "probe_shell" and current.is_golden)
             or not current.archive_sha256
             or current.space_id != space
             or current.op_slug != snap.op_slug
@@ -321,6 +445,10 @@ def manifest(db, snap):
             break
         if not tar and current.patch_text.encode() != data:
             break
+        if verified is not None:
+            # Private in-memory binding only; never add archive paths or patch data
+            # to the manifest returned to callers.
+            verified[current.id] = _snapshot_binding(current)
         rows.append(
             [str(current.id), current.rev, current.parent_rev, current.archive_sha256]
         )

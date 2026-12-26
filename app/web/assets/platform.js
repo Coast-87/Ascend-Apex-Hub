@@ -2,6 +2,14 @@
 import { initCommanderModule } from './commander.js?v=38';
 import { initWorkbench, renderOverview, renderLibrary, renderCompute, icon, enterPage, teamView, computeView } from './workbench.js?v=2';
 
+import { judgeSnippet, judgeStatus } from './judge-onboarding.js?v=1';
+
+let judgeChannels;
+const refreshJudge = judgeStatus(apiFetch, (result) => {
+  judgeChannels = result;
+  refreshOnboardingSnippets();
+});
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const THEME_KEY = 'apex-platform-theme-v3';
 const TABS = new Set(['progress', 'compute', 'commander', 'team']);
@@ -2832,12 +2840,15 @@ function refreshOnboardingSnippets() {
 
   // 3. Local submitter 1-line background daemon command
   const sessPath = (byId('onboard-session-path')?.value || '~/.cannjudge/session.json').trim() || '~/.cannjudge/session.json';
-  const subCmd = `${edgeDownload} && APEX_HUB_TOKEN=${shQuote(tok)} python3 ~/.apex-edge/apex_edge.py run --daemon --role submitter --kind ${shQuote(state.onboardSubKind)} --hub-url ${shQuote(origin)} --session ${shQuote(sessPath)}`;
-  if (byId('onboard-sub-code')) byId('onboard-sub-code').textContent = subCmd;
+  const sub = judgeSnippet({ origin, kind: state.onboardSubKind, session: sessPath, daemon: true }, judgeChannels);
+  if (byId('onboard-sub-code')) byId('onboard-sub-code').textContent = sub.text;
+  if (byId('btn-copy-sub-cmd')) byId('btn-copy-sub-cmd').disabled = !sub.enabled;
 }
 
 function setOnboardTab(tab) {
   state.onboardTab = tab;
+  const workspace = state.activeWorkspace;
+  refreshJudge(tab === 'submitter', () => state.activeWorkspace === workspace);
   document.querySelectorAll('[data-onboard-tab]').forEach((btn) => {
     btn.classList.toggle('is-active', btn.dataset.onboardTab === tab);
   });
@@ -2859,7 +2870,7 @@ function closeOnboardingModal() {
   if (byId('onboard-token-value')) byId('onboard-token-value').textContent = '';
   if (byId('onboard-token-row')) byId('onboard-token-row').hidden = true;
   if (byId('onboard-token-hint')) {
-    byId('onboard-token-hint').textContent = '点击右侧按钮立即生成，并自动回填到下方全部接入配置中';
+    byId('onboard-token-hint').textContent = '个人凭证可用于 MCP、技能同步和 NPU，提测需专用令牌';
   }
   refreshOnboardingSnippets();
 }
@@ -3095,7 +3106,7 @@ function bindEvents() {
       if (byId('onboard-token-value')) byId('onboard-token-value').textContent = state.onboardToken;
       if (byId('onboard-token-row')) byId('onboard-token-row').hidden = false;
       if (byId('onboard-token-hint')) {
-        byId('onboard-token-hint').textContent = '凭证已自动填入下方全部接入配置（关闭弹窗后不再明文显示）';
+        byId('onboard-token-hint').textContent = '个人凭证已填入 MCP、技能同步和 NPU，提测需专用令牌';
       }
       refreshOnboardingSnippets();
       if (!silent) showToast('已生成接入凭证并自动回填', 'success');
@@ -3142,12 +3153,9 @@ function bindEvents() {
     }
     copyText(byId('onboard-npu-code')?.textContent || '', 'NPU 后台挂载命令已复制（已自动填入凭证）');
   });
-  byId('btn-copy-sub-cmd')?.addEventListener('click', async () => {
-    if (!state.onboardToken) {
-      const ok = await issueQuickToken({ silent: true });
-      if (!ok) return;
-    }
-    copyText(byId('onboard-sub-code')?.textContent || '', '本地提测端后台命令已复制（已自动填入凭证）');
+  byId('btn-copy-sub-cmd')?.addEventListener('click', () => {
+    if (byId('btn-copy-sub-cmd').disabled) return;
+    copyText(byId('onboard-sub-code')?.textContent || '', '本地提测端后台命令已复制');
   });
 
   byId('npu-vis-shared')?.addEventListener('click', () => {

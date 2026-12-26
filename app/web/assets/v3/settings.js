@@ -13,8 +13,8 @@ import {
   state,
   tagEl,
 } from './api.js?v=10';
-import { openOnboardModal } from './modals.js?v=10';
-import { renderGovernancePane } from './probe-policy.js?v=10';
+import { openOnboardModal } from './modals.js?v=11';
+import { renderGovernancePane } from './probe-policy.js?v=11';
 
 let editingProviderId = null;
 let editingProfileId = null;
