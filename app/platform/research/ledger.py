@@ -128,6 +128,8 @@ def _attach_receipt(session, space_id, scope, e):
         ):
             _invalid("unverified dispatch identity")
         if sub.action == "promote_main":
+            from app.platform.probe_gate import is_main_diagnostic_run
+
             run = session.get(ExperimentRun, sub.run_id) if sub.run_id else None
             if (
                 not run
@@ -136,6 +138,7 @@ def _attach_receipt(session, space_id, scope, e):
                 or run.snapshot_id != sub.snapshot_id
                 or run.strategy_tag.startswith("probe_only")
                 or (run.pmu_summary_json or {}).get("_probe_only")
+                or is_main_diagnostic_run(run)
             ):
                 _invalid("invalid candidate purpose or material")
         source = "ordinary" if sub.action == "promote_main" else "restore"

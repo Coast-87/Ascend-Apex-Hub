@@ -3,6 +3,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,8 +17,9 @@ from app.auth import SCOPES
 from app.main import app
 from app.platform import probe_plans
 from app.platform.command_center.dispatcher import dispatch_one_command_center_task
-from app.platform.models import ProbeAttempt
+from app.platform.models import OpConfig, OpSnapshot, OpState, ProbeAttempt, ProbeEvent
 from app.platform.probe_protocol import ROLES, legacy_mode
+from app.platform.snapshots import SnapshotStore, make_tarball_from_files
 from clients.apex_coder_worker import select_next_work_item
 
 URL = "/api/v1/command-center/probe-protocol"
@@ -116,6 +118,56 @@ def plan(mode="device_measurement", task_limit=3):
     )
 
 
+@pytest.fixture
+def measured_plan(env, monkeypatch, tmp_path):
+    """Exercise the real gate using a per-space synthetic probe shell."""
+    _, _, _, engine, space, _, _ = env
+    monkeypatch.setenv("APEX_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+
+    @cache
+    def seed_shell():
+        tar = make_tarball_from_files(
+            {".probe-shell-only": b"fixture", "op_kernel/demo.cpp": b"void probe() {}"}
+        )
+        path, sha = SnapshotStore().save_snapshot(
+            str(space), "demo", 2, tarball_bytes=tar
+        )
+        shell_id = uuid4()
+        with Session(engine) as db, db.begin():
+            db.add(
+                OpSnapshot(
+                    id=shell_id,
+                    space_id=space,
+                    op_slug="demo",
+                    rev=2,
+                    track="probe_shell",
+                    archive_path=path,
+                    archive_sha256=sha,
+                )
+            )
+            db.flush()
+            db.add(
+                OpConfig(
+                    space_id=space,
+                    op_slug="demo",
+                    display_name="Demo",
+                    probe_shell_snapshot_id=shell_id,
+                )
+            )
+            db.add(OpState(space_id=space, op_slug="demo"))
+        return shell_id
+
+    def build(mode="device_measurement", task_limit=3):
+        doc = plan(mode, task_limit)
+        doc["brief"]["probe_kind"] = "shape_bisect"
+        doc["plan"].update(
+            account_purpose="probe_b_candidate", gate_snapshot_id=str(seed_shell())
+        )
+        return doc
+
+    return build
+
+
 def cmd(d, action, **kwargs):
     return dict(
         task_id=d["task_id"],
@@ -184,9 +236,121 @@ def test_preview_and_legacy_guards(env):
     post(request(d), code=409)
 
 
-def test_roles_expiry_and_revisions(env):
+@pytest.mark.parametrize("kind", ["shape_bisect", "custom"])
+@pytest.mark.parametrize("mode", ["device_measurement", "external_measurement"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        {"gate_snapshot_id"},
+        {"account_purpose"},
+        {"gate_snapshot_id", "account_purpose"},
+    ],
+)
+def test_p1_missing_gate_binding_cannot_authorize_or_reserve(
+    env, measured_plan, kind, mode, missing
+):
+    _, post, _, engine, space, runner, _ = env
+    doc = measured_plan(mode)
+    doc["brief"]["probe_kind"] = kind
+    for name in missing:
+        del doc["plan"][name]
+    assert doc["plan"]["material_ref"]  # An adapter label is not material evidence.
+    assert set(post(dict(doc, action="preview"))["missing"]) == missing
+    assert set(post(doc)["missing"]) == missing
+    assert post(permit(doc, runner), code=409)["code"] == "MISSING_EXECUTION_CONDITIONS"
+    post(request(doc, force=True), actor=1, code=403)
+    with Session(engine) as db:
+        assert not db.scalar(
+            select(ProbeEvent.id).where(
+                ProbeEvent.space_id == space,
+                ProbeEvent.kind.in_(("permit", "permit_ref", "permit_gate", "request")),
+            )
+        )
+        assert not db.scalar(
+            select(ProbeAttempt.id).where(ProbeAttempt.space_id == space)
+        )
+
+
+def test_p1_old_permit_without_gate_proof_cannot_reserve(env, measured_plan):
+    _, post, _, engine, space, runner, _ = env
+    doc = measured_plan()
+    doc["plan"].pop("gate_snapshot_id")
+    doc["plan"].pop("account_purpose")
+    post(doc)
+    task = UUID(doc["task_id"])
+    # Simulate a permit persisted by the previous server, before the fix.
+    with Session(engine) as db, db.begin():
+        saved = db.scalar(
+            select(ProbeEvent).where(
+                ProbeEvent.space_id == space,
+                ProbeEvent.task_id == task,
+                ProbeEvent.kind == "save",
+            )
+        )
+        db.add(
+            ProbeEvent(
+                space_id=space,
+                actor_id=saved.actor_id,
+                task_id=task,
+                revision=1,
+                kind="permit",
+                event_key=probe_plans.digest(task, 1),
+                payload=permit(doc, runner),
+            )
+        )
+    assert post(request(doc), 1, 403)["code"] == "PERMIT_GATE_REQUIRED"
+    with Session(engine) as db:
+        assert not db.scalar(
+            select(ProbeAttempt.id).where(ProbeAttempt.space_id == space)
+        )
+
+
+@pytest.mark.parametrize("action", ["claim", "renew"])
+def test_p1_rechecks_approved_snapshot_before_booking_and_lease(
+    env, measured_plan, action
+):
+    _, post, _, engine, space, runner, clock = env
+    invalid = measured_plan()
+    invalid["plan"]["gate_snapshot_id"] = str(uuid4())
+    post(invalid)
+    assert post(permit(invalid, runner), code=409)["code"] == "PROBE_GATE_HOLD_UNKNOWN"
+
+    doc = measured_plan()
+    post(doc)
+    assert post(permit(doc, runner))["gate_decision"] == "ALLOW_PROBE_B"
+    reserved = post(request(doc), 1)
+    assert reserved["action"] == "RESERVED"
+    if action == "renew":
+        post(cmd(doc, "claim", attempt_id=reserved["attempt_id"]), 1)
+    with Session(engine) as db:
+        original_lease = db.get(ProbeAttempt, UUID(reserved["attempt_id"])).lease_until
+    clock[0] += timedelta(minutes=1)
+    # Same snapshot id, valid new archive, but different from the approved manifest.
+    changed = make_tarball_from_files(
+        {".probe-shell-only": b"fixture", "op_kernel/demo.cpp": b"void changed() {}"}
+    )
+    path, sha = SnapshotStore().save_snapshot(
+        str(space), "demo", 3, tarball_bytes=changed
+    )
+    with Session(engine) as db, db.begin():
+        snap = db.get(OpSnapshot, UUID(doc["plan"]["gate_snapshot_id"]))
+        snap.archive_path, snap.archive_sha256 = path, sha
+    assert post(request(doc, "B"), 1, 409)["code"] == "GATE_MATERIAL_CHANGED"
+    assert (
+        post(cmd(doc, action, attempt_id=reserved["attempt_id"]), 1, 409)["code"]
+        == "GATE_MATERIAL_CHANGED"
+    )
+    with Session(engine) as db:
+        attempt = db.scalars(
+            select(ProbeAttempt).where(ProbeAttempt.space_id == space)
+        ).one()
+        assert attempt.state == ("reserved" if action == "claim" else "claimed")
+        assert attempt.lease_until == original_lease
+
+
+def test_roles_expiry_and_revisions(env, measured_plan):
     c, post, h, engine, space, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     g = permit(d, runner)
     post(g, 1, 403)
@@ -208,19 +372,19 @@ def test_roles_expiry_and_revisions(env):
     assert post(cmd(d, "consumed", attempt_id=a, receipt="late"), 1)["replayed"]
     post(cmd(d, "consumed", attempt_id=a, receipt="different"), 1, 409)
     assert c.get(URL + "/" + d["task_id"], headers=h()).json()["revision"] == 2
-    bad = plan()
+    bad = measured_plan()
     bad["plan"]["material_ref"] = None
     assert "material_ref" in post(bad)["missing"]
     post(permit(bad, runner), code=409)
-    ext = plan("external_measurement")
+    ext = measured_plan("external_measurement")
     post(ext)
     post(permit(ext, runner), code=403)
     post(request(ext), 1, 403)
 
 
-def test_concurrent_last_slot_and_unknown(env):
+def test_concurrent_last_slot_and_unknown(env, measured_plan):
     c, post, h, engine, space, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner, 1))
 
@@ -244,9 +408,9 @@ def test_concurrent_last_slot_and_unknown(env):
     post(cmd(d, "claim", attempt_id=b["attempt_id"]), 1, 409)
 
 
-def test_concurrent_same_work_and_replay(env):
+def test_concurrent_same_work_and_replay(env, measured_plan):
     _, post, _, engine, space, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner))
     one = request(d)
@@ -498,9 +662,9 @@ def test_legacy_force_preserves_an_uncertain_attempt(env):
         )
 
 
-def test_revoked_and_expired_lease(env):
+def test_revoked_and_expired_lease(env, measured_plan):
     client, post, headers, _, _, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner))
     a = post(request(d), 1)["attempt_id"]
@@ -511,16 +675,16 @@ def test_revoked_and_expired_lease(env):
     assert client.get(path, headers=headers(1)).status_code == 404
     post(cmd(d, "renew", attempt_id=a), 1, 409)
     post(cmd(d, "consumed", attempt_id=a, receipt="late1"), 1)
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner))
     clock[0] += timedelta(days=3)
     post(request(d), 1, 403)
 
 
-def test_attempt_observation_is_bound_to_the_actual_request(env):
+def test_attempt_observation_is_bound_to_the_actual_request(env, measured_plan):
     _, post, _, _, _, runner, _ = env
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner))
     req = request(d)
@@ -548,31 +712,29 @@ def test_attempt_observation_is_bound_to_the_actual_request(env):
     assert post(obs, 1)["replayed"]
 
 
-def test_soft_limit_requires_explicit_override_and_does_not_raise_hard_limit(env):
-    from app.platform.models import OpConfig
-
+def test_soft_limit_requires_explicit_override_and_does_not_raise_hard_limit(
+    env, measured_plan
+):
     _, post, _, engine, space, runner, clock = env
-    d = plan(task_limit=2)
+    d = measured_plan(task_limit=2)
     post(d)
     post(dict(permit(d, runner), allow_soft_override=True))
     with Session(engine) as db, db.begin():
-        db.add(
-            OpConfig(
-                space_id=space,
-                op_slug="demo",
-                display_name="demo",
-                bench_profile_json={"soft_probe_cap": 1},
+        cfg = db.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space, OpConfig.op_slug == "demo"
             )
         )
+        cfg.bench_profile_json = {**cfg.bench_profile_json, "soft_probe_cap": 1}
     post(request(d), 1)
     assert post(request(d, "B"), 1)["action"] == "SOFT_PROBE_CAP_REACHED"
     assert post(request(d, "B", force=True), 1)["remaining"]["task"] == 0
     post(request(d, "C", force=True), 1, 409)
 
 
-def test_same_execution_across_tasks_and_utc_rollover(env):
+def test_same_execution_across_tasks_and_utc_rollover(env, measured_plan):
     _, post, _, _, _, runner, clock = env
-    a, b = plan(), plan()
+    a, b = measured_plan(), measured_plan()
     for d in [a, b]:
         post(d)
         g = permit(d, runner)
@@ -587,13 +749,15 @@ def test_same_execution_across_tasks_and_utc_rollover(env):
     assert post(request(b, "B"), 1)["action"] == "RESERVED"
 
 
-def test_legacy_judge_and_plan_share_actual_space_capacity(env, monkeypatch):
+def test_legacy_judge_and_plan_share_actual_space_capacity(
+    env, measured_plan, monkeypatch
+):
     simulated_judge(monkeypatch)
     from app.platform import judge
     from app.platform.models import JudgeSubmission, JudgeSubmitter, OpConfig
 
     _, post, _, engine, space, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     post(permit(d, runner, 1))
     post(request(d), 1)
@@ -650,13 +814,15 @@ def test_targeted_legacy_probe_cannot_be_claimed_by_another_agent(env):
     assert c.post(path + "/claim-probe", headers=h(1)).status_code == 200
 
 
-def test_judge_skips_only_operator_that_exhausted_its_limit(env, monkeypatch):
+def test_judge_skips_only_operator_that_exhausted_its_limit(
+    env, measured_plan, monkeypatch
+):
     simulated_judge(monkeypatch)
     from app.platform import compute, judge
     from app.platform.models import JudgeSubmission, JudgeSubmitter, OpConfig
 
     _, post, _, engine, space, runner, clock = env
-    d = plan()
+    d = measured_plan()
     post(d)
     grant = permit(d, runner)
     grant["limits"]["operator"] = 0
@@ -664,15 +830,20 @@ def test_judge_skips_only_operator_that_exhausted_its_limit(env, monkeypatch):
     monkeypatch.setattr(judge, "_utcnow", lambda: clock[0])
     monkeypatch.setattr(compute, "resolve_base_tarball_and_patches", lambda *a: {})
     with Session(engine) as db, db.begin():
-        for slug in ("demo", "other"):
-            db.add(
-                OpConfig(
-                    space_id=space,
-                    op_slug=slug,
-                    display_name=slug.title(),
-                    bench_profile_json={"probe_isolation": {"mode": "legacy"}},
-                )
+        cfg = db.scalar(
+            select(OpConfig).where(
+                OpConfig.space_id == space, OpConfig.op_slug == "demo"
             )
+        )
+        cfg.bench_profile_json = {"probe_isolation": {"mode": "legacy"}}
+        db.add(
+            OpConfig(
+                space_id=space,
+                op_slug="other",
+                display_name="Other",
+                bench_profile_json={"probe_isolation": {"mode": "legacy"}},
+            )
+        )
         sub = JudgeSubmitter(space_id=space, label="test", kind="probe", daily_limit=10)
         db.add(sub)
         for i, slug in enumerate(("demo", "other")):

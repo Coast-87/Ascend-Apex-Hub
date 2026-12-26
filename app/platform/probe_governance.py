@@ -734,6 +734,32 @@ def _material_policy_summary(
     return out
 
 
+def _probe_isolation_summary(session: Session, space_id: UUID) -> list[dict[str, Any]]:
+    from app.platform import probe_isolation
+    from app.platform.models import OpConfig
+
+    cfgs = list(
+        session.scalars(
+            select(OpConfig)
+            .where(OpConfig.space_id == space_id)
+            .order_by(OpConfig.op_slug.asc())
+        ).all()
+    )
+    items: list[dict[str, Any]] = []
+    for cfg in cfgs:
+        iso = probe_isolation.get_probe_isolation_cfg(cfg, session=session)
+        items.append(
+            {
+                "op_slug": cfg.op_slug,
+                "mode": iso.mode,
+                "probe_shell_rev": iso.probe_shell_rev,
+                "block_candidate_to_probe": iso.block_candidate_to_probe,
+                "max_probe_added_lines": iso.max_probe_added_lines,
+            }
+        )
+    return items
+
+
 def governance_status(session: Session, principal: Principal) -> dict[str, Any]:
     """Authorized read view for Settings page. Never leaks secrets or unauthorized details."""
     is_maintainer = "maintainer:write" in principal.scopes
@@ -751,6 +777,7 @@ def governance_status(session: Session, principal: Principal) -> dict[str, Any]:
         "material_policy": _material_policy_summary(
             principal, include_counts=is_maintainer
         ),
+        "probe_isolation": _probe_isolation_summary(session, principal.space_id),
         "permissions": {
             "is_maintainer": is_maintainer,
             "can_edit_mode": is_maintainer,
@@ -763,7 +790,7 @@ def governance_status(session: Session, principal: Principal) -> dict[str, Any]:
 def governance_detail(session: Session, principal: Principal) -> dict[str, Any]:
     """Maintainer-only governance detail: policy counts, limits, template diffs, migration summary."""
     _require_maintainer(principal)
-    from app.platform import commander, probe_migration
+    from app.platform import commander, probe_gate, probe_migration
 
     period = probe_plans.utcnow().date().isoformat()
     rollout = current_rollout_mode(session, principal.space_id)
@@ -785,11 +812,14 @@ def governance_detail(session: Session, principal: Principal) -> dict[str, Any]:
         .order_by(ProbeEvent.created_at.desc())
         .limit(15)
     ).all()
+    gate_audits = probe_gate.list_gate_audits(session, principal, limit=20)
     return {
         "space_id": str(principal.space_id),
         "protocol_mode": rollout,
         "skill_packages": _skill_package_versions(),
         "material_policy": _material_policy_summary(principal, include_counts=True),
+        "probe_isolation": _probe_isolation_summary(session, principal.space_id),
+        "gate_audits": gate_audits["items"],
         "budget_limits": _active_budget_limits(session, principal.space_id, period),
         "template_review": tpl_review,
         "migration_inventory": inv,

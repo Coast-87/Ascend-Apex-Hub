@@ -57,6 +57,8 @@ def _offer(ledger, attempt, adapter):
     p, b = doc.plan, doc.brief
     if (
         p.execution_mode != "device_measurement"
+        or p.gate_snapshot_id is None
+        or p.account_purpose is None
         or b.scope.op_slug != adapter.op_slug
         or b.probe_kind != adapter.probe_kind
         or p.material_ref not in adapter.materials

@@ -6,7 +6,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,7 @@ from app.db import get_session
 from app.errors import ApiError
 from app.platform import (
     commander,
+    probe_gate,
     probe_governance,
     probe_guidance,
     probe_migration,
@@ -933,3 +934,110 @@ def probe_observe_compare(
         record_diff=body.record_diff,
         commit=body.record_diff,
     )
+
+
+class GateEvaluateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_slug: str = Field(min_length=1, max_length=80)
+    probe_kind: str = Field(default="shape_bisect", max_length=40)
+    problem_type: str = Field(default="P1", max_length=8)
+    account_purpose: str = Field(default="probe_b_candidate", max_length=40)
+    snapshot_id: UUID | None = None
+    parent_rev: int | None = Field(default=None, ge=0)
+    diff_patch: str = Field(default="", max_length=200_000)
+    file_overrides: dict[str, str] | None = None
+    paired_with_main_baseline: bool = False
+    overwrite_impact: str = Field(default="unknown", max_length=40)
+    human_confirmed: bool = False
+    diagnostic_budget: int = Field(default=0, ge=0, le=50)
+    recovery_budget: int = Field(default=0, ge=0, le=50)
+    recovery_target_rev: int | None = Field(default=None, ge=0)
+    authorization_ref: str | None = Field(default=None, max_length=120)
+    expires_at: AwareDatetime | None = None
+
+
+class MainDiagnosticSubmitBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    op_slug: str = Field(min_length=1, max_length=80)
+    probe_kind: str = Field(default="ab_verify", max_length=40)
+    problem_type: str = Field(default="P4", max_length=8)
+    snapshot_id: UUID | None = None
+    parent_rev: int | None = Field(default=None, ge=0)
+    diff_patch: str = Field(default="", max_length=200_000)
+    file_overrides: dict[str, str] | None = None
+    hypothesis: str = Field(default="", max_length=500)
+    overwrite_impact: str = Field(default="unknown", max_length=40)
+    human_confirmed: bool = False
+    diagnostic_budget: int = Field(default=0, ge=0, le=50)
+    recovery_budget: int = Field(default=0, ge=0, le=50)
+    recovery_target_rev: int | None = Field(default=None, ge=0)
+    authorization_ref: str | None = Field(default=None, max_length=120)
+    expires_at: AwareDatetime | None = None
+
+
+@router.post("/probe-governance/gate/evaluate")
+def probe_gate_evaluate(
+    body: GateEvaluateBody, session: Database, principal: Contributor
+):
+    return _run(
+        session,
+        probe_gate.evaluate_gate,
+        session,
+        principal,
+        op_slug=body.op_slug,
+        probe_kind=body.probe_kind,
+        problem_type=body.problem_type,
+        account_purpose=body.account_purpose,
+        snapshot_id=body.snapshot_id,
+        parent_rev=body.parent_rev,
+        diff_patch=body.diff_patch,
+        file_overrides=body.file_overrides,
+        paired_with_main_baseline=body.paired_with_main_baseline,
+        overwrite_impact=body.overwrite_impact,
+        human_confirmed=body.human_confirmed,
+        diagnostic_budget=body.diagnostic_budget,
+        recovery_budget=body.recovery_budget,
+        recovery_target_rev=body.recovery_target_rev,
+        authorization_ref=body.authorization_ref,
+        expires_at=body.expires_at,
+        record_audit=True,
+        commit=True,
+    )
+
+
+@router.post("/probe-governance/main-diagnostic/submit")
+def probe_main_diagnostic_submit(
+    body: MainDiagnosticSubmitBody, session: Database, principal: Maintainer
+):
+    return _run(
+        session,
+        probe_gate.submit_main_diagnostic,
+        session,
+        principal,
+        op_slug=body.op_slug,
+        probe_kind=body.probe_kind,
+        problem_type=body.problem_type,
+        snapshot_id=body.snapshot_id,
+        parent_rev=body.parent_rev,
+        diff_patch=body.diff_patch,
+        file_overrides=body.file_overrides,
+        hypothesis=body.hypothesis,
+        overwrite_impact=body.overwrite_impact,
+        human_confirmed=body.human_confirmed,
+        diagnostic_budget=body.diagnostic_budget,
+        recovery_budget=body.recovery_budget,
+        recovery_target_rev=body.recovery_target_rev,
+        authorization_ref=body.authorization_ref,
+        expires_at=body.expires_at,
+        commit=True,
+    )
+
+
+@router.get("/probe-governance/gate/audits")
+def probe_gate_audits(
+    session: Database,
+    principal: Maintainer,
+    op_slug: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+):
+    return probe_gate.list_gate_audits(session, principal, op_slug=op_slug, limit=limit)

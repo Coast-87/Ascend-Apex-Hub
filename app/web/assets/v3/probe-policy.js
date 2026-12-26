@@ -147,6 +147,26 @@ export function renderGovernancePane(
   topGrid.appendChild(pkgCard);
   container.appendChild(topGrid);
 
+  // 1b. Per-op Dual-Track Probe Isolation & AB Gate Status (C01-C02)
+  const isoList = Array.isArray(statusData.probe_isolation) ? statusData.probe_isolation : [];
+  if (isoList.length) {
+    const isoCard = el('div', 'soft-box');
+    const ih = el('div', 'row-between');
+    ih.appendChild(el('b', '', '双轨探针隔离与 AB 门控状态（PR #46 + C01–C03）'));
+    ih.appendChild(tagEl('外发锁零 (external_budget=0)', 'c-green'));
+    isoCard.appendChild(ih);
+    for (const item of isoList.slice(0, 12)) {
+      isoCard.appendChild(
+        el(
+          'span',
+          'lbl mono',
+          `${item.op_slug} · 模式=${item.mode} · probe_shell_rev=${item.probe_shell_rev ?? '未初始化'} · 新增上限=${item.max_probe_added_lines}行`,
+        ),
+      );
+    }
+    container.appendChild(isoCard);
+  }
+
   // Non-maintainer: explicitly show authorization boundary
   if (!state.isCaptain || !statusData.permissions?.can_run_migration) {
     const info = el('div', 'soft-box');
@@ -335,4 +355,26 @@ export function renderGovernancePane(
     }
     container.appendChild(hCard);
   }
+
+  // 5. Maintainer-only Redacted C03 Gate Audit Trail
+  const audits = Array.isArray(detailData?.gate_audits) ? detailData.gate_audits : [];
+  const aCard = el('div', 'soft-box');
+  aCard.appendChild(el('b', '', `AB 门控不可变审计台账（C03，共 ${audits.length} 条）`));
+  if (!audits.length) {
+    aCard.appendChild(el('span', 'lbl', '暂无门控预检或 L5 派发审计记录。'));
+  } else {
+    for (const a of audits.slice(0, 10)) {
+      const rules = Array.isArray(a.rules_triggered) && a.rules_triggered.length
+        ? ` · 触发=${a.rules_triggered.join(',')}`
+        : '';
+      aCard.appendChild(
+        el(
+          'span',
+          'lbl mono',
+          `${a.at || ''} · ${a.op_slug || '—'} · ${a.problem_type || '—'}/${a.account_purpose || a.stage || '—'} · 类=${a.material_class || '—'} → ${a.gate_decision || '—'}${rules}`,
+        ),
+      );
+    }
+  }
+  container.appendChild(aCard);
 }

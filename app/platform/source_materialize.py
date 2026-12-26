@@ -250,6 +250,8 @@ def fetch_materialization_meta(
     space_id: UUID,
     op_slug: str,
     snap: OpSnapshot | None,
+    *,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Read ONLY Postgres metadata needed to materialize ``snap`` outside DB locks."""
     if snap is None or not op_slug:
@@ -264,7 +266,9 @@ def fetch_materialization_meta(
             "base_sha256": str(snap.archive_sha256 or ""),
             "patch_chain": [],
         }
-    chain_info = resolve_base_tarball_and_patches(session, space_id, op_slug, snap)
+    chain_info = resolve_base_tarball_and_patches(
+        session, space_id, op_slug, snap, strict_lineage=strict
+    )
     base_id_str = chain_info.get("base_snapshot_id")
     if not base_id_str:
         return {}
@@ -284,6 +288,7 @@ def fetch_materialization_meta(
         "base_archive_path": str(base_snap.archive_path),
         "base_sha256": str(base_snap.archive_sha256 or ""),
         "patch_chain": list(chain_info.get("patch_chain") or []),
+        **({"patch_archives": chain_info["patch_archives"]} if strict else {}),
     }
 
 
@@ -301,10 +306,16 @@ def materialize_source_from_meta(
     *,
     snapshot_root: str | Path | None = None,
     use_cache: bool = True,
+    verify_base: bool = False,
 ) -> MaterializedSource:
     """Materialize source files from metadata returned by ``fetch_materialization_meta``."""
     if not meta or not meta.get("base_archive_path"):
         return MaterializedSource(materialized=False, error="missing_base_tarball")
+    if verify_base:
+        # Material gates need the same bytes checked and parsed in this call.
+        use_cache = False
+        if not meta.get("base_sha256"):
+            return MaterializedSource(materialized=False, error="missing_base_digest")
     store = SnapshotStore(root_dir=snapshot_root)
     space_id = str(meta.get("space_id") or "")
     op_slug = str(meta.get("op_slug") or "")
@@ -344,7 +355,26 @@ def materialize_source_from_meta(
             pass
 
     try:
-        tar_bytes = store.read_snapshot(meta["base_archive_path"])
+        if verify_base:
+            archives = meta.get("patch_archives", [])
+            if len(archives) != len(patch_chain):
+                return MaterializedSource(
+                    materialized=False, error="incomplete_patch_chain"
+                )
+            for (path, digest), patch in zip(archives, patch_chain, strict=True):
+                if (
+                    not digest
+                    or not patch.strip()
+                    or store.read_snapshot(path, expected_sha256=digest)
+                    != patch.encode("utf-8")
+                ):
+                    return MaterializedSource(
+                        materialized=False, error="invalid_patch_archive"
+                    )
+        tar_bytes = store.read_snapshot(
+            meta["base_archive_path"],
+            expected_sha256=meta["base_sha256"] if verify_base else None,
+        )
         files = _extract_tar_sources(tar_bytes)
         for patch in patch_chain:
             if isinstance(patch, str) and patch.strip():
@@ -390,7 +420,9 @@ def materialize_source_from_meta(
         return MaterializedSource(
             materialized=False,
             base_rev=target_rev,
-            error=f"{type(exc).__name__}: {str(exc)[:140]}",
+            error=type(exc).__name__
+            if verify_base
+            else f"{type(exc).__name__}: {str(exc)[:140]}",
         )
 
 

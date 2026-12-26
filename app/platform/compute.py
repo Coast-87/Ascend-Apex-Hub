@@ -1172,12 +1172,18 @@ def _is_tarball_path(path: str | None) -> bool:
 
 
 def resolve_base_tarball_and_patches(
-    session: Session, space_id: UUID, op_slug: str | None, snap: OpSnapshot | None
+    session: Session,
+    space_id: UUID,
+    op_slug: str | None,
+    snap: OpSnapshot | None,
+    *,
+    strict_lineage: bool = False,
 ) -> dict[str, Any]:
     """For patch-only snapshots, walk parent_rev to find the nearest base tarball and ordered patch chain."""
     if snap is None or not op_slug or _is_tarball_path(snap.archive_path):
         return {}
     patches_rev: list[str] = []
+    patch_archives: list[tuple[str, str]] = []
     cur: OpSnapshot | None = snap
     base_snap: OpSnapshot | None = None
     visited: set[int] = set()
@@ -1188,6 +1194,14 @@ def resolve_base_tarball_and_patches(
         if _is_tarball_path(cur.archive_path):
             base_snap = cur
             break
+        if strict_lineage:
+            if (
+                not cur.patch_text.strip()
+                or not cur.archive_path
+                or not cur.archive_sha256
+            ):
+                return {}
+            patch_archives.append((cur.archive_path, cur.archive_sha256))
         if cur.patch_text and cur.patch_text.strip():
             patches_rev.append(cur.patch_text)
         if cur.parent_rev is None:
@@ -1201,7 +1215,7 @@ def resolve_base_tarball_and_patches(
             )
             .limit(1)
         )
-    if base_snap is None:
+    if base_snap is None and not strict_lineage:
         from app.platform.probe_isolation import is_probe_shell_track
 
         want_probe_shell = is_probe_shell_track(snap)
@@ -1229,6 +1243,8 @@ def resolve_base_tarball_and_patches(
             break
     patches_rev.reverse()
     out: dict[str, Any] = {"patch_chain": patches_rev}
+    if strict_lineage:
+        out["patch_archives"] = list(reversed(patch_archives))
     if base_snap is not None:
         out.update(
             {
@@ -2020,7 +2036,15 @@ def report_eval_job(
             },
         )
     elif effective_proxy is not None and effective_proxy >= proxy_threshold:
+        from app.platform.probe_gate import is_main_diagnostic_run
         from app.platform.probe_isolation import get_probe_isolation_cfg
+
+        if is_main_diagnostic_run(run):
+            run.decision = "main_diagnostic_review"
+            run.next_action = "halt"
+            run.fail_reason = "main_diagnostic_isolated_from_promote_main"
+            session.flush()
+            return {"status": "ok", "decision": run.decision}
 
         iso_cfg = get_probe_isolation_cfg(op_cfg, session=session)
         run.fail_reason = ""
@@ -2055,6 +2079,10 @@ def report_eval_job(
                     run.hv = float(fp_meta["hv"])
                 if run.est_hid is None and fp_row.est_hid is not None:
                     run.est_hid = float(fp_row.est_hid)
+            from app.platform.probe_gate import is_main_diagnostic_run
+
+            if is_main_diagnostic_run(run):
+                approved = False
             if approved and not policy.external(
                 space_id, "fast_lane", "promote_main", protected=("snapshot",)
             ):

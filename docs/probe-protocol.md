@@ -12,6 +12,7 @@
 | op_slug、target_path、target_signature | brief.scope.op_slug、brief.target_signature | 平台、赛事和题目必须补齐，旧目标签名仅用于查候选 |
 | probe_kind | brief.probe_kind | 保留六种旧枚举。每个问题的 P1～P6 独立指定 |
 | hypothesis、环境、对照 | plan.hypothesis、environment、control、window、material_ref | 缺环境或材料可以存草稿，不能发起测量。旧记录不自动补不存在的字段 |
+| 测量材料与用途 | plan.gate_snapshot_id、plan.account_purpose | 所有 P1～P6 测量均须绑定本空间、本算子的快照与用途。`material_ref` 用于匹配适配器、复用问题和执行判重，不能证明材料类别。缺项可存草稿，禁止授权。预约、领取和续租均复查原审批和当前制品摘要，旧许可缺少门控证据时须新建修订并重新审批。 |
 | probe_id、run_id、submission_row_id、外部回执 | 旧关联原样保留。V2 用 request_id、attempt_id、observation_id、source 区分 | Judge 使用内部队列行 UUID 记一次尝试。无本地执行的历史资料只登记来源 |
 | result、旧事实或报告 | observation、claim_record 与各自引用 | 不从自由文本自动发布。主张逐条修订，维护者按[逐问验收流程](probe-execution-review.md)决定并写入研究账本 |
 
@@ -46,6 +47,10 @@
 ```json
 {"protocol_version":"2","action":"request","task_id":"80fcd21d-5c65-476e-9748-702eae07ab2f","revision":1,"request_id":"review-01","question_ids":["q1","q2"],"variant":"A"}
 ```
+
+主号诊断提交 `POST /api/v1/probe-governance/main-diagnostic/submit` 接受单一变更来源。需要同时修改多个文件时，请合成一份 `diff_patch` 或使用一组 `file_overrides`。两项同时非空将返回 422 `MIXED_DIAGNOSTIC_INPUTS`，不占用授权。服务端会回放待保存的补丁，核对制品摘要后才登记诊断。只读评估接口保持原有输入兼容性。
+
+派发时如已配置最优主线快照，必须能从本题、本空间的主线版本及其父链还原它。基包摘要缺失、损坏或归属不符时取消派发并记录审计，不能用其他近期版本替代。
 
 ## 来源与执行边界
 

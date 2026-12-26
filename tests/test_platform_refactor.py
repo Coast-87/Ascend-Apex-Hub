@@ -1995,6 +1995,8 @@ def test_remote_streamable_http_mcp_tools_and_resources(platform_hub) -> None:
         "wf_release_task",
         "wf_ack_order",
         "wf_propose_kb",
+        "wf_gate_evaluate",
+        "wf_gate_audits",
     }
 
     # 4. resources/list -> apex://skill/core.md and apex://skill/overlay.md

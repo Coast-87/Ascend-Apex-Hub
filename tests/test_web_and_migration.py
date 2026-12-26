@@ -7,8 +7,9 @@ from uuid import UUID
 
 from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
-from test_probe_protocol import cmd, permit, plan, request
+from test_probe_protocol import cmd, permit, request
 from test_probe_protocol import env as env
+from test_probe_protocol import measured_plan as measured_plan
 
 from app.platform import workflow
 from app.platform.models import (
@@ -234,9 +235,9 @@ def test_h11_web_assets_csp_and_governance_permissions(env):
     assert other_st["protocol_mode"]["op_modes"] == {}
 
 
-def test_h11_probe_overview_stop_separation_and_unit_budget(env):
+def test_h11_probe_overview_stop_separation_and_unit_budget(env, measured_plan):
     c, post, h, engine, space, runner, _ = env
-    doc = plan(mode="device_measurement", task_limit=3)
+    doc = measured_plan(task_limit=3)
     task_id = str(UUID(doc["task_id"]))
     post(doc)
     post(permit(doc, runner, n=3))
@@ -627,7 +628,9 @@ def test_h12_mid_batch_savepoint_rollback_and_resume(env, monkeypatch):
     assert ver["mapped_count"] == 3
 
 
-def test_review_fixes_conflicted_parent_fact_and_overview_accuracy(env, monkeypatch):
+def test_review_fixes_conflicted_parent_fact_and_overview_accuracy(
+    env, monkeypatch, measured_plan
+):
     """Regression tests for independent review P1/P2 fixes."""
     c, post, h, engine, space, runner, _ = env
     monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "cannjudge-sim")
@@ -691,7 +694,7 @@ def test_review_fixes_conflicted_parent_fact_and_overview_accuracy(env, monkeypa
     assert bad_obs.status_code == 422
 
     # probe_overview links real CommandCenterTask status and respects space-wide charged budget under op filter
-    doc = plan(mode="device_measurement", task_limit=3)
+    doc = measured_plan(task_limit=3)
     task_id = str(UUID(doc["task_id"]))
     post(doc)
     post(permit(doc, runner, n=2))
