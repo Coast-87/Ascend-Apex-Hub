@@ -488,7 +488,16 @@ def _plan_legacy_items(
                 "scope": scope,
                 "entry": entry,
                 "source_fingerprint": _sha256(
-                    [str(r.id), r.status, r.score, r.conclusion, sub_id]
+                    [
+                        str(r.id),
+                        r.status,
+                        r.score,
+                        r.conclusion,
+                        sub_id,
+                        r.created_at,
+                        r.reported_at,
+                        r.updated_at,
+                    ]
                 ),
                 "watermark": (
                     (r.created_at or available_at).isoformat(),
@@ -629,7 +638,14 @@ def _plan_legacy_items(
                 "scope": scope,
                 "entry": entry,
                 "source_fingerprint": _sha256(
-                    [str(f.id), f.status, f.fact_text, f.target_signature]
+                    [
+                        str(f.id),
+                        f.status,
+                        f.fact_text,
+                        f.target_signature,
+                        f.created_at,
+                        f.updated_at,
+                    ]
                 ),
                 "watermark": (
                     (f.created_at or available_at).isoformat(),
@@ -640,7 +656,15 @@ def _plan_legacy_items(
 
     preview_digest = _sha256(
         {
-            "planned": [(x["legacy_key"], x["source_fingerprint"]) for x in planned],
+            "planned": [
+                (
+                    x["legacy_key"],
+                    x["source_fingerprint"],
+                    x["scope"].model_dump(),
+                    x["entry"].model_dump(exclude={"observed_at", "available_at"}),
+                )
+                for x in planned
+            ],
             "duplicates": [x["legacy_key"] for x in duplicates],
             "quarantined": quarantined,
             "conflicts": conflicts,
@@ -677,13 +701,27 @@ def migrate_legacy(
     if batch_size < 1 or batch_size > 500:
         raise ApiError(422, "INVALID_BATCH_SIZE", "batch_size 必须在 1 到 500 之间")
 
+    if not dry_run and (
+        not isinstance(expected_digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+    ):
+        raise ApiError(
+            422,
+            "MIGRATION_PREVIEW_REQUIRED",
+            "正式导入须提供本批预演返回的 64 位小写十六进制 expected_digest",
+        )
+
     plan = _plan_legacy_items(
         session,
         principal.space_id,
         op_slug=op_slug,
         scope_defaults=scope_defaults,
     )
-    if not dry_run and expected_digest and expected_digest != plan["preview_digest"]:
+    # Bind the confirmation to the scope and batch the maintainer actually previewed.
+    preview_digest = _sha256(
+        [principal.space_id, op_slug, batch_size, plan["preview_digest"]]
+    )
+    if not dry_run and expected_digest != preview_digest:
         raise ApiError(
             409,
             "MIGRATION_PREVIEW_STALE",
@@ -698,7 +736,7 @@ def migrate_legacy(
         return {
             "dry_run": True,
             "batch_id": run_batch_id,
-            "preview_digest": plan["preview_digest"],
+            "preview_digest": preview_digest,
             "would_import": len(selected),
             "remaining_after_batch": remaining,
             "duplicates_skipped": len(plan["duplicates"]),
@@ -806,7 +844,7 @@ def migrate_legacy(
             payload={
                 "batch_id": run_batch_id,
                 "op_slug": op_slug,
-                "preview_digest": plan["preview_digest"],
+                "preview_digest": preview_digest,
                 "imported": imported_count,
                 "replayed_zero_new": replayed_count,
                 "remaining_after_batch": remaining,
@@ -823,7 +861,7 @@ def migrate_legacy(
     return {
         "dry_run": False,
         "batch_id": run_batch_id,
-        "preview_digest": plan["preview_digest"],
+        "preview_digest": preview_digest,
         "imported": imported_count,
         "replayed_zero_new": replayed_count,
         "remaining_after_batch": remaining,

@@ -274,6 +274,75 @@ def test_h11_probe_overview_stop_separation_and_unit_budget(env):
     assert ov_other["tasks"] == []
 
 
+MIGRATE = "/api/v1/probe-governance/migration/run"
+
+
+def _import_previewed_batch(client, headers, batch_size):
+    options = {"batch_size": batch_size}
+    preview = client.post(MIGRATE, headers=headers, json={**options, "dry_run": True})
+    assert preview.status_code == 200, preview.text
+    return client.post(
+        MIGRATE,
+        headers=headers,
+        json={
+            **options,
+            "dry_run": False,
+            "expected_digest": preview.json()["preview_digest"],
+        },
+    )
+
+
+def test_migration_requires_current_preview_before_any_write(env, monkeypatch):
+    c, _, h, engine, space, _, _ = env
+    monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "cannjudge-sim")
+    monkeypatch.setenv("APEX_RESEARCH_COMPETITION_ID", "comp-2026")
+    ids = _seed_legacy_data(engine, space)
+
+    def counts():
+        with Session(engine) as db:
+            return tuple(
+                db.scalar(
+                    select(func.count())
+                    .select_from(model)
+                    .where(model.space_id == space)
+                )
+                for model in (ResearchEntry, ProbeEvent, ProbeAttempt)
+            )
+
+    before = counts()
+    for extra in (
+        {},
+        {"expected_digest": None},
+        {"expected_digest": ""},
+        {"expected_digest": "x" * 64},
+    ):
+        refused = c.post(MIGRATE, headers=h(), json={"dry_run": False, **extra})
+        assert refused.status_code == 422
+        assert refused.json()["code"] == "MIGRATION_PREVIEW_REQUIRED"
+        assert counts() == before
+
+    preview = c.post(
+        MIGRATE, headers=h(), json={"dry_run": True, "batch_size": 1}
+    ).json()
+    assert preview["would_import"] == 1
+    submit = {
+        "dry_run": False,
+        "batch_size": 1,
+        "expected_digest": preview["preview_digest"],
+    }
+    assert (
+        c.post(MIGRATE, headers=h(), json={**submit, "batch_size": 2}).status_code
+        == 409
+    )
+    with Session(engine) as db, db.begin():
+        db.get(ProbeRecord, UUID(ids["rec1_id"])).est_hid = 12.34
+    stale = c.post(MIGRATE, headers=h(), json=submit)
+    assert stale.status_code == 409
+    assert stale.json()["code"] == "MIGRATION_PREVIEW_STALE"
+    assert counts() == before
+    assert _import_previewed_batch(c, h(), 1).json()["imported"] == 1
+
+
 def test_h12_migration_m1_to_m5_idempotent_quarantine_and_rollback(env, monkeypatch):
     c, post, h, engine, space, runner, _ = env
     monkeypatch.setenv("APEX_RESEARCH_PLATFORM", "cannjudge-sim")
@@ -359,21 +428,13 @@ def test_h12_migration_m1_to_m5_idempotent_quarantine_and_rollback(env, monkeypa
     assert b1.json()["imported"] == 2
     assert b1.json()["remaining_after_batch"] == 1
 
-    b2 = c.post(
-        "/api/v1/probe-governance/migration/run",
-        headers=h(0),
-        json={"dry_run": False, "batch_size": 10},
-    )
+    b2 = _import_previewed_batch(c, h(0), 10)
     assert b2.status_code == 200
     assert b2.json()["imported"] == 1
     assert b2.json()["remaining_after_batch"] == 0
 
     # Replay MUST produce zero new rows
-    replay = c.post(
-        "/api/v1/probe-governance/migration/run",
-        headers=h(0),
-        json={"dry_run": False, "batch_size": 10},
-    )
+    replay = _import_previewed_batch(c, h(0), 10)
     assert replay.status_code == 200
     assert replay.json()["imported"] == 0
     assert replay.json()["duplicates_skipped"] == 3
@@ -391,11 +452,7 @@ def test_h12_migration_m1_to_m5_idempotent_quarantine_and_rollback(env, monkeypa
                 author_name="legacy-user",
             )
         )
-    inc = c.post(
-        "/api/v1/probe-governance/migration/run",
-        headers=h(0),
-        json={"dry_run": False, "batch_size": 10},
-    )
+    inc = _import_previewed_batch(c, h(0), 10)
     assert inc.status_code == 200
     assert inc.json()["imported"] == 1
 
@@ -533,11 +590,7 @@ def test_h12_mid_batch_savepoint_rollback_and_resume(env, monkeypatch):
         return orig_ingest(session, principal, batch)
 
     monkeypatch.setattr(research_ledger, "ingest", flaky_ingest)
-    r_fail = c.post(
-        "/api/v1/probe-governance/migration/run",
-        headers=h(0),
-        json={"dry_run": False, "batch_size": 2},
-    )
+    r_fail = _import_previewed_batch(c, h(0), 2)
     assert r_fail.status_code == 200
     assert r_fail.json()["imported"] == 0
     failures = r_fail.json()["failed_batches"]
@@ -556,11 +609,7 @@ def test_h12_mid_batch_savepoint_rollback_and_resume(env, monkeypatch):
         assert "simulated mid-batch failure" not in str(audit)
 
     # Resume after transient failure imports cleanly with zero partial corruption
-    r_ok = c.post(
-        "/api/v1/probe-governance/migration/run",
-        headers=h(0),
-        json={"dry_run": False, "batch_size": 10},
-    )
+    r_ok = _import_previewed_batch(c, h(0), 10)
     assert r_ok.status_code == 200
     assert r_ok.json()["failed_batches"] == []
     assert r_ok.json()["imported"] == 3
@@ -613,7 +662,12 @@ def test_review_fixes_conflicted_parent_fact_and_overview_accuracy(env, monkeypa
     imp = c.post(
         "/api/v1/probe-governance/migration/run",
         headers=h(0),
-        json={"dry_run": False, "op_slug": op1, "batch_size": 20},
+        json={
+            "dry_run": False,
+            "op_slug": op1,
+            "batch_size": 20,
+            "expected_digest": dry["preview_digest"],
+        },
     ).json()
     assert imp["failed_batches"] == []
     assert imp["imported"] == 3

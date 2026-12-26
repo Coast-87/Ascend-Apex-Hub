@@ -18,7 +18,7 @@
 |---|---|---|
 | M1 盘点 | `GET /api/v1/probe-governance/migration/inventory` | 统计原件、在途、作废、孤立/跨题引用、模板差异及身份就绪度，生成 `inventory_digest` |
 | M2 预演 | `POST /api/v1/probe-governance/migration/run` (`dry_run=true`) | 零业务写入、零预约、零外发；返回待导、重复、冲突、缺身份隔离与 `preview_digest` |
-| M3 导入 | `POST /api/v1/probe-governance/migration/run` (`dry_run=false`) | 校验 `expected_digest`（源变返回 409），按批 savepoint 提交，保存 `legacy_id ↔ entry_id` 与水位；重放零新增，增量按水位续导 |
+| M3 导入 | `POST /api/v1/probe-governance/migration/run` (`dry_run=false`) | 每批用相同范围和批量先执行 M2，再将 `preview_digest` 作为 `expected_digest` 提交。缺失或格式错误返回 422，摘要过期返回 409，拒绝时不写入。按批 savepoint 提交，保存 `legacy_id ↔ entry_id` 与水位，重放零新增 |
 | M4 复核 | `GET /api/v1/probe-governance/migration/verify` | 核对映射完整性、旧 `verified` 保持 `pending`、作废未注入、重复回执未双计、单属性覆盖过宣保留原文且整体未知 |
 | M5 影子对比 | `POST /api/v1/probe-governance/observe/compare` | 对比 legacy 与 V2 决策差异，不新增尝试、不扣减预算、不触发外发 |
 
