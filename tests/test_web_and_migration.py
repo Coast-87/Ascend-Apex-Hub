@@ -540,7 +540,20 @@ def test_h12_mid_batch_savepoint_rollback_and_resume(env, monkeypatch):
     )
     assert r_fail.status_code == 200
     assert r_fail.json()["imported"] == 0
-    assert len(r_fail.json()["failed_batches"]) == 1
+    failures = r_fail.json()["failed_batches"]
+    assert len(failures) == 1
+    assert failures[0]["error"] == "MIGRATION_BATCH_FAILED"
+    assert "simulated mid-batch failure" not in r_fail.text
+    with Session(engine) as db:
+        audit = db.scalars(
+            select(ProbeEvent.payload).where(
+                ProbeEvent.space_id == space,
+                ProbeEvent.kind == "migration_batch",
+                ProbeEvent.payload["batch_id"].as_string() == r_fail.json()["batch_id"],
+            )
+        ).one()
+        assert audit["failed_batches"] == failures
+        assert "simulated mid-batch failure" not in str(audit)
 
     # Resume after transient failure imports cleanly with zero partial corruption
     r_ok = c.post(

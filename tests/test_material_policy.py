@@ -29,8 +29,9 @@ from app.platform.models import (
 from app.platform.snapshots import SnapshotStore, make_tarball_from_files
 from clients import apex_edge
 
-SECRET = "private-fixture-marker"
-PATCH = "--- a/demo.h\n+++ b/demo.h\n@@ -1 +1 @@\n-base\n+" + SECRET + "\n"
+# Synthetic diff content used to detect accidental disclosure in responses and logs.
+PATCH_MARKER = "private-fixture-marker"
+PATCH = "--- a/demo.h\n+++ b/demo.h\n@@ -1 +1 @@\n-base\n+" + PATCH_MARKER + "\n"
 PUBLIC = "/api/v1/material/public-summary"
 FUTURE = "2099-01-01T00:00:00Z"
 PAST = "2001-01-01T00:00:00Z"
@@ -109,14 +110,16 @@ def test_information_minimal_http_mcp_and_owner_isolation(scenario, caplog):
     ]:
         r = s.c.request(method, path, headers=s.h(1))
         assert r.status_code == 403, (path, r.text)
-        assert SECRET not in r.text and "archive_path" not in r.text
+        assert PATCH_MARKER not in r.text and "archive_path" not in r.text
     assert s.c.get(s.url, headers=s.h(2)).status_code == 404
     assert "READ_ONLY_MATERIAL_SCOPE" in caplog.text
-    assert SECRET not in caplog.text and s.h(1)["Authorization"] not in caplog.text
-    s.rules["summary"]["attachment"] = SECRET
+    assert (
+        PATCH_MARKER not in caplog.text and s.h(1)["Authorization"] not in caplog.text
+    )
+    s.rules["summary"]["attachment"] = PATCH_MARKER
     s.save()
     r = s.c.get(PUBLIC, headers=s.h(1))
-    assert r.status_code == 403 and SECRET not in r.text
+    assert r.status_code == 403 and PATCH_MARKER not in r.text
     s.path.write_text('{"x":1,"x":2}')
     assert s.c.get(s.url, headers=s.h()).status_code == 403
 
@@ -127,7 +130,7 @@ def test_bound_main_review_revocation_and_parent_digest(scenario, monkeypatch):
     assert preview.status_code == 200, preview.text
     material = preview.json()
     assert material["classification"] == "A" and material["dependencies"] == 1
-    assert SECRET not in preview.text and not material["external_allowed"]
+    assert PATCH_MARKER not in preview.text and not material["external_allowed"]
     admin = s.rules["subjects"][s.admin]
     admin["role"] = "main_review"
     s.save()
@@ -184,7 +187,7 @@ def test_bound_main_review_revocation_and_parent_digest(scenario, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(platform_routes, "_snapshot_response", revoke)
         denied = s.c.get(s.url, headers=s.h())
-        assert denied.status_code == 403 and SECRET not in denied.text
+        assert denied.status_code == 403 and PATCH_MARKER not in denied.text
     admin["reviews"] = [grant]
     s.save()
     with Session(s.engine) as db, db.begin():
@@ -224,7 +227,7 @@ def test_old_queue_and_retry_never_assemble_material(
     for _ in range(2):
         resp = s.c.post(f"/api/v1/judge/submitters/{sid}/poll", headers=s.h())
         assert resp.status_code == 200 and resp.json()["job"] is None
-        assert "download" not in resp.text and SECRET not in resp.text
+        assert "download" not in resp.text and PATCH_MARKER not in resp.text
     with Session(s.engine) as db:
         assert db.get(JudgeSubmission, rid).queue_status == "queued"
         assert db.get(ProbeAttempt, rid) is None
@@ -263,7 +266,7 @@ def test_reanchor_pair_and_rollback_are_held(scenario, caplog):
             )
         for materials in (
             dict(diff_patch=PATCH),
-            dict(file_overrides={"demo.h": SECRET}),
+            dict(file_overrides={"demo.h": PATCH_MARKER}),
         ):
             with pytest.raises(ApiError, match="外发"):
                 workflow.submit_probe_only(
@@ -287,7 +290,7 @@ def test_reanchor_pair_and_rollback_are_held(scenario, caplog):
     assert all(
         k in caplog.text for k in ("base_reanchor", "probe_pair", "manual_rollback")
     )
-    assert SECRET not in caplog.text
+    assert PATCH_MARKER not in caplog.text
     assert (
         policy.classify(protected=["parent"], unresolved=["log"], approved_summary=True)
         == "A"
@@ -339,17 +342,17 @@ def test_clients_and_model_stop_before_io(tmp_path, caplog):
         with pytest.raises(apex_edge.EdgeError, match="EXTERNAL_GATE_DISABLED"):
             apex_edge._execute_judge_job(
                 None,
-                dict(download_path=SECRET, id="fake"),
+                dict(download_path=PATCH_MARKER, id="fake"),
                 kind=kind,
                 session_path=tmp_path,
-                submit_cmd=SECRET,
+                submit_cmd=PATCH_MARKER,
             )
     with pytest.raises(apex_edge.EdgeError, match="EXTERNAL_GATE_DISABLED"):
         apex_edge._builtin_cannjudge_submit(
             code_dir=tmp_path, session_path=tmp_path, problem_id="demo"
         )
     args = dict(endpoints=[], headers={}, timeout_s=1)
-    body = {"messages": [dict(role="user", content=SECRET)]}
+    body = {"messages": [dict(role="user", content=PATCH_MARKER)]}
     assert (
         commander._call_chat_completions(**args, req_body=body)[-1]
         == "EXTERNAL_GATE_DISABLED"
@@ -364,7 +367,7 @@ def test_clients_and_model_stop_before_io(tmp_path, caplog):
         asyncio.run(council_worker._request(**args, req_body=body))[-1]
         == "EXTERNAL_GATE_DISABLED"
     )
-    assert SECRET not in caplog.text
+    assert PATCH_MARKER not in caplog.text
 
 
 def test_revoked_token_before_response_sends_no_snapshot(scenario, monkeypatch):
@@ -384,7 +387,7 @@ def test_revoked_token_before_response_sends_no_snapshot(scenario, monkeypatch):
 
     monkeypatch.setattr(platform_routes, "_snapshot_response", revoke)
     denied = s.c.get(s.url, headers=s.h())
-    assert denied.status_code == 403 and SECRET not in denied.text
+    assert denied.status_code == 403 and PATCH_MARKER not in denied.text
     assert s.c.get(PUBLIC, headers=s.h(1)).status_code == 200
 
 

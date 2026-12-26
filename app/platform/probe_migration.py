@@ -783,12 +783,14 @@ def migrate_legacy(
                         )
                     watermarks[g["op_slug"]] = list(g["watermark"])
                 session.flush()
-        except Exception as exc:
+        except Exception:
+            # Shared by the API response and the audit log. Driver errors can
+            # contain SQL parameters or the original private record.
             failed_items.append(
                 {
                     "op_slug": scope.op_slug,
                     "count": len(group),
-                    "error": str(exc)[:300],
+                    "error": "MIGRATION_BATCH_FAILED",
                 }
             )
 
