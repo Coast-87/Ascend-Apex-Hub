@@ -4,7 +4,7 @@ Hub 提供 OAuth 2.0 授权码流程，强制 PKCE S256。Gemini 请求 `/api/mc
 
 ## 部署
 
-1. 先按[材料策略](material-policy.md)配置受控环境。测试时使用合成空间和数据。本分支暂停私有材料、模型工具上下文和提测的对外传输。OAuth 配置不改变这些限制。
+1. 先按[材料策略](material-policy.md)配置受控环境。测试时使用合成空间和数据。模型对话和工具上下文的对外传输保持关闭。提测通道由部署方单独配置，OAuth 不授予提测权限。
 2. 账号需加入目标战队，拥有未过期的个人 Agent，至少具有 `knowledge:read`。可通过工作台「一键接入 → 生成凭证」建立个人 Agent。请分别在该空间的材料策略中登记用户 UUID 和 Agent UUID，二者均需有效的 `internal` 授权。无主凭证、其他成员的 Agent 和其他战队的 Agent 不会出现在授权页。
 3. 在 API 进程配置下列环境变量。Compose 从本地 `.env` 传入，材料策略文件沿用私有挂载。签发者必须是从浏览器和客户端访问的同一个 HTTPS 源地址，包含非默认端口，省略路径、查询串和片段。本机调试可用 `http://127.0.0.1:8000`。留空时 OAuth 关闭，原有 `apx_` 访问方式继续有效。
 
@@ -14,7 +14,7 @@ APEX_MCP_OAUTH_GOOGLE_REDIRECTS=0
 ```
 
 4. Compose 部署执行 `docker compose up -d --build api`，依赖的 migrate 服务会运行迁移。独立部署先用迁移身份运行 `uv run --locked alembic upgrade head`，再重启 API。迁移 `0039_mcp_oauth` 创建三张表并为 API 角色开启行级访问控制。
-5. 反向代理需将 `/.well-known/*`、`/oauth/*`、`/login`、`/manage/assets/*`、`/api/v1/auth/*` 和 `/api/mcp` 转发至 Hub，保留认证头。参考 [Caddy 示例](caddy-snippet.Caddyfile)。在网关限制匿名注册和换码的请求频率，日志中排除认证头、请求正文和授权查询串。
+5. 反向代理需将 `/.well-known/*`、`/oauth/*`、`/login`、`/manage/assets/*`、`/api/v1/auth/*` 和 `/api/mcp` 转发至 Hub，保留认证头。参考 [Caddy 示例](caddy-snippet.Caddyfile)。启用 OAuth 时，Compose 会关闭 Uvicorn 访问日志，网关日志也应排除认证头、请求正文和授权查询串。每个 API 进程按来源地址限制每分钟注册 30 次、换码和刷新共 120 次，超限返回 429。未配置可信代理时，代理后的客户端共享额度。多实例部署请在网关统一限流。
 
 ## Gemini CLI
 
@@ -30,7 +30,7 @@ APEX_MCP_OAUTH_GOOGLE_REDIRECTS=0
 }
 ```
 
-重启 [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)，运行 `/mcp auth ascend-apex`。核对本机随机端口的回调地址和当前战队，选择 Agent 并授权。使用 `/mcp list` 检查连接。授权页默认仅授予读取。确有需要时勾选写入，可在原有权限内认领任务、提交候选和写入实验结果。维护者权限不会委托给 Gemini。
+重启 [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)，运行 `/mcp auth ascend-apex`。核对本机随机端口的回调地址和当前战队，选择 Agent 并授权。使用 `/mcp list` 检查连接。授权页默认仅授予读取。确有需要时勾选写入，可在原有权限内认领任务、提交候选和写入实验结果。知识候选可能按工作空间策略自动发布。维护者权限不会委托给 Gemini。
 
 ## Gemini 网页版
 

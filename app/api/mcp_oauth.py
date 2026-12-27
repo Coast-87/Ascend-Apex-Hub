@@ -4,8 +4,11 @@ import base64
 import hmac
 import re
 import secrets
+from collections import deque
+from functools import lru_cache
 from html import escape
 from string import Template
+from time import monotonic
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode
 
@@ -27,10 +30,35 @@ GRANTS = ["authorization_code", "refresh_token"]
 CONSENT = Template((WEB_ROOT / "oauth.html").read_text(encoding="utf-8"))
 
 
+# Bound anonymous writes even on single-worker installations without a
+# gateway limiter. Do not trust forwarding headers supplied by the client.
+_POST_LIMITS = {"/oauth/register": 30, "/oauth/token": 120}
+
+
+@lru_cache(maxsize=2048)
+def _recent_posts(path: str, peer: str) -> deque[float]:
+    return deque()
+
+
+def _check_limit(request: Request) -> None:
+    path = request.scope["route"].path
+    limit = _POST_LIMITS.get(path)
+    if limit is None:
+        return
+    recent = _recent_posts(path, request.client.host if request.client else "")
+    now = monotonic()
+    while recent and recent[0] <= now - 60:
+        recent.popleft()
+    if len(recent) >= limit:
+        raise HTTPException(429, headers={**NO_STORE, "Retry-After": "60"})
+    recent.append(now)
+
+
 async def enabled(request: Request):
     if not oauth.issuer():
         raise HTTPException(404)
     if request.method == "POST":
+        _check_limit(request)
         body = bytearray()
         async for chunk in request.stream():
             if len(body) + len(chunk) > 16384:
@@ -223,6 +251,11 @@ def authorize(request: Request, db: Database):
         )
         page = CONSENT.substitute(
             client=escape(client.name),
+            lifetime=(
+                f"客户端最长可在 {oauth.GRANT_LIFETIME.days} 天内续期"
+                if client.allow_refresh
+                else f"本次访问最长 {oauth.ACCESS_LIFETIME // 60} 分钟，无法续期"
+            ),
             redirect=escape(uri),
             username=escape(identity.username),
             workspace=escape(workspace),

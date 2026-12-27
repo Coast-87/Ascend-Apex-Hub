@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, text, true, update
+from sqlalchemy import and_, case, func, or_, select, text, true, update
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
@@ -928,13 +928,15 @@ def get_op_overview(
     op_slug: str | None = None,
     *,
     include_score_history: bool = False,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Return workspace KPI summary, ROI-sorted operator cards, and recent activity feed."""
     cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
     all_configs = list(session.scalars(cfg_stmt))
-    if not all_configs:
-        all_configs = ensure_default_ops(session, space_id)
-    reap_expired_leases(session, space_id)
+    if not read_only:
+        if not all_configs:
+            all_configs = ensure_default_ops(session, space_id)
+        reap_expired_leases(session, space_id)
 
     now = _utcnow()
     # The team KPIs need the entire roster even on a single-operator request.
@@ -942,6 +944,8 @@ def get_op_overview(
     states_by_op = {s.op_slug: s for s in session.scalars(state_stmt)}
     bucket_stmt = select(OpBucket).where(OpBucket.space_id == space_id)
     lease_stmt = select(BucketLease).where(BucketLease.space_id == space_id)
+    if read_only:
+        lease_stmt = lease_stmt.where(BucketLease.expires_at > now)
     if op_slug is not None:
         bucket_stmt = bucket_stmt.where(OpBucket.op_slug == op_slug)
         lease_stmt = lease_stmt.where(BucketLease.op_slug == op_slug)
@@ -966,7 +970,8 @@ def get_op_overview(
     # First-visit auto-pull: when no op has ever synced with the live board yet,
     # automatically pull once so the war-room opens with real standings immediately.
     if (
-        op_slug is None
+        not read_only
+        and op_slug is None
         and last_change is None
         and states_by_op
         and all(st.last_board_sync_at is None for st in states_by_op.values())
@@ -1118,10 +1123,18 @@ def get_op_overview(
         .where(NpuNode.space_id == space_id)
         .subquery()
     )
+    # Match probe_budget.daily_used_on, including missing heartbeat timestamps.
+    day_start = now.astimezone(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    today_used = case(
+        (JudgeSubmitter.last_heartbeat < day_start, 0),
+        else_=JudgeSubmitter.daily_used,
+    )
     quota = (
         select(
             func.count().label("main_submitters"),
-            func.coalesce(func.sum(JudgeSubmitter.daily_used), 0).label("used"),
+            func.coalesce(func.sum(today_used), 0).label("used"),
             func.coalesce(func.sum(JudgeSubmitter.daily_limit), 50).label(
                 "daily_limit"
             ),

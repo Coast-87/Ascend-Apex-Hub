@@ -36,6 +36,27 @@ PROOF = (
 )
 
 
+def test_anonymous_registration_limit(monkeypatch):
+    from app.api import mcp_oauth as routes
+
+    monkeypatch.setenv("APEX_MCP_OAUTH_ISSUER", ORIGIN)
+    monkeypatch.setitem(routes._POST_LIMITS, "/oauth/register", 1)
+    now = 1.0
+    monkeypatch.setattr(routes, "monotonic", lambda: now)
+    client = TestClient(app, client=("registration-limit.invalid", 80))
+
+    # Reject oversized bodies before opening a database connection.
+    def register_oversize():
+        return client.post("/oauth/register", content=b"x" * 16385)
+
+    assert register_oversize().status_code == 413
+    blocked = register_oversize()
+    assert blocked.status_code == 429 and blocked.headers["Retry-After"] == "60"
+    assert client.post("/oauth/token", content=b"x" * 16385).status_code == 413
+    now += 60
+    assert register_oversize().status_code == 413
+
+
 def test_discovery(monkeypatch):
     monkeypatch.delenv("APEX_MCP_OAUTH_ISSUER", raising=False)
     c = TestClient(app)
@@ -206,12 +227,34 @@ def rpc(c, bearer, method="tools/list", **params):
     )
 
 
-def test_consent_and_mcp(flow):
+def test_code_only_consent(flow):
+    client = flow.c.post(
+        "/oauth/register",
+        json={
+            "redirect_uris": [CALLBACK],
+            "grant_types": ["authorization_code"],
+            "token_endpoint_auth_method": "none",
+        },
+    ).json()
+    page = flow.c.get(
+        "/oauth/authorize", params={**flow.params, "client_id": client["client_id"]}
+    )
+    assert "60 分钟，无法续期" in page.text and "30 天" not in page.text
+
+
+def test_consent_and_mcp(flow, monkeypatch):
+    def unexpected_maintenance(*args, **kwargs):
+        pytest.fail("Read-only OAuth overview performed workflow maintenance")
+
+    for name in ("ensure_default_ops", "reap_expired_leases", "sync_board_for_space"):
+        monkeypatch.setattr(f"app.platform.workflow.{name}", unexpected_maintenance)
+
     f = flow
     c = f.c
     page = c.get("/oauth/authorize", params=f.params)
     assert "test &lt;Agent&gt;" in page.text and str(f.aid) in page.text
     assert str(f.other) not in page.text and f.raw not in page.text
+    assert "30 天内续期" in page.text and "自动发布" in page.text
     assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
     consent(f, decision="deny")
     for headers, agent in [

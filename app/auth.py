@@ -157,7 +157,7 @@ def resolve_session_cookie(
     ).scalar_one()
     if not data:
         return None
-    return SessionIdentity(
+    identity = SessionIdentity(
         session_id=UUID(str(data["session_id"])),
         user_id=UUID(str(data["user_id"])),
         username=str(data["username"]),
@@ -173,6 +173,14 @@ def resolve_session_cookie(
         workspaces=tuple(data.get("workspaces") or []),
         raw_token_hash=digest,
     )
+    # Cookies are shared across tabs, including for non-material actions
+    # such as creating an invitation or issuing a personal token.
+    expected = request.headers.get("X-Apex-Workspace")
+    if expected and expected != (
+        f"{identity.user_id}/{identity.active_space_id}/{identity.active_team_id}"
+    ):
+        raise ApiError(403, "SESSION_CHANGED", "登录身份或战队已变化，请重新加载页面")
+    return identity
 
 
 def require_session_user(
@@ -209,18 +217,6 @@ def get_principal(
         request.scope["state"],
     )
     if private:
-        # The cookie is shared by tabs. A previous tab must not mix workspace
-        # data after another tab changes the active user or team.
-        expected = request.headers.get("X-Apex-Workspace")
-        if (
-            principal.auth_method == "session"
-            and expected
-            and expected
-            != f"{principal.user_id}/{principal.space_id}/{principal.team_id}"
-        ):
-            raise ApiError(
-                403, "SESSION_CHANGED", "登录身份或战队已变化，请重新加载页面"
-            )
         raw = (
             credentials.credentials
             if credentials

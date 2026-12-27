@@ -548,6 +548,8 @@ def wf_get_op_overview(
             session,
             principal.space_id,
             op_slug=op_slug,
+            read_only=principal.auth_method == "oauth"
+            and mcp_oauth.WRITE not in principal.scopes,
         )
         ops = list(result.get("ops") or [])
         recommended = next(

@@ -11,7 +11,13 @@ from test_platform_refactor import platform_hub as platform_hub
 from app.admin import issue_token
 from app.auth import hash_password
 from app.models import UserMembership
-from app.platform.models import ActivityEvent, CommandCenterTask, NpuNode, User
+from app.platform.models import (
+    ActivityEvent,
+    CommandCenterTask,
+    JudgeSubmitter,
+    NpuNode,
+    User,
+)
 
 
 def test_an_old_tab_cannot_load_the_new_workspace_with_the_old_header(platform_hub):
@@ -48,6 +54,36 @@ def test_an_old_tab_cannot_load_the_new_workspace_with_the_old_header(platform_h
         stale = client.get(path, headers=headers)
         assert stale.status_code == 403 and stale.json()["code"] == "SESSION_CHANGED"
         assert client.get(path).is_success
+    headers["X-Apex-Requested-With"] = "web"
+    for method, path, body in (
+        ("POST", "/api/v1/onboarding/quick-token", {"label": "test", "days": 7}),
+        ("PATCH", "/api/v1/auth/profile", {"display_name": "Changed"}),
+    ):
+        stale = client.request(method, path, headers=headers, json=body)
+        assert stale.status_code == 403 and stale.json()["code"] == "SESSION_CHANGED"
+
+
+def test_overview_discards_previous_utc_day_usage(platform_hub, monkeypatch):
+    client, engine, [(space, _, headers, _), _] = platform_hub
+    now = datetime.now(UTC)
+    monkeypatch.setattr("app.platform.workflow._utcnow", lambda: now)
+    with Session(engine) as db, db.begin():
+        for label, used, stamp in (
+            ("yesterday", 9, now - timedelta(days=1)),
+            ("today", 3, now),
+            ("missing", 2, None),
+        ):
+            db.add(
+                JudgeSubmitter(
+                    space_id=space,
+                    kind="main",
+                    label=label,
+                    daily_used=used,
+                    last_heartbeat=stamp,
+                )
+            )
+    response = client.get("/api/v1/workflow/overview", headers=headers)
+    assert response.json()["kpi"]["main_daily_used"] == 5
 
 
 def test_dashboard_filters_before_limiting_and_respects_role(platform_hub, monkeypatch):
