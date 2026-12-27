@@ -9,7 +9,7 @@ import {
   fmtRole,
   showToast,
   state,
-} from './api.js?v=10';
+} from './api.js?v=13';
 
 import { judgeSnippet, judgeStatus } from '../judge-onboarding.js?v=2';
 
@@ -25,7 +25,12 @@ function refreshTab() {
 
 let onboardTab = 'mcp';
 let onboardToken = '';
+let issuing = false;
 let diffOpSlug = '';
+
+function shellArg(value) {
+  return "'" + String(value).replaceAll("'", "'\\''") + "'";
+}
 
 function originUrl() {
   return window.location.origin;
@@ -33,11 +38,18 @@ function originUrl() {
 
 function renderOnboardSnippet() {
   const tok = onboardToken || '<YOUR_TOKEN>';
+  const shellToken = onboardToken || '"${APEX_HUB_TOKEN:?请先设置个人接入凭证}"';
   const hub = originUrl();
+  const oauth = state.me?.mcp_oauth;
+  const gemini = onboardTab === 'gemini' && Boolean(oauth?.resource);
+  byId('ob-gemini').hidden = !oauth?.resource;
+  byId('ob-token').hidden = gemini;
+  byId('ob-gemini-opts').hidden = !gemini;
+  byId('btn-copy-onboard').textContent = gemini ? '复制配置' : '复制命令';
   byId('ob-npu-opts').hidden = onboardTab !== 'npu';
   byId('ob-sub-opts').hidden = onboardTab !== 'submitter';
 
-  byId('btn-issue-token').disabled = onboardTab === 'submitter';
+  byId('btn-issue-token').disabled = issuing || onboardTab === 'submitter' || gemini;
   byId('onboard-token-val').textContent = onboardTab === 'submitter'
     ? (byId('ob-sub-kind').value === 'main'
       ? '主号仅限独立提测令牌'
@@ -45,7 +57,17 @@ function renderOnboardSnippet() {
     : onboardToken ? onboardToken.slice(0, 18) + '...' : '点击右侧生成个人接入凭证';
   byId('btn-copy-onboard').disabled = false;
   let code = '';
-  if (onboardTab === 'mcp') {
+  if (gemini) {
+    const client = byId('ob-gemini-client');
+    client.hidden = !oauth.google_redirects;
+    const web = oauth.google_redirects && client.value === 'web';
+    byId('ob-gemini-help').textContent = web
+      ? '将地址粘贴到 Gemini 的自定义应用，在 Hub 登录并选择已授权的 Agent。'
+      : '合并到 ~/.gemini/settings.json，重启 Gemini CLI，执行 /mcp auth ascend-apex，在浏览器中选择已授权的 Agent。';
+    code = web ? oauth.resource : JSON.stringify(
+      { mcpServers: { 'ascend-apex': { httpUrl: oauth.resource } } }, null, 2,
+    );
+  } else if (onboardTab === 'mcp') {
     code = JSON.stringify(
       {
         mcpServers: {
@@ -60,11 +82,11 @@ function renderOnboardSnippet() {
     );
   } else if (onboardTab === 'coder') {
     code = [
-      `mkdir -p ~/.apex-edge && curl -fsSL ${hub}/api/v1/edge/apex_edge.py -o ~/.apex-edge/apex_edge.py`,
-      `python3 ~/.apex-edge/apex_edge.py run --role coder \\`,
+      '# 在项目根目录执行，APEX_CODER_ADAPTER 需指向支持 JSON 输入输出的本地适配器。',
+      `python3 -m clients.apex_edge run --role coder \\`,
       `  --hub-url ${hub} \\`,
-      `  --token ${tok} \\`,
-      `  --agent-cmd "codex exec --full-auto" --max-rounds 20`,
+      `  --token ${shellToken} \\`,
+      '  --agent-cmd "${APEX_CODER_ADAPTER:?请先设置适配器绝对路径}" --max-rounds 20',
     ].join('\n');
   } else if (onboardTab === 'npu') {
     const vis = byId('ob-npu-vis').value || 'team_shared';
@@ -73,8 +95,8 @@ function renderOnboardSnippet() {
     code = [
       `mkdir -p ~/.apex-edge && curl -fsSL ${hub}/api/v1/edge/apex_edge.py -o ~/.apex-edge/apex_edge.py`,
       `python3 ~/.apex-edge/apex_edge.py run --role npu \\`,
-      `  --hub-url ${hub} --token ${tok} \\`,
-      `  --device-id ${dev} --name ${name} --visibility ${vis}`,
+      `  --hub-url ${hub} --token ${shellToken} \\`,
+      `  --device-id ${dev} --name ${shellArg(name)} --visibility ${vis}`,
     ].join('\n');
   } else {
     const kind = byId('ob-sub-kind').value || 'probe';
@@ -102,8 +124,9 @@ export async function openDiffModal(run) {
     try {
       const fetched = await apiFetch(`/api/v1/workflow/runs/${encodeURIComponent(detail.id)}`);
       if (fetched) detail = { ...detail, ...fetched };
-    } catch {
-      // keep summary fields if detail fetch fails
+    } catch (err) {
+      showToast(`无法读取改动详情：${err.message}`);
+      return;
     }
   }
   diffOpSlug = detail.op_slug || '';
@@ -162,6 +185,7 @@ export function openNewTaskModal(prefill = {}) {
 export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
   // Onboarding
   byId('btn-open-onboard').addEventListener('click', () => openOnboardModal('mcp'));
+  byId('home-onboard').addEventListener('click', () => openOnboardModal('mcp'));
   byId('btn-close-onboard').addEventListener('click', () => (byId('modal-onboard').hidden = true));
   byId('btn-done-onboard').addEventListener('click', () => (byId('modal-onboard').hidden = true));
   byId('modal-onboard').addEventListener('click', (e) => {
@@ -177,28 +201,33 @@ export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
     });
   });
   byId('ob-sub-kind').addEventListener('change', () => { byId('ob-sub-mode').value = 'check'; });
-  ['ob-npu-vis', 'ob-npu-dev', 'ob-npu-name', 'ob-sub-kind', 'ob-sub-path', 'ob-sub-mode'].forEach((id) => {
+  ['ob-gemini-client', 'ob-npu-vis', 'ob-npu-dev', 'ob-npu-name', 'ob-sub-kind', 'ob-sub-path', 'ob-sub-mode'].forEach((id) => {
     byId(id).addEventListener('input', renderOnboardSnippet);
     byId(id).addEventListener('change', renderOnboardSnippet);
   });
-  byId('btn-issue-token').addEventListener('click', async () => {
+  byId('btn-issue-token').addEventListener('click', async (event) => {
+    if (issuing || onboardTab === 'submitter' || onboardTab === 'gemini') return;
+    issuing = true;
+    event.currentTarget.disabled = true;
     try {
       const res = await apiFetch('/api/v1/onboarding/quick-token', {
         method: 'POST',
         body: JSON.stringify({ label: `web-${onboardTab}`, days: 7 }),
       });
-      onboardToken = res.token || '';
-      byId('onboard-token-val').textContent = onboardToken
-        ? `${onboardToken.slice(0, 18)}...`
-        : '已生成';
+      if (!res?.token) throw new Error('未收到接入凭证');
+      onboardToken = res.token;
+      byId('onboard-token-val').textContent = `${onboardToken.slice(0, 18)}...`;
       renderOnboardSnippet();
       await copyText(onboardToken, '已生成并复制个人接入凭证');
     } catch (err) {
       showToast(err.message);
+    } finally {
+      issuing = false;
+      renderOnboardSnippet();
     }
   });
   byId('btn-copy-onboard').addEventListener('click', () => {
-    if (!byId('btn-copy-onboard').disabled) copyText(byId('onboard-code').textContent, '已复制接入命令');
+    if (!byId('btn-copy-onboard').disabled) copyText(byId('onboard-code').textContent, '已复制接入配置');
   });
 
   // Diff modal
@@ -214,7 +243,6 @@ export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
 
   // Profile modal
   byId('btn-open-profile').addEventListener('click', openProfileModal);
-  byId('btn-mobile-profile').addEventListener('click', openProfileModal);
   byId('btn-close-profile').addEventListener('click', () => (byId('modal-profile').hidden = true));
   byId('modal-profile').addEventListener('click', (e) => {
     if (e.target === byId('modal-profile')) byId('modal-profile').hidden = true;
@@ -224,6 +252,10 @@ export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
     const displayName = byId('profile-display-name').value.trim();
     const curPwd = byId('profile-cur-pwd').value;
     const newPwd = byId('profile-new-pwd').value;
+    if (newPwd && !curPwd) {
+      showToast('修改密码请先输入当前密码');
+      return;
+    }
     try {
       if (displayName) {
         await apiFetch('/api/v1/auth/profile', {
@@ -232,10 +264,6 @@ export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
         });
       }
       if (newPwd) {
-        if (!curPwd) {
-          showToast('修改密码请先输入当前密码');
-          return;
-        }
         await apiFetch('/api/v1/auth/change-password', {
           method: 'POST',
           body: JSON.stringify({ current_password: curPwd, new_password: newPwd }),

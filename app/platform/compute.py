@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,6 +29,7 @@ VALID_NODE_MODES = frozenset({"local", "ssh", "auto", "runner"})
 VALID_NODE_VISIBILITY = frozenset({"team_shared", "personal_only"})
 VALID_NODE_STATUS = frozenset({"online", "busy", "offline"})
 VALID_REPORT_STATUS = frozenset({"passed", "failed", "canceled"})
+NODE_HEARTBEAT_TIMEOUT_SECONDS = 90
 
 MAX_MAIN_BUCKET_REGRESSION_PCT = 1.5
 MAX_HIGH_WEIGHT_BUCKET_REGRESSION_PCT = 3.0
@@ -684,7 +686,7 @@ def heartbeat_npu_node(
 def reap_offline_nodes(
     session: Session,
     space_id: UUID | None = None,
-    timeout_seconds: int = 90,
+    timeout_seconds: int = NODE_HEARTBEAT_TIMEOUT_SECONDS,
 ) -> int:
     """Mark stale NPU nodes offline and requeue their running EvalJobs."""
     cutoff = _utcnow() - timedelta(seconds=max(1, int(timeout_seconds)))
@@ -805,7 +807,11 @@ def list_npu_nodes(
 
 
 def list_queued_eval_jobs(
-    session: Session, space_id: UUID, *, limit: int = 50
+    session: Session,
+    space_id: UUID,
+    *,
+    limit: int = 50,
+    can_cancel: Callable[[ExperimentRun | None], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """List currently queued NPU evaluation jobs waiting in the compute pool."""
     now = _utcnow()
@@ -843,6 +849,7 @@ def list_queued_eval_jobs(
         )
         items.append(
             {
+                "can_cancel": can_cancel(r) if can_cancel else False,
                 "job_id": str(j.id),
                 "run_id": str(j.run_id) if j.run_id else None,
                 "job_kind": j.job_kind,

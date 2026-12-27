@@ -165,8 +165,8 @@ test('H11: resetWorkspaceState increments workspaceEpoch and clears stale caches
 
 test('D06 & H11 static checks: cache-busting coordinated, legacy commander copy retired, no scoring formulas in JS', () => {
   const html = fs.readFileSync(path.join(ROOT, 'app/web/index.html'), 'utf8');
-  assert.match(html, /apex-v3\.css\?v=10/);
-  assert.match(html, /v3\/main\.js\?v=12/);
+  assert.match(html, /apex-v3\.css\?v=13/);
+  assert.match(html, /v3\/main\.js\?v=14/);
 
   const legacyCmd = fs.readFileSync(path.join(ROOT, 'app/web/assets/commander.js'), 'utf8');
   assert.equal(legacyCmd.includes('X-Ray 不设门禁'), false);
@@ -181,7 +181,7 @@ test('D06 & H11 static checks: cache-busting coordinated, legacy commander copy 
     if (!name.endsWith('.js') || name === 'api.js') continue;
     const text = fs.readFileSync(path.join(v3Dir, name), 'utf8');
     if (text.includes('./api.js')) {
-      assert.match(text, /\.\/api\.js\?v=10/, `${name} must use coordinated api.js?v=10 import`);
+      assert.match(text, /\.\/api\.js\?v=13/, `${name} must use coordinated api.js?v=13 import`);
     }
   }
 });

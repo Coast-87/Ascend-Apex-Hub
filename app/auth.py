@@ -159,7 +159,7 @@ def resolve_session_cookie(
     ).scalar_one()
     if not data:
         return None
-    return SessionIdentity(
+    identity = SessionIdentity(
         session_id=UUID(str(data["session_id"])),
         user_id=UUID(str(data["user_id"])),
         username=str(data["username"]),
@@ -175,6 +175,14 @@ def resolve_session_cookie(
         workspaces=tuple(data.get("workspaces") or []),
         raw_token_hash=digest,
     )
+    # Cookies are shared across tabs, including for non-material actions
+    # such as creating an invitation or issuing a personal token.
+    expected = request.headers.get("X-Apex-Workspace")
+    if expected and expected != (
+        f"{identity.user_id}/{identity.active_space_id}/{identity.active_team_id}"
+    ):
+        raise ApiError(403, "SESSION_CHANGED", "登录身份或战队已变化，请重新加载页面")
+    return identity
 
 
 def require_session_user(
@@ -214,6 +222,7 @@ def get_principal(
         "app.api.command_center_routes",
         "app.api.commander_routes",
         "app.api.council_routes",
+        "app.api.dashboard_routes",
         "app.api.platform_routes",
     }
     guard = response_guard(
@@ -245,7 +254,11 @@ def credential_guard(engine, principal, digest, check_policy):
             return False
         try:
             with Session(engine) as db:
-                if principal.auth_method in {"token", "probe_session"}:
+                if principal.auth_method == "oauth":
+                    from app.mcp_oauth import resolve_access
+
+                    valid = resolve_access(db, digest) == principal
+                elif principal.auth_method in {"token", "probe_session"}:
                     db.execute(
                         text("SELECT set_config('apex.token_hash',:digest,true)"),
                         {"digest": digest},

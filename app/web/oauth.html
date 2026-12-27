@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>授权 MCP 访问 · Ascend Apex</title>
+  <link rel="icon" href="/manage/assets/favicon-32.png?v=3">
+  <script src="/manage/assets/summit-theme.js?v=1"></script>
+  <link rel="stylesheet" href="/manage/assets/summit-auth.css?v=1">
+  <link rel="stylesheet" href="/manage/assets/oauth.css">
+  <script type="module" src="/manage/assets/oauth.js"></script>
+</head>
+<body>
+  <header class="auth-topbar">
+    <div class="bar-inner">
+      <div class="brand">
+        <img src="/manage/assets/ascend-a-summit.svg" alt="" width="34" height="34">
+        Ascend Apex
+      </div>
+      <span>$username · $workspace</span>
+    </div>
+  </header>
+  <main class="auth-stage">
+    <section class="auth-card" aria-labelledby="title">
+      <h1 id="title">授权 MCP 访问</h1>
+      <p>客户端自报名称为 <strong><bdi>$client</bdi></strong>。请确认这是你发起的连接，并核对回调地址。</p>
+      <code>$redirect</code>
+      <div class="alert-banner" role="alert" id="error" hidden></div>
+      <div class="alert-banner" $unavailable>
+        当前战队没有可用的 Agent。请确认账号和本人名下的 Agent 均已获得内部材料授权，且 Agent 具备读取权限。
+      </div>
+      <form class="auth-form">
+        <div $available>
+          <label class="form-label" for="agent">使用战队中的 Agent</label>
+          <select class="form-input" id="agent" name="agent_id">$options</select>
+          <p>允许读取团队知识、工单和实验记录。${lifetime}，Agent 到期或被撤销后访问即失效。</p>
+          <label id="write" hidden>
+            <input type="checkbox" name="write" value="yes">
+            同时允许认领任务、提交候选和写入实验结果。知识候选可能按工作空间策略自动发布。
+          </label>
+        </div>
+        <div class="actions">
+          <button type="submit" value="deny">拒绝</button>
+          <button type="submit" value="allow" class="btn-primary" $available>允许访问</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <footer class="platform-info">仅授权当前战队的 MCP 工具与资源</footer>
+</body>
+</html>

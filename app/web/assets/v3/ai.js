@@ -11,25 +11,71 @@ import {
   fmtRelativeAge,
   showToast,
   state,
+  svgEl,
   tagEl,
   taskStatusMeta,
-} from './api.js?v=10';
+  updateTaskBadge,
+} from './api.js?v=13';
 import { renderMarkdown } from '../markdown.js';
-import { openNewTaskModal } from './modals.js?v=12';
+import { openNewTaskModal } from './modals.js?v=14';
 import {
   classifyReserveResponse,
   renderProtocolOverviewRail,
   renderReserveOutcomeBanner,
   verifyCompleteResponse,
-} from './probe-tasks.js?v=11';
-import { runHandoffImport } from './research.js?v=10';
+} from './probe-tasks.js?v=13';
+import { runHandoffImport } from './research.js?v=13';
 
 let aiPollTimer = null;
 let aiLoadSeq = 0;
+let railSeq = 0;
+let sending = false;
+
+// No draft or verification choice is stored in the browser across sessions.
+const drafts = new Map();
+function draftKey() {
+  return JSON.stringify([state.workspaceEpoch, state.aiOpSlug, state.aiMode,
+    state.aiMode === 'private' ? state.councilThreadId : null]);
+}
+
+function changeConversation(change) {
+  const input = byId('ai-input');
+  if (input.value) drafts.set(draftKey(), input.value);
+  else drafts.delete(draftKey());
+  change();
+  input.value = drafts.get(draftKey()) || '';
+  byId('ai-request-command').checked = false;
+}
+
+const evidenceChoices = new Map();
+
+function syncSendButton() {
+  const privatePending = state.aiMode === 'private' && !state.councilData?.evidence;
+  byId('btn-ai-send').disabled = sending || privatePending || state.activeWorkspace?.role === 'reader';
+}
+
+function renderPersonalNote() {
+  const box = byId('rail-memory-list');
+  box.querySelector('.personal-note')?.remove();
+  if (state.aiMode !== 'private' || !state.councilData?.note) return;
+  const row = el('div', 'rail-list-item personal-note');
+  row.appendChild(el('b', '', state.councilData.note_current ? '个人约定' : '个人约定 · 证据已变更'));
+  row.appendChild(el('span', '', state.councilData.note));
+  box.prepend(row);
+}
+
+function modelError(message) {
+  return String(message).includes('EXTERNAL_GATE_DISABLED')
+    ? '当前空间暂停外部模型调用，未向模型发送材料。'
+    : message;
+}
 
 export function stopAiPoll() {
+  ++aiLoadSeq;
+  ++railSeq;
   clearTimeout(aiPollTimer);
   aiPollTimer = null;
+  byId('ai-request-command').checked = false;
 }
 
 function requestId() {
@@ -46,10 +92,11 @@ function syncAiOpSelectors() {
   for (const id of ['ai-op-select', 'probe-rec-op', 'dir-create-op', 'fact-rec-op']) {
     const sel = byId(id);
     if (!sel) continue;
-    const prev = id === 'ai-op-select' ? state.aiOpSlug : sel.value || state.aiOpSlug;
+    const prev = id === 'ai-op-select' ? state.aiOpSlug :
+      sel.closest('form')?.hidden ? state.aiOpSlug : sel.value || state.aiOpSlug;
     clear(sel);
     if (id === 'ai-op-select') {
-      const g = el('option', '', '全局 10 题');
+      const g = el('option', '', state.ops.length ? `全局 ${state.ops.length} 题` : '全局');
       g.value = '';
       sel.appendChild(g);
     }
@@ -107,21 +154,21 @@ function buildOrderActionCard(card, { onPromote, onApprove }) {
   wrap.appendChild(main);
 
   const actions = el('div', 'toolbar-group');
-  if (card.round_id && !card.task_id) {
+  if (card.round_id && !card.task_id && onPromote) {
     if (state.isCaptain) {
       const btnEdit = el('button', 'btn-soft', '微调');
       btnEdit.type = 'button';
       btnEdit.addEventListener('click', () => openNewTaskModal(card));
       actions.appendChild(btnEdit);
     }
-    const btnGo = el('button', 'btn-primary', state.isCaptain ? '确认派发' : '提交待审工单');
+    const btnGo = el('button', 'btn-primary', '转为团队工单');
     btnGo.type = 'button';
     btnGo.addEventListener('click', async () => {
       btnGo.disabled = true;
       await onPromote(card.round_id, btnGo, wrap);
     });
     actions.appendChild(btnGo);
-  } else if (card.task_id && card.approval_status === 'pending' && state.isCaptain) {
+  } else if (card.task_id && card.approval_status === 'pending' && state.isCaptain && onApprove) {
     const btnApprove = el('button', 'btn-primary', '批准派发');
     btnApprove.type = 'button';
     btnApprove.addEventListener('click', async () => {
@@ -141,7 +188,7 @@ function renderTeamMessages(messages) {
   const stream = byId('ai-chat-stream');
   clear(stream);
   if (!messages.length) {
-    stream.appendChild(el('div', 'empty', '直接输入冲榜问题或指令，总指挥会自动查源码、探针与榜单后作答。'));
+    stream.appendChild(el('div', 'empty', '还没有团队消息。选择算子后，可以在这里讨论实验方案。'));
     return;
   }
   for (const m of messages) {
@@ -162,7 +209,7 @@ function renderTeamMessages(messages) {
         );
         pBody.appendChild(pMeta);
         if (ust === 'failed' && m.error_message) {
-          pBody.appendChild(el('div', 'ai-text', m.error_message));
+          pBody.appendChild(el('div', 'ai-text', modelError(m.error_message)));
         }
         pendingRow.appendChild(pBody);
         stream.appendChild(pendingRow);
@@ -193,7 +240,7 @@ function renderTeamMessages(messages) {
     if (answerText.trim()) {
       body.appendChild(renderMarkdown(answerText, { className: 'ai-text md-rich' }));
     } else if (m.error_message && String(m.error_message).trim()) {
-      body.appendChild(el('div', 'ai-text', String(m.error_message)));
+      body.appendChild(el('div', 'ai-text', modelError(m.error_message)));
     }
 
     const cards = Array.isArray(resp.action_cards) && resp.action_cards.length
@@ -244,7 +291,8 @@ function renderPrivateRounds(data) {
       const row = el('div', 'msg-ai');
       row.appendChild(el('div', 'ai-avatar', '凌'));
       const body = el('div', 'ai-body');
-      body.appendChild(tagEl(r.status === 'running' || r.status === 'queued' ? '正在查证分析...' : r.status, 'c-orange'));
+      const statuses = { running: '查证中', queued: '已排队', stale: '证据已变更', cancelled: '已取消', failed: '推演失败' };
+      body.appendChild(tagEl(statuses[r.status] || r.status, 'c-orange'));
       row.appendChild(body);
       stream.appendChild(row);
       continue;
@@ -256,8 +304,8 @@ function renderPrivateRounds(data) {
       const body = el('div', 'ai-body');
       const meta = el('div', 'ai-meta');
       meta.appendChild(el('b', '', name));
-      if (ans.error) meta.appendChild(tagEl(ans.error, 'c-red'));
       body.appendChild(meta);
+      if (ans.error) body.appendChild(el('div', 'ai-text c-red', modelError(ans.error)));
 
       const traceNode = buildToolTraceNode(ans.tool_trace || []);
       if (traceNode) body.appendChild(traceNode);
@@ -279,10 +327,10 @@ function renderPrivateRounds(data) {
           {
             onPromote: async (roundId, btn, cardEl) => {
               try {
-                await councilFetch(`/rounds/${encodeURIComponent(roundId)}/promote-task`, 'POST', {});
+                const result = await councilFetch(`/rounds/${encodeURIComponent(roundId)}/promote-task`, 'POST', {});
                 cardEl.classList.add('done');
-                btn.textContent = '✓ 已转工单';
-                showToast('已转为团队工单');
+                btn.textContent = result.task?.approval_status === 'pending' ? '已提交待审' : '已转工单';
+                showToast(btn.textContent);
                 await loadAiRail();
               } catch (err) {
                 btn.disabled = false;
@@ -299,11 +347,14 @@ function renderPrivateRounds(data) {
   stream.scrollTop = stream.scrollHeight;
 }
 
-async function ensureTeamThread(opSlug) {
-  const res = await apiFetch('/api/v1/command-center/threads?limit=50');
+async function findTeamThread(opSlug) {
+  const res = await apiFetch('/api/v1/command-center/threads');
   const threads = Array.isArray(res?.items) ? res.items : [];
   const target = threads.find((t) => (t.focus_op_slug || '') === (opSlug || ''));
-  if (target) return target.id;
+  return target?.id;
+}
+
+async function createTeamThread(opSlug) {
   const created = await apiFetch('/api/v1/command-center/threads', {
     method: 'POST',
     body: JSON.stringify({
@@ -317,9 +368,14 @@ async function ensureTeamThread(opSlug) {
 }
 
 async function loadTeamConversation(seq) {
-  state.aiThreadId = await ensureTeamThread(state.aiOpSlug);
-  const detail = await apiFetch(`/api/v1/command-center/threads/${encodeURIComponent(state.aiThreadId)}`);
+  // Reading the console should not create a new shared thread, especially for readers.
+  const threadId = await findTeamThread(state.aiOpSlug);
   if (seq !== aiLoadSeq) return;
+  const detail = threadId
+    ? await apiFetch(`/api/v1/command-center/threads/${encodeURIComponent(threadId)}`)
+    : null;
+  if (seq !== aiLoadSeq) return;
+  state.aiThreadId = threadId || null;
   const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
   renderTeamMessages(msgs);
   const pending = msgs.some((m) => m.processing_status === 'queued' || m.processing_status === 'running');
@@ -330,10 +386,16 @@ async function loadPrivateConversation(seq) {
   const qs = new URLSearchParams();
   if (state.aiOpSlug) qs.set('op_slug', state.aiOpSlug);
   if (state.councilThreadId) qs.set('thread_id', state.councilThreadId);
-  const data = await councilFetch(qs.toString() ? `?${qs}` : '');
+  const data = await councilFetch(`?${qs}`);
   if (seq !== aiLoadSeq) return;
   state.councilData = data;
-  state.councilThreadId = data?.thread_id || null;
+  const id = data?.thread_id || null;
+  if (id !== state.councilThreadId) {
+    // A scope can resolve to an existing private thread on its first read.
+    const unsaved = !state.councilThreadId && byId('ai-input').value;
+    changeConversation(() => { state.councilThreadId = id; });
+    if (unsaved) byId('ai-input').value = unsaved;
+  }
 
   const sel = byId('ai-thread-select');
   clear(sel);
@@ -348,8 +410,8 @@ async function loadPrivateConversation(seq) {
   byId('btn-edit-note').hidden = !state.councilThreadId;
 
   renderPrivateRounds(data);
-  const last = (data?.rounds || []).at(-1);
-  scheduleAiPoll(last && (last.status === 'queued' || last.status === 'running'));
+  renderPersonalNote();
+  scheduleAiPoll((data?.rounds || []).some((r) => r.status === 'queued' || r.status === 'running'));
 }
 
 function scheduleAiPoll(active) {
@@ -364,19 +426,138 @@ function scheduleAiPoll(active) {
 
 async function loadAiConversation() {
   const seq = ++aiLoadSeq;
-  if (state.aiMode === 'private') {
-    await loadPrivateConversation(seq);
-  } else {
-    byId('ai-thread-select').hidden = true;
-    byId('btn-ai-new-thread').hidden = true;
-    byId('btn-edit-note').hidden = true;
-    await loadTeamConversation(seq);
+  clearTimeout(aiPollTimer);
+  try {
+    if (state.aiMode === 'private') {
+      await loadPrivateConversation(seq);
+    } else {
+      byId('ai-thread-select').hidden = true;
+      byId('btn-ai-new-thread').hidden = true;
+      byId('btn-edit-note').hidden = true;
+      await loadTeamConversation(seq);
+    }
+  } catch (err) {
+    if (seq !== aiLoadSeq) return;
+    if (state.aiMode === 'private') {
+      state.councilData = null;
+      byId('btn-edit-note').hidden = true;
+      renderPersonalNote();
+    } else {
+      state.aiThreadId = null;
+    }
+    byId('ai-chat-stream').replaceChildren(el('div', 'empty', `会话加载失败：${err.message}`));
+    showToast(err.message);
+  } finally {
+    if (seq === aiLoadSeq) syncSendButton();
   }
+}
+
+function renderTaskEvidence(row, taskId, result, approveButton) {
+  const key = `${state.workspaceEpoch}:${taskId}`;
+  const previous = evidenceChoices.get(key);
+  const refs = new Map();
+  const add = (id, label, required = false) => {
+    if (typeof id !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return;
+    if (!refs.has(id)) refs.set(id, { label, required });
+  };
+  // A task bound to a run or probe must include those anchors. The API verifies
+  // all references against the workspace, operator, task and persisted results.
+  add(result.probe_id, '探针', true);
+  add(result.run_id, '实验', true);
+  add(result.distillation_report_id, '蒸馏报告');
+  if (Array.isArray(result.evidence_refs)) {
+    for (const id of result.evidence_refs) add(id, '关联证据');
+  }
+  if (result.summary) row.appendChild(el('span', '', result.summary));
+  if (!refs.size) {
+    row.appendChild(el('span', 'lbl c-orange', '尚无可核验的关联证据，请等待回填或退回。'));
+    approveButton.disabled = true;
+    return () => [];
+  }
+  const details = el('details', 'task-evidence');
+  const summary = el('summary', 'lbl');
+  details.appendChild(summary);
+  const checks = [];
+  const selected = () => checks.filter((c) => c.checked).map((c) => c.value);
+  const update = () => {
+    const count = selected().length;
+    approveButton.disabled = count === 0 || count > 30;
+    summary.textContent = `验收证据 · 已选 ${count} / ${refs.size}${count > 30 ? '（最多 30 条）' : ''}`;
+  };
+  for (const [id, { label, required }] of refs) {
+    const line = el('label', 'toolbar-group lbl');
+    const check = el('input');
+    check.type = 'checkbox';
+    check.value = id;
+    check.checked = required || !previous || previous.has(id);
+    check.disabled = required;
+    check.addEventListener('change', () => {
+      evidenceChoices.set(key, new Set(selected()));
+      update();
+    });
+    line.append(check, `${label}${required ? '（必选）' : ''} ${id}`);
+    checks.push(check);
+    details.appendChild(line);
+  }
+  update();
+  row.appendChild(details);
+  return selected;
+}
+
+const LANES = [
+  { id: 'review', title: '待审批', statuses: ['proposed'], icon: 'clipboard-list', empty: '暂无待审工单' },
+  { id: 'work', title: '排队与执行', statuses: ['queued', 'acknowledged', 'running'], icon: 'activity', empty: '暂无排队或执行中的工单' },
+  { id: 'check', title: '核验与阻塞', statuses: ['waiting_evidence', 'blocked'], icon: 'shield-check', empty: '暂无待核验或阻塞的工单' },
+];
+
+function buildLanes(root, tasks) {
+  const lanes = new Map();
+  for (const lane of LANES) {
+    const count = tasks.filter((t) => lane.statuses.includes(t.status)).length;
+    const box = el('section', `order-lane lane-${lane.id}`);
+    const heading = el('h2', '', lane.title);
+    heading.append(el('span', 'order-count', count));
+    box.append(heading);
+    if (!count) {
+      const empty = el('div', 'lane-empty');
+      const icon = svgEl('svg', { class: 'ic', 'aria-hidden': 'true' });
+      icon.append(svgEl('use', { href: `/manage/assets/apex-symbols.svg?v=2#${lane.icon}` }));
+      empty.append(icon, lane.empty);
+      box.append(empty);
+    }
+    for (const status of lane.statuses) lanes.set(status, box);
+    root.append(box);
+  }
+  return lanes;
+}
+
+function taskSummary(t) {
+  const row = el('article', 'rail-list-item order-card');
+  const top = el('div', 'row-between');
+  const sm = taskStatusMeta(t.status);
+  top.append(el('span', 'mono order-op', t.op_slug), tagEl(sm.label, sm.cls));
+  row.append(top, el('h3', '', t.title));
+  if (t.goal && t.goal !== t.title) row.append(el('p', '', t.goal));
+  const brief = el('details', 'order-details');
+  brief.append(el('summary', '', '工单详情'));
+  for (const [label, value] of [
+    ['优先级', t.priority], ['创建人', t.created_by], ['类型', t.task_kind],
+    ['验证假设', t.hypothesis], ['目标路径', t.target_path], ['预期信号', t.expected_signal],
+    ['终止条件', t.abort_rule], ['阻塞原因', t.status === 'blocked' && t.result?.summary],
+  ]) {
+    if (!value) continue;
+    const line = el('div');
+    line.append(el('b', '', label), document.createTextNode(String(value)));
+    brief.append(line);
+  }
+  row.append(brief);
+  return row;
 }
 
 export async function loadAiRail() {
   const epoch = state.workspaceEpoch;
-  const qsOp = state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&limit=25` : '?limit=25';
+  const request = ++railSeq;
+  const qsOp = state.aiOpSlug ? `&op_slug=${encodeURIComponent(state.aiOpSlug)}` : '';
   const overviewQs = state.aiOpSlug ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}` : '';
   const dirPendingQs = state.aiOpSlug
     ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=pending_approval`
@@ -385,8 +566,8 @@ export async function loadAiRail() {
     ? `?op_slug=${encodeURIComponent(state.aiOpSlug)}&status=active`
     : '?status=active';
   const [tasksRes, probesRes, pendingDirsRes, activeDirsRes, ticketsRes, dosRes, probeOvRes] = await Promise.all([
-    apiGetOptional(`/api/v1/command-center/tasks${qsOp}`),
-    apiGetOptional(`/api/v1/probes${qsOp}`),
+    apiGetOptional(`/api/v1/command-center/tasks?board_only=true&limit=150${qsOp}`),
+    apiGetOptional(`/api/v1/probes${overviewQs}`),
     apiGetOptional(`/api/v1/commander/directives${dirPendingQs}`),
     apiGetOptional(`/api/v1/commander/directives${dirActiveQs}`),
     apiGetOptional('/api/v1/commander/tickets'),
@@ -395,18 +576,21 @@ export async function loadAiRail() {
       : Promise.resolve(null),
     apiGetOptional(`/api/v1/command-center/probe-overview${overviewQs}`),
   ]);
-  if (epoch !== state.workspaceEpoch) return;
+  if (epoch !== state.workspaceEpoch || request !== railSeq) return;
   state.probeOverview = probeOvRes;
+  const policyNote = byId('ai-policy-note');
+  policyNote.hidden = probeOvRes?.external_enabled !== false && state.activeWorkspace?.role !== 'reader';
+  policyNote.textContent = state.activeWorkspace?.role === 'reader'
+    ? '当前账号仅可查看团队消息。'
+    : '外部模型调用已暂停，仍可查看会话、管理工单和复核探针。';
 
   // Orders pane
   byId('btn-open-new-task').hidden = !state.isCaptain;
   if (byId('btn-ai-scan-tickets')) byId('btn-ai-scan-tickets').hidden = !state.isCaptain;
   if (byId('btn-ai-manual-ticket')) byId('btn-ai-manual-ticket').hidden = !state.isCaptain;
   if (byId('btn-toggle-fact-form')) byId('btn-toggle-fact-form').hidden = !state.isCaptain;
+  updateTaskBadge(tasksRes);
   const tasks = Array.isArray(tasksRes?.items) ? tasksRes.items : [];
-  const activeTasks = tasks.filter((t) =>
-    ['proposed', 'queued', 'acknowledged', 'running', 'waiting_evidence', 'blocked'].includes(t.status),
-  );
   const pendingDirs = Array.isArray(pendingDirsRes?.items) ? pendingDirsRes.items : [];
   const activeDirs = Array.isArray(activeDirsRes?.items) ? activeDirsRes.items : [];
   const allTickets = Array.isArray(ticketsRes?.items) ? ticketsRes.items : [];
@@ -415,24 +599,32 @@ export async function loadAiRail() {
       ['open', 'running', 'pending_approval', 'failed'].includes(String(tk.status || '').toLowerCase()) &&
       (!state.aiOpSlug || tk.op_slug === state.aiOpSlug),
   );
-  const metaParts = [`${activeTasks.length} 工单`, `${activeDirs.length} 生效指令`];
+  const metaParts = [
+    tasksRes ? `${tasks.length === 150 ? '前 ' : ''}${tasks.length} 份工单` : '工单不可用',
+    activeDirsRes ? `${activeDirs.length} 生效指令` : '指令不可用',
+  ];
   if (pendingDirs.length) metaParts.push(`${pendingDirs.length} 待审`);
+  if (!pendingDirsRes) metaParts.push('待审指令不可用');
   if (openTickets.length) metaParts.push(`${openTickets.length} 督察单`);
+  if (!ticketsRes) metaParts.push('督察单不可用');
   byId('rail-order-meta').textContent = metaParts.join(' · ');
   const oBox = byId('rail-orders-list');
+  const expanded = new Set(Array.from(oBox.querySelectorAll('details[open]'),
+    (node) => node.closest('article').dataset.id + ':' + node.className));
   clear(oBox);
-  if (!activeTasks.length) {
-    oBox.appendChild(el('div', 'empty', '当前无活跃工单'));
+  if (!tasksRes) {
+    oBox.appendChild(el('div', 'empty', '工单加载失败，请刷新重试'));
   } else {
-    for (const t of activeTasks) {
-      const row = el('div', 'rail-list-item');
-      const top = el('div', 'row-between');
-      top.appendChild(el('b', '', `${t.op_slug} · ${t.title}`));
-      const sm = taskStatusMeta(t.status);
-      top.appendChild(tagEl(sm.label, sm.cls));
-      row.appendChild(top);
-      const foot = el('div', 'row-between');
-      foot.appendChild(el('span', 'mono', t.target_agent_id || t.task_kind));
+    const lanes = buildLanes(oBox, tasks);
+    for (const t of tasks) {
+      const lane = lanes.get(t.status);
+      if (!lane) continue;
+      const row = taskSummary(t);
+      row.dataset.id = t.id;
+      const foot = el('footer', 'row-between');
+      const owner = el('span', '', t.target_agent_id || '待分配');
+      if (!t.target_agent_id) owner.title = t.task_kind;
+      foot.append(owner, el('span', '', fmtRelativeAge(t.updated_at)));
       const actGroup = el('div', 'toolbar-group');
       if (t.approval_status === 'pending' && state.isCaptain) {
         const b = el('button', 'btn-link', '批准');
@@ -456,9 +648,11 @@ export async function loadAiRail() {
       if (t.status === 'waiting_evidence' && state.isCaptain) {
         const vOk = el('button', 'btn-link', '验收通过');
         vOk.type = 'button';
+        const selectedEvidence = renderTaskEvidence(row, t.id, t.result || {}, vOk);
         const vFail = el('button', 'btn-link c-red', '退回');
         vFail.type = 'button';
         const runVerify = async (passed) => {
+          if (vFail.disabled) return;
           vOk.disabled = true;
           vFail.disabled = true;
           try {
@@ -467,14 +661,15 @@ export async function loadAiRail() {
               body: JSON.stringify({
                 verified: passed,
                 summary: passed ? '队长人工验收通过' : '证据不足，退回重验',
-                evidence_refs: [],
+                evidence_refs: passed ? selectedEvidence() : [],
               }),
             });
+            evidenceChoices.delete(`${epoch}:${t.id}`);
             showToast(passed ? '工单已验收通过' : '工单已退回');
             await loadAiRail();
           } catch (err) {
             showToast(err.message);
-            vOk.disabled = false;
+            vOk.disabled = selectedEvidence().length === 0 || selectedEvidence().length > 30;
             vFail.disabled = false;
           }
         };
@@ -485,7 +680,10 @@ export async function loadAiRail() {
       }
       if (actGroup.childNodes.length) foot.appendChild(actGroup);
       row.appendChild(foot);
-      oBox.appendChild(row);
+      for (const detail of row.querySelectorAll('details')) {
+        detail.open = expanded.has(t.id + ':' + detail.className);
+      }
+      lane.appendChild(row);
     }
   }
 
@@ -498,16 +696,16 @@ export async function loadAiRail() {
       const head = el('div', 'rail-subhead');
       head.appendChild(el('span', '', `待审批 AI 指令（${pendingDirs.length}）`));
       if (state.isCaptain) {
-        const clearBtn = el('button', 'btn-link c-red', '一键驳回全部');
+        const clearBtn = el('button', 'btn-link c-red', '驳回本批');
         clearBtn.type = 'button';
         clearBtn.addEventListener('click', () => {
           const scopeText = state.aiOpSlug ? `${state.aiOpSlug} 的` : '全空间';
-          const capNote = pendingDirs.length > 200 ? '（单次最多清理 200 条）' : '';
-          if (!window.confirm(`确定一键驳回${scopeText} ${pendingDirs.length} 条待审批 AI 指令吗？${capNote}`)) return;
+          const ids = pendingDirs.map((d) => d.id).slice(0, 200);
+          if (!window.confirm(`确定驳回${scopeText}当前列表中的 ${ids.length} 条待审批 AI 指令吗？`)) return;
           clearBtn.disabled = true;
           apiFetch('/api/v1/commander/directives/bulk-action', {
             method: 'POST',
-            body: JSON.stringify({ action: 'reject', op_slug: state.aiOpSlug || null }),
+            body: JSON.stringify({ action: 'reject', op_slug: state.aiOpSlug || null, directive_ids: ids }),
           })
             .then((res) => {
               showToast(`已清理 ${res?.updated_count ?? 0} 条待审批指令`);
@@ -521,7 +719,7 @@ export async function loadAiRail() {
         head.appendChild(clearBtn);
       }
       pdBox.appendChild(head);
-      for (const d of pendingDirs.slice(0, 12)) {
+      for (const d of pendingDirs) {
         const row = el('div', 'rail-list-item');
         const top = el('div', 'row-between');
         top.appendChild(el('b', '', `${d.op_slug} · ${d.title}`));
@@ -591,9 +789,9 @@ export async function loadAiRail() {
     }
     adBox.appendChild(head);
     if (!activeDirs.length) {
-      adBox.appendChild(el('div', 'empty', '当前无生效中指令'));
+      adBox.appendChild(el('div', 'empty', activeDirsRes ? '当前无生效中指令' : '生效指令加载失败'));
     } else {
-      for (const d of activeDirs.slice(0, 12)) {
+      for (const d of activeDirs) {
         const row = el('div', 'rail-list-item');
         const top = el('div', 'row-between');
         top.appendChild(el('b', '', `${d.op_slug} · ${d.title}`));
@@ -664,32 +862,33 @@ export async function loadAiRail() {
       const head = el('div', 'rail-subhead');
       head.appendChild(el('span', '', `异常督察工单（${openTickets.length}）`));
       tkBox.appendChild(head);
-      for (const tk of openTickets.slice(0, 8)) {
+      for (const tk of openTickets) {
         const row = el('div', 'rail-list-item');
         const top = el('div', 'row-between');
         top.appendChild(el('b', '', `${tk.op_slug || '全局'} · ${tk.trigger_kind || '异常'}`));
         top.appendChild(tagEl(tk.status || 'open', tk.status === 'failed' ? 'c-red' : 'c-blue'));
         row.appendChild(top);
+        if (tk.resolution_summary) row.append(el('span', '', tk.resolution_summary));
         if (tk.summary) row.appendChild(el('span', '', tk.summary.slice(0, 140)));
         if (state.isCaptain) {
           const acts = el('div', 'toolbar-group');
           const disBtn = el('button', 'btn-link c-muted', '忽略');
           disBtn.type = 'button';
-          if (tk.status !== 'running') {
+          if (['open', 'failed'].includes(tk.status)) {
             const runBtn = el('button', 'btn-link', '执行诊断');
             runBtn.type = 'button';
             runBtn.addEventListener('click', async () => {
               runBtn.disabled = true;
               disBtn.disabled = true;
               try {
-                await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(tk.id)}/run`, {
+                const result = await apiFetch(`/api/v1/commander/tickets/${encodeURIComponent(tk.id)}/run`, {
                   method: 'POST',
                   body: JSON.stringify({}),
                 });
-                showToast('督察诊断已完成');
+                showToast(result.stale_skipped ? '工单状态已变化，已跳过过期结果' : '督察诊断已完成');
                 await loadAiRail();
               } catch (err) {
-                showToast(err.message);
+                showToast(modelError(err.message));
                 runBtn.disabled = false;
                 disBtn.disabled = false;
               }
@@ -728,9 +927,7 @@ export async function loadAiRail() {
       ? probesRes.items
       : [];
   if (probesRes === null) {
-    if (!pBox.childNodes.length) {
-      pBox.appendChild(el('div', 'empty', '探针账本加载失败，未覆盖已有数据'));
-    }
+    pBox.replaceChildren(el('div', 'empty', '探针账本加载失败，请刷新重试'));
   } else {
     clear(pBox);
     if (!probes.length) {
@@ -764,16 +961,11 @@ export async function loadAiRail() {
   // Memory pane
   const mBox = byId('rail-memory-list');
   clear(mBox);
-  if (state.aiMode === 'private' && state.councilData?.note) {
-    const row = el('div', 'rail-list-item');
-    row.appendChild(el('b', '', '个人约定'));
-    row.appendChild(el('span', '', state.councilData.note));
-    mBox.appendChild(row);
-  }
+  renderPersonalNote();
   const info = el('div', 'rail-list-item');
   info.appendChild(el('b', '', 'MCP 实时注入上下文'));
   info.appendChild(
-    el('span', '', `生效指令 ${activeDirs.length} 条 · 待审 ${pendingDirs.length} 条 · 探针 ${probes.length} 条`),
+    el('span', '', `生效指令 ${activeDirsRes ? activeDirs.length : '—'} 条 · 待审 ${pendingDirsRes ? pendingDirs.length : '—'} 条 · 探针 ${probesRes ? probes.length : '—'} 条`),
   );
   mBox.appendChild(info);
 
@@ -829,52 +1021,113 @@ export async function loadAiRail() {
   }
 }
 
+function selectCommandPane(name) {
+  state.aiRailTab = name;
+  for (const button of document.querySelectorAll('#ai-rail-seg button')) {
+    const selected = button.dataset.rail === name;
+    button.setAttribute('aria-pressed', String(selected));
+    byId(button.getAttribute('aria-controls')).hidden = !selected;
+  }
+  byId('view-ai').scrollTop = 0;
+  if (name === 'chat') {
+    const stream = byId('ai-chat-stream');
+    stream.scrollTop = stream.scrollHeight;
+  }
+}
+
 export async function loadAiView(opts = {}) {
-  if (opts.opSlug !== undefined) state.aiOpSlug = opts.opSlug || '';
+  if (opts.chat || opts.prefillPrompt) selectCommandPane('chat');
+  else if (opts.board) selectCommandPane('orders');
+  if (opts.opSlug !== undefined && state.aiOpSlug !== opts.opSlug) {
+    changeConversation(() => {
+      state.aiOpSlug = opts.opSlug || '';
+      state.aiThreadId = null;
+      state.councilThreadId = null;
+    });
+    state.councilData = null;
+    byId('ai-thread-select').hidden = true;
+    byId('btn-edit-note').hidden = true;
+    byId('ai-request-command').checked = false;
+    clear(byId('rail-memory-list'));
+    clear(byId('ai-chat-stream'));
+  }
+  const readOnly = state.activeWorkspace?.role === 'reader';
+  byId('ai-input').disabled = readOnly;
+  syncSendButton();
+  byId('ai-command-label').hidden = !state.isCaptain || state.aiMode !== 'team';
+  byId('ai-quick-prompts').hidden = readOnly;
+  byId('btn-toggle-handoff-form').hidden = readOnly;
+  byId('btn-toggle-probe-form').hidden = readOnly;
+  byId('btn-ai-council').hidden = readOnly;
+  byId('ai-mode-seg').querySelector('[data-mode="private"]').disabled = readOnly;
   syncAiOpSelectors();
   if (opts.prefillPrompt) {
+    byId('ai-request-command').checked = false;
     byId('ai-input').value = opts.prefillPrompt;
   }
   await Promise.all([loadAiConversation(), loadAiRail()]);
+  if (opts.prefillPrompt && state.activeView === 'ai') byId('ai-input').focus();
 }
 
 export function initAi() {
+  const command = byId('ai-request-command');
+
   byId('ai-op-select').addEventListener('change', async (e) => {
-    state.aiOpSlug = e.target.value;
-    state.councilThreadId = null;
-    await loadAiView();
+    await loadAiView({ opSlug: e.target.value });
   });
 
-  document.querySelectorAll('#ai-mode-seg button').forEach((b) => {
-    b.addEventListener('click', async () => {
-      state.aiMode = b.dataset.mode;
-      document.querySelectorAll('#ai-mode-seg button').forEach((x) => x.classList.toggle('active', x === b));
-      await loadAiView();
-    });
-  });
-
-  byId('btn-ai-council').addEventListener('click', () => {
-    state.aiDeepCouncil = !state.aiDeepCouncil;
+  const switchMode = (mode) => {
+    changeConversation(() => { state.aiMode = mode; });
+    clear(byId('ai-chat-stream'));
+    clear(byId('rail-memory-list'));
+    if (mode === 'team') state.aiDeepCouncil = false;
     byId('btn-ai-council').classList.toggle('on', state.aiDeepCouncil);
-    showToast(state.aiDeepCouncil ? '已开启三顾问深度会诊' : '已切回极速单指挥官');
+    byId('btn-ai-council').setAttribute('aria-pressed', String(state.aiDeepCouncil));
+    document.querySelectorAll('#ai-mode-seg button').forEach((x) => {
+      x.classList.toggle('active', x.dataset.mode === mode);
+    });
+    return loadAiView();
+  };
+  document.querySelectorAll('#ai-mode-seg button').forEach((b) => {
+    b.addEventListener('click', () => switchMode(b.dataset.mode));
+  });
+
+  byId('btn-ai-council').addEventListener('click', async () => {
+    // The participants list belongs to private council rounds only.
+    state.aiDeepCouncil = !state.aiDeepCouncil;
+    await switchMode('private');
+    showToast(state.aiDeepCouncil ? '已选择私密推演的三顾问模式' : '已切回单顾问模式');
   });
 
   byId('ai-thread-select').addEventListener('change', async (e) => {
-    state.councilThreadId = e.target.value;
+    changeConversation(() => { state.councilThreadId = e.target.value; });
+    state.councilData = null;
+    syncSendButton();
+    clear(byId('ai-chat-stream'));
+    renderPersonalNote();
     await loadAiConversation();
   });
 
-  byId('btn-ai-new-thread').addEventListener('click', async () => {
+  byId('btn-ai-new-thread').addEventListener('click', async (e) => {
+    const button = e.currentTarget;
+    const seq = aiLoadSeq;
+    button.disabled = true;
     try {
       const created = await councilFetch('/threads', 'POST', {
         op_slug: state.aiOpSlug || '',
         bucket_key: '',
       });
-      state.councilThreadId = created.thread_id || created.id;
+      if (seq !== aiLoadSeq || state.aiMode !== 'private') return;
+      changeConversation(() => { state.councilThreadId = created.thread_id; });
+      state.councilData = null;
+      syncSendButton();
+      clear(byId('ai-chat-stream'));
       await loadAiConversation();
       showToast('已创建新私密会话');
     } catch (err) {
       showToast(err.message);
+    } finally {
+      button.disabled = false;
     }
   });
 
@@ -898,13 +1151,14 @@ export function initAi() {
 
   document.querySelectorAll('#ai-quick-prompts button').forEach((b) => {
     b.addEventListener('click', () => {
+      command.checked = false;
       byId('ai-input').value = b.dataset.q || '';
       byId('ai-input').focus();
     });
   });
 
   byId('ai-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       byId('ai-composer-form').requestSubmit();
     }
@@ -916,60 +1170,76 @@ export function initAi() {
     const content = inp.value.trim();
     if (!content) return;
     const sendBtn = byId('btn-ai-send');
-    sendBtn.disabled = true;
+    if (sendBtn.disabled) return;
+    const opSlug = state.aiOpSlug;
+    const mode = state.aiMode;
+    const epoch = state.workspaceEpoch;
+    let threadId = state.councilThreadId;
+    const deep = state.aiDeepCouncil;
+    const requestCommand = state.isCaptain && command.checked;
+    const unchanged = () =>
+      opSlug === state.aiOpSlug && mode === state.aiMode && epoch === state.workspaceEpoch &&
+      (mode !== 'private' || threadId === state.councilThreadId);
+    sending = true;
+    syncSendButton();
     try {
       if (state.aiMode === 'private') {
         if (!state.councilThreadId) {
           const created = await councilFetch('/threads', 'POST', {
-            op_slug: state.aiOpSlug || '',
+            op_slug: opSlug || '',
             bucket_key: '',
           });
-          state.councilThreadId = created.thread_id || created.id;
+          if (!unchanged()) return;
+          threadId = created.thread_id;
+          drafts.delete(draftKey());
+          state.councilThreadId = threadId;
+          state.councilData = null;
           await loadAiConversation();
+          if (!unchanged() || !state.councilData?.evidence) return;
         }
-        const participants = state.aiDeepCouncil
+        const participants = deep
           ? ['probe_analyst', 'supervisor', 'commander']
           : ['commander'];
-        await councilFetch(`/threads/${encodeURIComponent(state.councilThreadId)}/rounds`, 'POST', {
+        await councilFetch(`/threads/${encodeURIComponent(threadId)}/rounds`, 'POST', {
           question: content,
           participants,
           request_id: requestId(),
           revision: state.councilData?.revision || 0,
           evidence: state.councilData?.evidence || '',
         });
-        inp.value = '';
-        await loadAiConversation();
       } else {
-        const tid = state.aiThreadId || (await ensureTeamThread(state.aiOpSlug));
+        let tid = state.aiThreadId || (await findTeamThread(opSlug));
+        if (!unchanged()) return;
+        if (!tid) tid = await createTeamThread(opSlug);
+        if (!unchanged()) return;
         await apiFetch(`/api/v1/command-center/threads/${encodeURIComponent(tid)}/messages`, {
           method: 'POST',
           body: JSON.stringify({
             content,
-            focus_op_slug: state.aiOpSlug || null,
+            focus_op_slug: opSlug || null,
             intent: 'ask_status',
-            request_command: Boolean(state.isCaptain),
+            request_command: requestCommand,
           }),
         });
-        inp.value = '';
-        await loadAiConversation();
       }
+      if (!unchanged()) return;
+      command.checked = false;
+      if (inp.value.trim() === content) {
+        inp.value = '';
+        drafts.delete(draftKey());
+      }
+      await loadAiConversation();
     } catch (err) {
-      showToast(err.message);
+      showToast(modelError(err.message));
     } finally {
-      sendBtn.disabled = false;
+      sending = false;
+      syncSendButton();
     }
   });
 
-  // Right rail tabs
-  document.querySelectorAll('#ai-rail-seg button').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.aiRailTab = b.dataset.rail;
-      document.querySelectorAll('#ai-rail-seg button').forEach((x) => x.classList.toggle('active', x === b));
-      ['orders', 'probes', 'memory'].forEach((k) => {
-        byId(`rail-pane-${k}`).hidden = k !== state.aiRailTab;
-      });
-    });
-  });
+  for (const button of document.querySelectorAll('#ai-rail-seg button')) {
+    button.addEventListener('click', () => selectCommandPane(button.dataset.rail));
+  }
 
   byId('btn-open-new-task').addEventListener('click', () => {
     openNewTaskModal({ op_slug: state.aiOpSlug || state.ops[0]?.op_slug || '' });
@@ -977,7 +1247,7 @@ export function initAi() {
 
   byId('btn-ai-manual-ticket')?.addEventListener('click', async () => {
     const btn = byId('btn-ai-manual-ticket');
-    const targetOp = state.aiOpSlug || state.ops[0]?.op_slug;
+    const targetOp = state.aiOpSlug;
     if (!btn || !targetOp) {
       showToast('请先选择目标算子');
       return;
@@ -993,7 +1263,7 @@ export function initAi() {
       showToast(`已为 ${targetOp} 发起督察诊断`);
       await loadAiRail();
     } catch (err) {
-      showToast(err.message);
+      showToast(modelError(err.message));
     } finally {
       btn.disabled = false;
     }
@@ -1041,6 +1311,7 @@ export function initAi() {
       });
       form.reset();
       form.hidden = true;
+      syncAiOpSelectors();
       showToast('队长指令已下发并立即生效');
       await loadAiRail();
     } catch (err) {
@@ -1079,6 +1350,7 @@ export function initAi() {
       });
       form.reset();
       form.hidden = true;
+      syncAiOpSelectors();
       showToast('共享探针事实已写入');
       await loadAiRail();
     } catch (err) {
@@ -1135,6 +1407,7 @@ export function initAi() {
       });
       form.reset();
       form.hidden = true;
+      syncAiOpSelectors();
       await loadAiRail();
     } catch (err) {
       showToast(err.message);
@@ -1230,6 +1503,7 @@ export function initAi() {
       renderReserveOutcomeBanner(banner, null);
       form.hidden = true;
       form.reset();
+      syncAiOpSelectors();
       showToast(`探针结果已确认入账（状态：${verified.status}，待验收）`);
       await loadAiRail();
     } catch (err) {

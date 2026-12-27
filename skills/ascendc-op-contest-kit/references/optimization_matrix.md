@@ -1,4 +1,4 @@
-# 昇腾 910B Ascend C 三阶段优化矩阵与失效边界（v2.4）
+# 昇腾 910B Ascend C 三阶段优化矩阵与失效边界（v2.7）
 
 ## 一、第一阶段（0 → 60 分）：四个硬件工作区一次性堵崖
 
@@ -28,6 +28,7 @@
 
 | # | 破顶武器 | 触发信号 | 核心操作 | 实证收益 / 防坑点 |
 | :--- | :--- | :--- | :--- | :--- |
+| **0** | **L0 ACLNN 胶水层去 `.AutoContiguous()`** | `build/autogen/aclnn_*.cpp` 含 `NnopbaseGetUnContiguousTensors` / `aclnnContiguous`，且纯核已贴地板 | 单变量移除 `op_host/*_def.cpp` 的 `.AutoContiguous()`，用 `aclrtEventElapsedTime`（200 iters ABBA）验收 | **禁改 `.IgnoreContiguous()`**；若隐藏集含非连续输入触发 `561000` 须回滚 |
 | **1** | **空核剥洋葱** | 微核 `Warm` 已快过内置，但线上分卡在 70–75 | 将热核改成纯 `return;`，对比「我方空核 vs 原生完整核」Cold#0 `dur/sc/cycles` | 5 分钟锁定差距来自入口/框架桩还是业务代码，杜绝盲抠 |
 | **2** | **单 `.o` 合并（`DataTypeForBinQuery`）** | 字节无关/同位宽算子、编译逼近 280s TLE 或模板受限 | `OpDef` 用 `DataTypeForBinQuery` / `DtypeByte` 将 11 份 `.o` 合并为 1 份（或 4 份） | 编译耗时压至 ~37s，释放 `schMode` 特化预算且减小冷加载开销 |
 | **3** | **Zero-TPipe + 裸抽象层** | 小/中核 `aiv_scalar_time` 占比 >35% | 去 `TPipe`/`TQueBind`/`GlobalTensor`/`ListTensorDesc`，裸 UB 基址 + 直接 GM 指针表 + 零拷贝 GM tiling | 小核实测压低 20%–40% 标量开销；**向量核必调 `InitSocState()` 防脏核 `507035`** |

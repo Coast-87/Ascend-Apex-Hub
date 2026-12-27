@@ -79,7 +79,11 @@ def _reviewed_graph(entries, context):
     for key, e in entries.items():
         for ref in e.parents:
             children[ref].add(key)
-        if e.kind == "quarantine" or not e.parents.issubset(entries):
+            # Check the dependency directly. set.issubset(dict) copies every
+            # key in the ledger even when the record has no dependencies.
+            if ref not in entries:
+                state.setdefault(key, "review")
+        if e.kind == "quarantine":
             state.setdefault(key, "review")
         if e.supersedes:
             state[e.supersedes] = {"withdraw": "withdrawn", "review": "review"}.get(
@@ -162,20 +166,31 @@ def _propagate(state, children):
                 pending.append(child)
 
 
-def connected(entries, root, *, downstream_only=False):
-    # Ancestors and dependants, without pulling in unrelated siblings.
+def _link_index(entries):
+    # Trace links also cover refutations and revisions. Only parents carry
+    # review state in _reviewed_graph.
     parents = {k: e.links for k, e in entries.items()}
-    children = defaultdict(set)
+    children = defaultdict(list)
     for k, values in parents.items():
         for p in values:
-            children[p].add(k)
+            children[p].append(k)
+    return parents, children
+
+
+def connected(entries, root, *, downstream_only=False):
+    return _connected(_link_index(entries), root, downstream_only=downstream_only)
+
+
+def _connected(index, root, *, downstream_only=False):
+    # Ancestors and dependants, without pulling in unrelated siblings.
+    parents, children = index
     result = set()
     for links in (children,) if downstream_only else (parents, children):
         todo = [root]
         seen = set()
         while todo:
             k = todo.pop()
-            if k in seen or k not in entries:
+            if k in seen or k not in parents:
                 continue
             seen.add(k)
             todo.extend(links.get(k, ()))
@@ -249,7 +264,8 @@ def render(rows, q: Lookup):
     entries = {k: Entry.model_validate(row.record_json) for k, row in rows.items()}
     state, conflicts, reviews = _reviewed_graph(entries, q.context)
     results = {k: r.result_json for k, r in rows.items()}
-    trace = connected(entries, q.entry_id) if q.entry_id else None
+    links = _link_index(entries) if q.entry_id else None
+    trace = _connected(links, q.entry_id) if links is not None else None
     role_kinds = {
         "probe": (
             "claim",
@@ -383,7 +399,9 @@ def render(rows, q: Lookup):
                     and x["applicability"] == "current"
                 )
             if e.supersedes:
-                affected = connected(entries, e.supersedes, downstream_only=True)
+                if links is None:
+                    links = _link_index(entries)
+                affected = _connected(links, e.supersedes, downstream_only=True)
                 x["affected"] = {
                     kind: sorted(
                         i

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 96">
+  <defs><linearGradient id="sky" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#94c3fa"/></linearGradient></defs>
+  <path d="M34 60a19 19 0 1 1 2-38 25 25 0 0 1 48-3A21 21 0 1 1 86 60Z" fill="url(#sky)" stroke="#fff"/>
+  <path stroke="#5aabff" stroke-linecap="round" stroke-width="4" d="M34 67v17m-7-13 14 9m-14 0 14-9m18 3v17m-7-13 14 9m-14 0 14-9m18-7v17m-7-13 14 9m-14 0 14-9"/>
+</svg>

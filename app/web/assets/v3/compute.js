@@ -1,5 +1,4 @@
-/* View 4: Compute Pool, Judge Channels, Connected Agents & Experiment Runs */
-
+/* Compute, judge channels and experiment history. */
 import {
   apiFetch,
   apiGetOptional,
@@ -9,353 +8,478 @@ import {
   decisionMeta,
   el,
   fmtNum,
+  fmtRelativeAge,
   showToast,
   state,
+  svgEl,
   tagEl,
-} from './api.js?v=10';
-import { openDiffModal, openOnboardModal } from './modals.js?v=12';
-import { renderComputeBudgetLedger } from './probe-policy.js?v=11';
+} from './api.js?v=13';
+import { openDiffModal, openOnboardModal } from './modals.js?v=14';
+import { renderComputeBudgetLedger } from './probe-policy.js?v=13';
 
 let savedOnJumpAi = () => {};
+let computeRequest = 0;
+let runsLimit = 40;
+const poolTabs = () => Array.from(document.querySelectorAll('[data-pool-tab]'));
 
-function syncRunOpFilter() {
-  const sel = byId('run-filter-op');
-  const prev = sel.value;
-  clear(sel);
-  const allOpt = el('option', '', '全部算子');
-  allOpt.value = '';
-  sel.appendChild(allOpt);
-  for (const op of state.ops) {
-    const opt = el('option', '', op.op_slug);
-    opt.value = op.op_slug;
-    sel.appendChild(opt);
+function showTab(key) {
+  for (const tab of poolTabs()) {
+    const selected = tab.dataset.poolTab === key;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    byId(tab.getAttribute('aria-controls')).hidden = !selected;
   }
-  sel.value = prev;
+  byId('view-compute').scrollTop = 0;
 }
 
-function renderNpuRack(nodesData) {
-  const rack = byId('compute-npu-rack');
-  const qStrip = byId('compute-queue-strip');
-  clear(rack);
-  clear(qStrip);
+function icon(symbol) {
+  const svg = svgEl('svg', { class: 'ic', 'aria-hidden': true });
+  svg.append(svgEl('use', { href: `/manage/assets/apex-symbols.svg?v=2#${symbol}` }));
+  return svg;
+}
 
-  const nodes = Array.isArray(nodesData?.items) ? nodesData.items : [];
-  const myUid = String(state.me?.user?.user_id || '');
-  if (!nodes.length) {
-    rack.appendChild(el('div', 'empty full-span', '暂无在线 910B 算力节点，点击右上角一键挂载'));
-  } else {
-    for (const n of nodes) {
-      const card = el('div', 'npu-card');
-      const health = n.health && typeof n.health === 'object' ? n.health : {};
-      const paused = Boolean(n.paused);
-      const online = n.status !== 'offline';
-      const externalBusy = Boolean(n.external_busy);
-      const aicoreUtil = Number(n.ai_core_util ?? health.aicore_pct ?? 0);
+function action(text, onClick, cls = 'btn-link') {
+  const btn = el('button', cls, text);
+  btn.type = 'button';
+  btn.addEventListener('click', onClick);
+  return btn;
+}
 
-      card.appendChild(el('b', 'mono', n.name || `dev-${n.device_id}`));
-      const cls = !online
-        ? 'c-muted'
-        : paused
-          ? 'c-orange'
-          : n.status === 'busy'
-            ? 'c-green'
-            : externalBusy
-              ? 'c-orange'
-              : 'c-blue';
-      const utilLabel = `${Math.round(aicoreUtil || 80)}%`;
-      const label = !online
-        ? paused
-          ? '离线 · 暂停'
-          : '离线'
-        : paused
-          ? n.status === 'busy'
-            ? `暂停 · ${utilLabel}`
-            : '暂停接单'
-          : n.status === 'busy'
-            ? utilLabel
-            : externalBusy
-              ? '外部占用'
-              : '空闲';
-      card.appendChild(tagEl(label, cls));
+function meter(value, total, label) {
+  const bar = el('progress', 'pool-meter');
+  bar.setAttribute('aria-label', label);
+  bar.max = total;
+  bar.value = Math.max(0, Math.min(total, value));
+  return bar;
+}
 
-      const meter = el('div', 'meter');
-      const fill = el('i', 'meter-fill');
-      const pct = !online ? 0 : n.status === 'busy' ? Math.max(20, Math.min(100, aicoreUtil || 75)) : 8;
-      fill.style.width = `${pct}%`;
-      meter.appendChild(fill);
-      card.appendChild(meter);
+function duration(seconds) {
+  if (!Number.isFinite(seconds)) return '—';
+  if (seconds < 60) return `${seconds} 秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟`;
+  return `${Math.floor(seconds / 3600)} 小时 ${Math.floor((seconds % 3600) / 60)} 分钟`;
+}
 
-      const isMine = Boolean(myUid && n.owner_user_id && String(n.owner_user_id) === myUid);
-      const acts = el('div', 'npu-card-actions');
-      if (state.isCaptain || isMine) {
-        const pauseBtn = el('button', `btn-link${paused ? ' c-green' : ''}`, paused ? '恢复接单' : '暂停接单');
-        pauseBtn.type = 'button';
-        pauseBtn.addEventListener('click', async () => {
-          pauseBtn.disabled = true;
-          try {
-            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}`, {
-              method: 'PATCH',
-              body: JSON.stringify({ paused: !paused }),
-            });
-            showToast(paused ? `节点 ${n.name} 已恢复接单` : `节点 ${n.name} 已暂停接单`);
-            await loadComputeView();
-          } catch (err) {
-            showToast(err.message);
-            pauseBtn.disabled = false;
-          }
-        });
-        acts.appendChild(pauseBtn);
-
-        const isPersonal = n.visibility === 'personal_only';
-        const visBtn = el('button', 'btn-link', isPersonal ? '仅自己' : '共享');
-        visBtn.type = 'button';
-        visBtn.addEventListener('click', async () => {
-          const next = isPersonal ? 'team_shared' : 'personal_only';
-          try {
-            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}`, {
-              method: 'PATCH',
-              body: JSON.stringify({ visibility: next }),
-            });
-            showToast(next === 'team_shared' ? '已设为战队共享' : '已设为仅自己使用');
-            await loadComputeView();
-          } catch (err) {
-            showToast(err.message);
-          }
-        });
-        acts.appendChild(visBtn);
-
-        const cleanPending = Boolean(health.cleanup_pending || n.cleanup_requested);
-        const isSshMode = String(n.mode || '').toLowerCase() === 'ssh';
-        const cleanBtn = el('button', 'btn-link', isSshMode ? 'SSH不可清' : cleanPending ? '清理中' : '清理垃圾');
-        cleanBtn.type = 'button';
-        cleanBtn.disabled = isSshMode || cleanPending || !online;
-        cleanBtn.addEventListener('click', async () => {
-          cleanBtn.disabled = true;
-          try {
-            await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}/cleanup`, {
-              method: 'POST',
-            });
-            showToast(`已通知 ${n.name} 清理临时垃圾`);
-            await loadComputeView();
-          } catch (err) {
-            showToast(err.message);
-            cleanBtn.disabled = false;
-          }
-        });
-        acts.appendChild(cleanBtn);
-
-        if (state.isCaptain && n.status === 'busy') {
-          const relBtn = el('button', 'btn-link', '释放');
-          relBtn.type = 'button';
-          relBtn.addEventListener('click', async () => {
-            try {
-              await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}/release`, { method: 'POST' });
-              showToast('已强制释放节点占用');
-              await loadComputeView();
-            } catch (err) {
-              showToast(err.message);
-            }
-          });
-          acts.appendChild(relBtn);
-        } else if (n.status !== 'busy') {
-          const delBtn = el('button', 'btn-link c-red', '移除');
-          delBtn.type = 'button';
-          delBtn.addEventListener('click', () => {
-            askConfirm('移除 NPU 节点', `确认从算力池移除节点「${n.name}」？`, async () => {
-              await apiFetch(`/api/v1/compute/nodes/${encodeURIComponent(n.id)}`, {
-                method: 'DELETE',
-              });
-              showToast(`已移除节点 ${n.name}`);
-              await loadComputeView();
-            });
-          });
-          acts.appendChild(delBtn);
-        }
-      }
-      if (acts.childNodes.length) card.appendChild(acts);
-      rack.appendChild(card);
+function summaryItem(symbol, color, name, value, limit) {
+  const item = el('div', 'pool-kpi');
+  const badge = el('span', `pool-emblem c-${color}`);
+  const reading = el('strong', '', value ?? '—');
+  if (limit != null) {
+    const ring = svgEl('svg', { viewBox: '0 0 48 48', 'aria-hidden': true, class: 'pool-ring' });
+    const coords = { cx: 24, cy: 24, r: 22, pathLength: 100 };
+    ring.append(svgEl('circle', coords));
+    if (limit > 0 && value > 0) {
+      ring.append(svgEl('circle', {
+        ...coords, 'stroke-dasharray': `${Math.min(100, (100 * value) / limit)} 100`,
+      }));
     }
+    badge.append(ring);
+    reading.append(el('small', '', ` / ${limit}`));
   }
+  badge.append(icon(symbol));
+  const desc = el('div');
+  desc.append(el('span', '', name), reading);
+  item.append(badge, desc);
+  return item;
+}
 
-  const queue = Array.isArray(nodesData?.queued_jobs) ? nodesData.queued_jobs : [];
-  qStrip.hidden = queue.length === 0;
-  for (const job of queue.slice(0, 6)) {
-    const jid = job.job_id || job.id;
-    const row = el('div', 'row-between');
-    row.appendChild(el('span', 'mono', `排队评测 · ${job.op_slug || ''} #${String(jid || '').slice(0, 6)}`));
-    const cancelBtn = el('button', 'btn-link', '取消');
-    cancelBtn.type = 'button';
-    cancelBtn.addEventListener('click', async () => {
-      if (!jid) return;
+function quota(channels, kind) {
+  const list = channels.filter((s) => s.kind === kind);
+  return {
+    list,
+    online: list.filter((s) => ['online', 'cooldown'].includes(s.status)).length,
+    used: list.reduce((sum, s) => sum + s.daily_used, 0),
+    limit: list.reduce((sum, s) => sum + s.daily_limit, 0),
+  };
+}
+
+function renderSummary(data, main) {
+  const nodes = data?.items;
+  const online = nodes?.filter((n) => ['online', 'busy'].includes(n.status)).length;
+  const busy = nodes?.filter((n) => n.status === 'busy').length;
+  const waiting = data?.queue_depth ?? data?.queued_jobs?.length;
+  const limit = main?.limit || null;
+  const remaining = limit ? Math.max(0, limit - main.used) : null;
+  byId('compute-summary').replaceChildren(
+    summaryItem('cpu', 'blue', '在线节点', online, nodes?.length),
+    summaryItem('activity', 'green', '正在评测', busy),
+    summaryItem('clock-3', 'orange', '排队评测', waiting),
+    summaryItem('target', 'purple', '主号今日剩余', remaining, limit),
+  );
+}
+
+function nodeStatus(node) {
+  if (node.status === 'offline') return [node.paused ? '离线 · 暂停' : '离线', 'c-muted'];
+  if (node.paused) return [node.status === 'busy' ? '评测 · 暂停' : '暂停接单', 'c-orange'];
+  if (node.status === 'busy') return ['评测中', 'c-blue'];
+  if (node.external_busy) return ['外部占用', 'c-orange'];
+  if (node.health?.auto_blocked) return ['停止调度', 'c-red'];
+  return ['空闲', 'c-green'];
+}
+
+function nodeControls(node, name) {
+  const mine = state.me?.user?.user_id && node.owner_user_id === state.me.user.user_id;
+  if (!state.isCaptain && !(mine && state.activeWorkspace?.role === 'contributor')) return null;
+  const controls = el('div', 'pool-actions');
+  const id = encodeURIComponent(node.id);
+  const update = (text, send, message) => {
+    const button = action(text, async () => {
+      button.disabled = true;
       try {
-        await apiFetch(`/api/v1/compute/jobs/${encodeURIComponent(jid)}/cancel`, { method: 'POST' });
-        showToast('已取消排队任务');
+        await send();
+        showToast(message);
         await loadComputeView();
       } catch (err) {
         showToast(err.message);
+        button.disabled = false;
       }
-    });
-    row.appendChild(cancelBtn);
-    qStrip.appendChild(row);
+    }, 'btn-soft');
+    controls.append(button);
+    return button;
+  };
+  const patch = (fields) => apiFetch(`/api/v1/compute/nodes/${id}`, {
+    method: 'PATCH', body: JSON.stringify(fields),
+  });
+  update(node.paused ? '恢复接单' : '暂停接单', () => patch({ paused: !node.paused }),
+    `${name} 已${node.paused ? '恢复' : '暂停'}接单`);
+  const personal = node.visibility === 'personal_only';
+  update(personal ? '共享给战队' : '设为仅自己', () => patch({ visibility: personal ? 'team_shared' : 'personal_only' }),
+    personal ? '已设为战队共享' : '已设为仅自己使用');
+
+  const ssh = String(node.mode || '').toLowerCase() === 'ssh';
+  const pending = node.health?.cleanup_pending || node.cleanup_requested;
+  const clean = update(ssh ? 'SSH 不支持清理' : pending ? '清理中' : '清理临时文件',
+    () => apiFetch(`/api/v1/compute/nodes/${id}/cleanup`, { method: 'POST' }), `已通知 ${name} 清理临时文件`);
+  clean.disabled = Boolean(ssh || pending || node.status === 'offline');
+  if (node.status !== 'busy') {
+    controls.append(action('移除', () => {
+      askConfirm('移除 NPU 节点', `确认从算力池移除节点「${name}」？`, async () => {
+        await apiFetch(`/api/v1/compute/nodes/${id}`, { method: 'DELETE' });
+        showToast(`已移除节点 ${name}`);
+        await loadComputeView();
+      });
+    }, 'btn-link c-red'));
+  } else if (state.isCaptain) {
+    controls.append(action('强制释放', () => {
+      askConfirm('强制释放节点', `释放「${name}」的占用并将当前任务重新排队？`, async () => {
+        await apiFetch(`/api/v1/compute/nodes/${id}/release`, { method: 'POST' });
+        showToast('已强制释放节点占用');
+        await loadComputeView();
+      });
+    }, 'btn-link c-red'));
+  }
+  return controls;
+}
+
+function renderNode(node, expanded) {
+  const name = node.name || `dev-${node.device_id}`;
+  const health = node.health || {};
+  const online = node.status !== 'offline';
+  const util = online ? node.ai_core_util ?? health.aicore_pct : null;
+  const [status, tone] = nodeStatus(node);
+  const row = el('details', 'pool-node');
+  row.dataset.node = node.id;
+  row.open = expanded;
+  const summary = el('summary');
+  const identity = el('span', 'pool-identity');
+  const chip = el('span', `pool-chip ${tone}`);
+  chip.append(icon('cpu'));
+  const info = el('span');
+  const visibility = node.visibility === 'personal_only' ? '仅自己' : '战队共享';
+  info.append(el('b', '', name), el('small', '', `卡 ${node.device_id ?? '—'} · ${visibility}`));
+  identity.append(chip, info);
+
+  const load = el('span', 'pool-load');
+  const pct = Number.isFinite(util) ? Math.round(util) + '%' : '—';
+  load.append(el('span', '', 'AI Core'), el('b', '', pct));
+  if (Number.isFinite(util)) load.append(meter(util, 100, 'AI Core 利用率'));
+
+  const grade = {
+    healthy: ['健康', 'c-green'],
+    warn: ['预警', 'c-orange'],
+    critical: ['异常', 'c-red'],
+  }[health.level];
+  const healthLabel = el('span', 'pool-health');
+  if (online && grade) {
+    healthLabel.append(el('b', grade[1], grade[0]));
+    if (Number.isFinite(health.temp_c)) healthLabel.append(el('small', '', `${Math.round(health.temp_c)} °C`));
+  } else {
+    healthLabel.append(el('span', '', online ? '未上报' : '—'));
+  }
+  summary.append(identity, tagEl(status, tone), load, healthLabel, icon('chevron-down'));
+  const detail = el('div', 'pool-node-detail');
+  const stats = el('div', 'pool-telemetry');
+  const field = (title, value) => {
+    const part = el('span', '', title);
+    part.append(el('b', '', value));
+    stats.append(part);
+  };
+  field('模式', node.mode === 'ssh' ? 'SSH' : node.mode === 'local' ? '本地' : node.mode || '—');
+  field('最近心跳', fmtRelativeAge(node.last_heartbeat));
+  for (const [label, key] of [['显存', 'hbm_pct'], ['内存', 'ram_pct'], ['磁盘', 'disk_pct']]) {
+    field(label, online && Number.isFinite(health[key]) ? `${Math.round(health[key])}%` : '—');
+  }
+  detail.append(stats);
+  if (node.current_job_summary) {
+    const elapsed = Number.isFinite(node.running_seconds) ? ` · 已运行 ${duration(node.running_seconds)}` : '';
+    detail.append(el('div', '', node.current_job_summary + elapsed));
+  }
+  if (node.external_busy && node.external_busy_summary) detail.append(el('div', 'c-orange', node.external_busy_summary));
+  if (online && health.reasons?.length) detail.append(el('div', 'c-orange', health.reasons.join(' · ')));
+  const controls = nodeControls(node, name);
+  if (controls) detail.append(controls);
+  row.append(summary, detail);
+  return row;
+}
+
+function emptyState(symbol, heading, description) {
+  const empty = el('div', 'pool-empty');
+  const mark = el('span');
+  mark.append(icon(symbol));
+  empty.append(mark, el('b', '', heading));
+  if (description) empty.append(el('small', '', description));
+  return empty;
+}
+
+function renderNpuRack(data) {
+  const rack = byId('compute-npu-rack');
+  const expanded = new Set(Array.from(rack.querySelectorAll('details[open]'), (row) => row.dataset.node));
+  const nodes = data?.items || [];
+  byId('pool-node-count').textContent = data ? `${nodes.length} 个节点` : '';
+  clear(rack);
+  if (!data) {
+    rack.append(emptyState('info', '无法读取算力节点', '请刷新后重试'));
+  } else if (!nodes.length) {
+    rack.append(emptyState('server', '尚未挂载算力节点', '通过「挂载 NPU」将第一台 910B 接入战队。'));
+  } else {
+    for (const node of nodes) rack.append(renderNode(node, expanded.has(node.id)));
   }
 }
 
-function renderJudgeBox(judgeData) {
+function renderQueue(data) {
+  const queue = data?.queued_jobs || [];
+  const box = byId('compute-queue-strip');
+  clear(box);
+  const total = data?.queue_depth ?? queue.length;
+  byId('pool-wait-count').textContent = !data ? '' : total > queue.length
+    ? `${total} 项 · 显示前 ${queue.length} 项` : `${total} 项`;
+  const longest = Math.max(...queue.map((job) => job.wait_seconds).filter(Number.isFinite));
+  byId('pool-wait-time').textContent = Number.isFinite(longest) ? `最长等待 ${duration(longest)}` : '';
+  if (!data) {
+    box.append(emptyState('info', '无法读取评测队列', '请刷新后重试'));
+  } else if (!queue.length) {
+    box.append(emptyState('circle-check', '当前没有排队任务'));
+  }
+  for (const [index, job] of queue.entries()) {
+    const id = job.job_id || job.id;
+    const row = el('div', 'pool-job');
+    row.append(el('span', 'pool-position', String(index + 1).padStart(2, '0')));
+    const title = el('div');
+    const kind = job.job_kind === 'ab_verify' ? 'A/B 复验' : '算力评测';
+    title.append(el('b', '', job.op_slug || kind), el('small', '', `#${String(id || '').slice(0, 8)} · ${job.level || kind}`));
+    row.append(title, el('span', 'pool-owner', job.author_name || '—'),
+      el('span', 'pool-wait', `已等待 ${duration(job.wait_seconds)}`));
+    if (id && job.can_cancel && state.activeWorkspace?.role !== 'reader') {
+      const cancel = action('取消排队', async () => {
+        cancel.disabled = true;
+        try {
+          const result = await apiFetch(`/api/v1/compute/jobs/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+          showToast(result.canceled ? '已取消排队任务' : '任务已结束，无需取消');
+          await loadComputeView();
+        } catch (err) {
+          showToast(err.message);
+          cancel.disabled = false;
+        }
+      });
+      row.append(cancel);
+    }
+    box.append(row);
+  }
+}
+
+function renderJudgeBox(judge, channels, policy) {
   const box = byId('compute-judge-box');
   clear(box);
-
-  const submitters = Array.isArray(judgeData?.submitters) ? judgeData.submitters : [];
-  const main = submitters.find((s) => s.kind === 'main') || judgeData?.main_submitter || {};
-  const used = Number(main.daily_used || 0);
-  const limit = Number(main.daily_limit || 50);
-  const mainCard = el('div', 'soft-box');
-  const mTop = el('div', 'row-between');
-  mTop.appendChild(el('span', 'lbl', `主号提测 · ${main.status === 'online' ? '在线' : '离线'}`));
-  mTop.appendChild(el('b', 'mono', `${used} / ${limit}`));
-  mainCard.appendChild(mTop);
-  const meter = el('div', 'meter');
-  const fill = el('i', 'meter-fill');
-  fill.style.width = `${Math.min(100, Math.round((used / Math.max(1, limit)) * 100))}%`;
-  meter.appendChild(fill);
-  mainCard.appendChild(meter);
-  box.appendChild(mainCard);
-
-  const probeSubs = submitters.filter((s) => s.kind !== 'main');
-  if (probeSubs.length) {
-    const pCard = el('div', 'soft-box');
-    const onlineCnt = probeSubs.filter((s) => ['online', 'cooldown'].includes(s.status)).length;
-    const pUsed = probeSubs.reduce((acc, s) => acc + Number(s.daily_used || 0), 0);
-    const pLim = probeSubs.reduce((acc, s) => acc + Number(s.daily_limit || 50), 0);
-    const pTop = el('div', 'row-between');
-    pTop.appendChild(el('span', 'lbl', `探针通道 · ${onlineCnt}/${probeSubs.length} 在线`));
-    pTop.appendChild(el('b', 'mono', `${pUsed} / ${pLim}`));
-    pCard.appendChild(pTop);
-    box.appendChild(pCard);
-  }
-
-  const agentsCard = el('div', 'soft-box');
-  agentsCard.appendChild(el('span', 'lbl', '在线执行端（MCP / Coder）'));
-  const agents = Array.isArray(state.overview?.connected_agents) ? state.overview.connected_agents : [];
-  const pills = el('div', 'toolbar-group');
-  if (!agents.length) {
-    pills.appendChild(el('span', 'lbl', '暂无在线 Agent'));
-  } else {
-    for (const a of agents.slice(0, 6)) {
-      const label = a.label || a.actor_name || a.agent_id || 'agent';
-      const isCoder = String(label).toLowerCase().includes('coder');
-      pills.appendChild(tagEl(label, isCoder ? 'c-purple' : 'c-green'));
+  if (!judge) box.append(el('p', '', '提测端状态加载失败，请刷新重试'));
+  else if (!judge.submitters?.length) box.append(el('p', '', '尚未登记提测端'));
+  for (const [kind, label] of [['main', '主号提测'], ['probe', '探针通道']]) {
+    const { list, online, used, limit } = channels[kind];
+    if (!list.length) continue;
+    const unit = el('div', `pool-quota pool-${kind}`);
+    const top = el('div');
+    top.append(el('b', '', label), el('span', '', `${online}/${list.length} 在线`));
+    const count = el('span', 'pool-quota-count', `已用 ${used} / ${limit}`);
+    top.append(count);
+    unit.append(top);
+    if (limit > 0) unit.append(meter(used, limit, `${label}配额使用率`));
+    for (const channel of list.filter((s) => s.cookie_expiring_soon)) {
+      unit.append(el('small', 'c-orange', `${channel.label} 的登录凭据即将或已经过期`));
     }
+    box.append(unit);
   }
-  agentsCard.appendChild(pills);
-  box.appendChild(agentsCard);
+  if (policy?.external_enabled === false) {
+    const hint = el('div', 'pool-policy');
+    hint.append(icon('shield'), el('span', '', '外部提测已关闭'));
+    box.append(hint);
+  }
 }
 
-function renderRunsTable(runs, onJumpAi) {
-  const tbody = byId('runs-tbody');
-  clear(tbody);
-  if (!runs.length) {
-    const tr = el('tr');
-    const td = el('td', 'empty', '暂无实验流水');
-    td.colSpan = 7;
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-    return;
+function renderAgents(overview) {
+  const box = byId('pool-agents');
+  const agents = overview?.connected_agents || [];
+  clear(box);
+  byId('pool-agent-count').textContent = overview ? agents.length : '';
+  if (!agents.length) box.append(el('p', '', overview ? '暂无在线执行端' : '执行端状态加载失败'));
+  for (const agent of agents) {
+    const label = agent.label || agent.actor_name || agent.agent_id || '执行端';
+    const row = el('div', 'pool-agent');
+    row.append(icon(/coder/i.test(label) ? 'terminal' : 'bot'), el('b', '', label));
+    if (agent.owner_name) row.append(el('span', '', agent.owner_name));
+    box.append(row);
   }
-  for (const r of runs) {
-    const tr = el('tr');
-    tr.appendChild(el('td', 'mono', `#${String(r.id || '').slice(0, 6)}`));
-    tr.appendChild(el('td', 'mono', r.op_slug || '—'));
-    tr.appendChild(el('td', 'mono', `${r.bucket_key || ''} ${r.strategy_tag || ''}`.trim() || '—'));
-    tr.appendChild(el('td', '', r.author_name || r.actor_name || r.agent_id || '—'));
-    tr.appendChild(el('td', 'mono', fmtNum(r.main_score ?? r.probe_median_score, 1)));
-    const dm = decisionMeta(r.decision);
-    const tdDec = el('td');
-    tdDec.appendChild(tagEl(dm.label, dm.cls));
-    tr.appendChild(tdDec);
+}
 
-    const tdAct = el('td');
-    const bDiff = el('button', 'btn-link', 'Diff');
-    bDiff.type = 'button';
-    bDiff.addEventListener('click', () => openDiffModal(r));
-    tdAct.appendChild(bDiff);
-
-    if (['gate_failed', 'probe_rejected', 'no_gain', 'needs_rebase'].includes(r.decision)) {
-      const bAi = el('button', 'btn-link', '诊断');
-      bAi.type = 'button';
-      bAi.addEventListener('click', () =>
-        onJumpAi(r.op_slug, `请诊断实验 #${String(r.id).slice(0, 8)}（${r.decision}）的失败原因并给出改进工单。`),
-      );
-      tdAct.appendChild(bAi);
-    }
-
-    if (state.isCaptain && r.decision === 'promoted') {
-      const bRb = el('button', 'btn-link c-red', '回滚');
-      bRb.type = 'button';
-      bRb.addEventListener('click', () => {
-        askConfirm('回滚实验版本', `确认回滚 ${r.op_slug} 的晋升版本吗？`, async () => {
-          await apiFetch(`/api/v1/compute/runs/${encodeURIComponent(r.id)}/rollback`, {
-            method: 'POST',
-          });
-          showToast('已触发回滚');
-          await loadComputeView({ onJumpAi });
-        });
+function runActions(r) {
+  const cell = el('td', 'pool-run-actions');
+  cell.append(action('Diff', () => openDiffModal(r)));
+  if (['gate_failed', 'eval_failed', 'probe_rejected', 'no_gain', 'needs_rebase'].includes(r.decision)) {
+    cell.append(action('诊断', () => savedOnJumpAi(
+      r.op_slug, `请诊断实验 #${String(r.id).slice(0, 8)}（${r.decision}）的失败原因并给出改进工单。`,
+    )));
+  }
+  if (state.isCaptain && r.decision === 'promoted') {
+    cell.append(action('回滚', () => {
+      askConfirm('回滚实验版本', `确认回滚 ${r.op_slug} 的晋升版本吗？`, async () => {
+        await apiFetch(`/api/v1/compute/runs/${encodeURIComponent(r.id)}/rollback`, { method: 'POST' });
+        showToast('已触发回滚');
+        await loadComputeView();
       });
-      tdAct.appendChild(bRb);
+    }, 'btn-link c-red'));
+  }
+  return cell;
+}
+
+function renderRunsTable(runs, error) {
+  const body = byId('runs-tbody');
+  clear(body);
+  byId('pool-run-count').textContent = error ? '' : `${runs.length} 条`;
+  const more = byId('pool-more-runs');
+  more.hidden = runs.length < runsLimit || runsLimit >= 200;
+  more.disabled = false;
+  if (!runs.length) {
+    const row = el('tr');
+    const cell = el('td');
+    cell.colSpan = 7;
+    cell.append(emptyState(error ? 'info' : 'activity', error || '暂无实验流水'));
+    row.append(cell);
+    body.append(row);
+  }
+  const labels = {
+    queued_eval: '排队评测', canceled: '已取消', probe_only_completed: '探针完成',
+    eval_failed: '评测失败', probe_rejected: '探针驳回', rolled_back: '已回滚',
+  };
+  for (const run of runs) {
+    const row = el('tr', 'pool-run');
+    const stamp = el('td', 'pool-run-id', `#${String(run.id || '').slice(0, 8)}`);
+    if (run.created_at) {
+      const date = el('small', '', fmtRelativeAge(run.created_at));
+      date.title = new Date(run.created_at).toLocaleString('zh-CN');
+      stamp.append(date);
     }
-    tr.appendChild(tdAct);
-    tbody.appendChild(tr);
+    const decision = decisionMeta(run.decision);
+    const result = el('td', 'pool-result');
+    result.append(tagEl(labels[run.decision] || decision.label, decision.cls));
+    const strategy = [run.bucket_key, run.strategy_tag].filter(Boolean).join(' / ');
+    row.append(stamp, el('td', 'pool-run-op', run.op_slug || '—'), el('td', 'pool-strategy', strategy || '—'),
+      el('td', 'pool-author', run.author_name || run.actor_name || run.agent_id || '—'),
+      el('td', 'pool-score', fmtNum(run.main_score ?? run.probe_median_score, 1)), result, runActions(run));
+    body.append(row);
   }
 }
 
-export async function loadComputeView({ onJumpAi } = {}) {
-  const epoch = state.workspaceEpoch;
-  if (typeof onJumpAi === 'function') savedOnJumpAi = onJumpAi;
-  const jumpCb = savedOnJumpAi;
-  syncRunOpFilter();
-  const qs = new URLSearchParams({ limit: '40' });
-  const opVal = byId('run-filter-op').value;
-  const decVal = byId('run-filter-decision').value;
-  if (opVal) qs.set('op_slug', opVal);
-  if (decVal) qs.set('decision', decVal);
-  const ovQs = opVal ? `?op_slug=${encodeURIComponent(opVal)}` : '';
+function syncOpFilter(select) {
+  const previous = select.value;
+  select.replaceChildren(new Option('全部算子', ''));
+  for (const op of state.ops) select.add(new Option(op.op_slug, op.op_slug));
+  select.value = previous;
+  if (select.selectedIndex < 0) select.selectedIndex = 0;
+}
 
-  const [nodes, judge, runsRes, probeOv] = await Promise.all([
+export async function loadComputeView({ onJumpAi, computeTab } = {}) {
+  const epoch = state.workspaceEpoch;
+  const request = ++computeRequest;
+  if (typeof onJumpAi === 'function') savedOnJumpAi = onJumpAi;
+  if (computeTab && poolTabs().some((tab) => tab.dataset.poolTab === computeTab)) showTab(computeTab);
+
+  const op = byId('run-filter-op');
+  const budgetOp = byId('pool-budget-op');
+  syncOpFilter(op);
+  syncOpFilter(budgetOp);
+  const qs = new URLSearchParams({ limit: String(runsLimit) });
+  const decision = byId('run-filter-decision').value;
+  if (op.value) qs.set('op_slug', op.value);
+  if (decision) qs.set('decision', decision);
+  const ovQs = budgetOp.value ? `?op_slug=${encodeURIComponent(budgetOp.value)}` : '';
+
+  let runsError = null;
+  const [nodes, judge, runsRes, probeOv, overview] = await Promise.all([
     apiGetOptional('/api/v1/compute/nodes'),
     apiGetOptional('/api/v1/judge/status'),
-    apiGetOptional(`/api/v1/compute/runs?${qs}`),
+    apiFetch(`/api/v1/compute/runs?${qs}`).catch((err) => {
+      runsError = err.data?.code === 'MATERIAL_POLICY_REQUIRED'
+        ? '查看实验流水需要材料授权，请联系队长核对空间策略。'
+        : `实验流水加载失败：${err.message}`;
+      return null;
+    }),
     apiGetOptional(`/api/v1/command-center/probe-overview${ovQs}`),
+    apiGetOptional('/api/v1/workflow/overview'),
   ]);
-  if (epoch !== state.workspaceEpoch) return;
-  if (nodes !== null) state.computeCache.nodes = nodes;
-  if (judge !== null) state.computeCache.judge = judge;
-  if (runsRes !== null) {
-    state.computeCache.runs = Array.isArray(runsRes?.items) ? runsRes.items : [];
-    state.computeCache.runsError = null;
-  } else {
-    state.computeCache.runsError = '实验流水加载失败，未覆盖已有记录';
-  }
-  renderNpuRack(state.computeCache.nodes);
-  renderJudgeBox(state.computeCache.judge);
+  if (epoch !== state.workspaceEpoch || request !== computeRequest) return;
+  // Never reuse the previous filter's runs or private diffs after an access error.
+  state.computeCache = { nodes, judge, runs: runsRes?.items || [], runsError };
+  const submitters = judge?.submitters || [];
+  const channels = { main: quota(submitters, 'main'), probe: quota(submitters, 'probe') };
+  renderSummary(nodes, channels.main);
+  renderNpuRack(nodes);
+  renderQueue(nodes);
+  renderJudgeBox(judge, channels, probeOv?.budget?.judge_submissions);
+  renderAgents(overview);
   renderComputeBudgetLedger(byId('compute-budget-ledger'), probeOv, {
-    errorMessage: probeOv === null ? '预算接口暂不可用，未显示假零值' : null,
+    errorMessage: probeOv === null ? '暂时无法读取预算，请刷新重试。' : null,
   });
-  if (runsRes === null && !state.computeCache.runs.length) {
-    const tbody = byId('runs-tbody');
-    clear(tbody);
-    const tr = el('tr');
-    const td = el('td', 'empty', state.computeCache.runsError);
-    td.colSpan = 7;
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-  } else {
-    renderRunsTable(state.computeCache.runs, jumpCb);
-  }
+  renderRunsTable(state.computeCache.runs, runsError);
 }
 
 export function initCompute({ onJumpAi }) {
   if (typeof onJumpAi === 'function') savedOnJumpAi = onJumpAi;
+  const tabs = poolTabs();
+  tabs.forEach((tab, index) => {
+    tab.addEventListener('click', () => showTab(tab.dataset.poolTab));
+    tab.addEventListener('keydown', (event) => {
+      const next = {
+        ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
+        Home: 0, End: tabs.length - 1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      tabs[next].focus();
+      showTab(tabs[next].dataset.poolTab);
+    });
+  });
+  renderSummary(null, null);
   byId('btn-compute-mount-npu').addEventListener('click', () => openOnboardModal('npu'));
   byId('btn-compute-mount-sub').addEventListener('click', () => openOnboardModal('submitter'));
-  byId('run-filter-op').addEventListener('change', () => loadComputeView({ onJumpAi }));
-  byId('run-filter-decision').addEventListener('change', () => loadComputeView({ onJumpAi }));
+  byId('pool-mount-agent').addEventListener('click', () => openOnboardModal('mcp'));
+  byId('pool-budget-op').addEventListener('change', () => loadComputeView());
+  for (const id of ['run-filter-op', 'run-filter-decision']) {
+    byId(id).addEventListener('change', () => {
+      runsLimit = 40;
+      loadComputeView();
+    });
+  }
+  byId('pool-more-runs').addEventListener('click', (event) => {
+    event.currentTarget.disabled = true;
+    runsLimit = Math.min(runsLimit + 40, 200);
+    loadComputeView();
+  });
 }

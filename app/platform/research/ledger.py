@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import insert, select, text
 from sqlalchemy.orm import Session
 
 from app.auth import Principal
@@ -37,7 +37,18 @@ def _invalid(message):
 
 def _load(session, space_id, scope: Scope, *, as_of=None, recorded_before=None):
     identity = scope.model_dump()
-    stmt = select(ResearchEntry).where(
+    # History is immutable. Keep the ordering and scope checks in SQL without
+    # loading a managed ORM object or a second copy of the scope for each row.
+    stmt = select(
+        ResearchEntry.entry_id,
+        ResearchEntry.kind,
+        ResearchEntry.fingerprint,
+        ResearchEntry.actor_id,
+        ResearchEntry.available_at,
+        ResearchEntry.created_at,
+        ResearchEntry.record_json,
+        ResearchEntry.result_json,
+    ).where(
         ResearchEntry.space_id == space_id,
         ResearchEntry.scope_hash == fingerprint(identity),
         ResearchEntry.scope_json == identity,
@@ -48,7 +59,7 @@ def _load(session, space_id, scope: Scope, *, as_of=None, recorded_before=None):
         stmt = stmt.where(ResearchEntry.created_at <= recorded_before)
     return {
         r.entry_id: r
-        for r in session.scalars(
+        for r in session.execute(
             stmt.order_by(
                 ResearchEntry.available_at,
                 ResearchEntry.created_at,
@@ -212,7 +223,7 @@ def _attach_receipt(session, space_id, scope, e):
     e.validity = "valid"
 
 
-def _prepare(e, session, principal, batch, rows, now):
+def _prepare(e, session, principal, batch, rows, now, review):
     d = e.data
     if e.available_at > now:
         _invalid("future availability")
@@ -414,10 +425,8 @@ def _prepare(e, session, principal, batch, rows, now):
             for k in e.parents
         ):
             return unavailable("unverified snapshot")
-        active = graph(
-            {k: Entry.model_validate(r.record_json) for k, r in rows.items()}, {}
-        )[0]
-        if any(k in active or rows[k].record_json["restricted"] for k in e.parents):
+        status = review(e.parents)
+        if any(k in status or rows[k].record_json["restricted"] for k in e.parents):
             return unavailable("withdrawn, unresolved or restricted input")
         if e.kind == "prediction":
             cutoff = stamp(d["data_cutoff"])
@@ -471,6 +480,29 @@ def ingest(session: Session, principal: Principal, batch: Batch):
     metadata = batch.model_dump(exclude={"entries", "scope", "dry_run"})
     new = []
     results = {}
+    entries = {}
+    pending = list(rows.values())
+    unreviewed = set()
+    status = None
+
+    def review(parents=None):
+        nonlocal status
+        # Validate only at the original review points, so earlier permission
+        # and conflict errors still take precedence over later graph errors.
+        for row in pending:
+            entry = Entry.model_validate(row.record_json)
+            entries[row.entry_id] = entry
+            # Claims, reviews and replacements can change earlier records.
+            if entry.kind in ("claim", "acceptance") or entry.supersedes:
+                status = None
+        pending.clear()
+        # Independent calculations can share the graph of their inputs.
+        # Always rebuild for the final audit and before using a new result.
+        if status is None or parents is None or not parents.isdisjoint(unreviewed):
+            status, _ = graph(entries, {})
+            unreviewed.clear()
+        return status
+
     try:
         _check_json(batch.model_dump(mode="json"))
         for original in batch.entries:
@@ -486,12 +518,12 @@ def ingest(session: Session, principal: Principal, batch: Batch):
                     )
                 results[key] = rows[key].result_json
                 continue
-            if e.links - rows.keys():
+            if any(k not in rows for k in e.links):
                 _invalid("missing or out-of-scope dependency")
-            result = _prepare(e, session, principal, batch, rows, now)
+            result = _prepare(e, session, principal, batch, rows, now, review)
             _check_json(result)
             e.data["_origin"] = metadata
-            row = ResearchEntry(
+            values = dict(
                 space_id=principal.space_id,
                 scope_hash=token,
                 scope_json=identity,
@@ -504,11 +536,12 @@ def ingest(session: Session, principal: Principal, batch: Batch):
                 record_json=e.model_dump(mode="json"),
                 result_json=result,
             )
-            rows[key] = row
+            rows[key] = ResearchEntry(**values)
+            pending.append(rows[key])
+            unreviewed.add(key)
             results[key] = result
-            new.append(row)
-        entries = {k: Entry.model_validate(r.record_json) for k, r in rows.items()}
-        status, _ = graph(entries, {})
+            new.append(values)
+        status = review()
         counts = summary(entries, {k: r.result_json for k, r in rows.items()}, status)
     except (
         ValueError,
@@ -523,8 +556,11 @@ def ingest(session: Session, principal: Principal, batch: Batch):
             422, "INVALID_RESEARCH_ENTRY", "Invalid research data or scoring inputs"
         ) from exc
     if not batch.dry_run:
-        session.add_all(new)
         session.flush()
+        if new:
+            # No generated IDs are needed. Emit one INSERT for the validated
+            # batch instead of one INSERT RETURNING round trip per row.
+            session.execute(insert(ResearchEntry).values(new))
     return {
         "dry_run": batch.dry_run,
         "new": len(new),

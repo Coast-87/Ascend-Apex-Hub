@@ -1,8 +1,7 @@
 """Remote Streamable HTTP MCP Server mounted on FastAPI at `/api/mcp`.
 
-Authenticates every request via `Authorization: Bearer apx_...`, enforces PostgreSQL
-RLS (`apex.space_id` / `apex.team_id`), and exposes 8 coarse-grained workflow tools
-plus 4 read-only skill resources.
+Authenticates agent credentials and MCP OAuth access tokens before applying
+PostgreSQL RLS and the material policy to workflow tools and skill resources.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app import mcp_oauth
 from app.auth import Principal, token_digest
 from app.errors import ApiError
 from app.models import AgentCredential
@@ -237,24 +237,30 @@ def _extract_header(scope: dict[str, Any], name: bytes) -> str:
 
 
 async def _send_json_error(
-    send: Any, status_code: int, code: str, message: str
+    send: Any, status_code: int, code: str, message: str, *, invalid: bool = False
 ) -> None:
     body = json.dumps({"code": code, "message": message}).encode("utf-8")
+    headers = [
+        (b"content-type", b"application/json"),
+        (b"content-length", str(len(body)).encode("ascii")),
+        (b"cache-control", b"no-store"),
+    ]
+    if status_code == 401:
+        headers.append(
+            (b"www-authenticate", mcp_oauth.challenge(invalid).encode("ascii"))
+        )
     await send(
         {
             "type": "http.response.start",
             "status": status_code,
-            "headers": [
-                (b"content-type", b"application/json"),
-                (b"content-length", str(len(body)).encode("ascii")),
-            ],
+            "headers": headers,
         }
     )
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
 class AuthenticatedMcpApp:
-    """ASGI wrapper validating Bearer `apx_...` tokens before entering FastMCP."""
+    """Validate both Bearer credential types before entering FastMCP."""
 
     def __init__(
         self,
@@ -273,7 +279,7 @@ class AuthenticatedMcpApp:
         scheme, _, token = auth_header.partition(" ")
         if (
             scheme.lower() != "bearer"
-            or not token.startswith("apx_")
+            or not token.startswith(("apx_", mcp_oauth.ACCESS_PREFIX))
             or not 40 <= len(token) <= 128
             or not token.isascii()
         ):
@@ -281,7 +287,8 @@ class AuthenticatedMcpApp:
                 send,
                 401,
                 "UNAUTHENTICATED",
-                "A valid Bearer apx_... agent credential is required",
+                "A valid MCP Bearer credential is required",
+                invalid=bool(auth_header),
             )
             return
 
@@ -300,37 +307,43 @@ class AuthenticatedMcpApp:
         principal: Principal | None = None
         try:
             with Session(engine, expire_on_commit=False) as auth_session:
-                auth_session.execute(
-                    text("SELECT set_config('apex.token_hash', :digest, true)"),
-                    {"digest": digest},
-                )
-                credential = auth_session.scalar(
-                    select(AgentCredential).where(
-                        AgentCredential.token_hash == digest,
-                        AgentCredential.revoked_at.is_(None),
-                        AgentCredential.expires_at > func.now(),
-                    )
-                )
-                if credential is not None:
+                if token.startswith(mcp_oauth.ACCESS_PREFIX):
+                    principal = mcp_oauth.resolve_access(auth_session, digest)
+                else:
                     auth_session.execute(
-                        text(
-                            "SELECT set_config('apex.space_id', :space, true), "
-                            "set_config('apex.team_id', :team, true)"
-                        ),
-                        {
-                            "space": str(credential.space_id),
-                            "team": str(credential.team_id),
-                        },
+                        text("SELECT set_config('apex.token_hash', :digest, true)"),
+                        {"digest": digest},
                     )
-                    principal = Principal(
-                        agent_id=credential.id,
-                        space_id=credential.space_id,
-                        team_id=credential.team_id,
-                        scopes=frozenset(credential.scopes),
-                        user_id=credential.owner_user_id,
-                        display_name=credential.label,
-                        auth_method="token",
+                    credential = auth_session.scalar(
+                        select(AgentCredential).where(
+                            AgentCredential.token_hash == digest,
+                            AgentCredential.revoked_at.is_(None),
+                            AgentCredential.expires_at > func.now(),
+                        )
                     )
+                    if credential is not None:
+                        auth_session.execute(
+                            text(
+                                "SELECT set_config('apex.space_id', :space, true), "
+                                "set_config('apex.team_id', :team, true)"
+                            ),
+                            {
+                                "space": str(credential.space_id),
+                                "team": str(credential.team_id),
+                            },
+                        )
+                        principal = Principal(
+                            agent_id=credential.id,
+                            space_id=credential.space_id,
+                            team_id=credential.team_id,
+                            scopes=frozenset(credential.scopes),
+                            user_id=credential.owner_user_id,
+                            display_name=credential.label,
+                            auth_method="token",
+                        )
+        except ApiError as exc:
+            await _send_json_error(send, 403, exc.code, "Material access denied")
+            return
         except Exception:
             await _send_json_error(
                 send,
@@ -345,7 +358,8 @@ class AuthenticatedMcpApp:
                 send,
                 401,
                 "UNAUTHENTICATED",
-                "Invalid, expired, or revoked agent credential",
+                "Invalid, expired, or revoked MCP credential",
+                invalid=True,
             )
             return
 
@@ -506,6 +520,8 @@ def _best_effort_touch_leases(
     op_slug: str | None = None,
 ) -> None:
     """Silently renew caller's active leases inside an isolated savepoint (never fails read/write tools)."""
+    if principal.auth_method == "oauth" and mcp_oauth.WRITE not in principal.scopes:
+        return
     try:
         with session.begin_nested():
             workflow.touch_agent_leases(
@@ -532,6 +548,8 @@ def wf_get_op_overview(
             session,
             principal.space_id,
             op_slug=op_slug,
+            read_only=principal.auth_method == "oauth"
+            and mcp_oauth.WRITE not in principal.scopes,
         )
         ops = list(result.get("ops") or [])
         recommended = next(

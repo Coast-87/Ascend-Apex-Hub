@@ -2,7 +2,7 @@ import { channelText } from '../judge-onboarding.js?v=1';
 
 /* H11: Probe task rail, strict V1/V2 reserve/complete branching, A13 handoff import, and stop-state separation */
 
-import { apiFetch, clear, el, fmtNum, showToast, state, tagEl } from './api.js?v=10';
+import { apiFetch, clear, el, fmtNum, showToast, state, tagEl } from './api.js?v=13';
 
 export const RESERVE_ACTIONS = Object.freeze({
   PROCEED: 'PROCEED',
@@ -160,10 +160,10 @@ export function renderReserveOutcomeBanner(container, outcome) {
 export function renderProtocolOverviewRail(container, overviewData, { onRefresh } = {}) {
   if (!container) return;
   clear(container);
-  if (!overviewData) {
+  if (!overviewData?.budget?.attempts || !overviewData.budget.judge_submissions) {
     const err = el('div', 'soft-box');
     err.appendChild(el('b', '', '探针协议概览加载失败'));
-    err.appendChild(el('span', 'lbl', '网络异常或权限受限，未覆盖已有数据。'));
+    err.appendChild(el('span', 'lbl', '请检查网络和当前空间权限后重试。'));
     container.appendChild(err);
     return;
   }
@@ -188,7 +188,7 @@ export function renderProtocolOverviewRail(container, overviewData, { onRefresh 
     el(
       'span',
       'lbl mono',
-      `提测通道独立核算 · 待对账 ${jdg.pending_reconciliation ?? 0} · 历史复用 ${att.reused_count ?? 0}`,
+      `提测通道(独立单位)：待对账 ${jdg.pending_reconciliation ?? '—'} · 历史复用 ${att.reused_count ?? '—'}`,
     ),
   );
   container.appendChild(bBox);
