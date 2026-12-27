@@ -1628,15 +1628,20 @@ def poll_judge_submission(
             if getattr(principal, "probe_binding", None)
             else None
         )
-        decision = reserve_dispatch(
-            session,
-            sub,
-            submitter,
-            now,
-            execution_key=key,
-            actor=principal.agent_id if key else None,
-            probe_binding=getattr(principal, "probe_binding", None),
-        )
+        # Advisory transaction locks survive RELEASE SAVEPOINT. Roll back
+        # skipped reservations so the next candidate's file checks run unlocked.
+        with session.begin_nested() as reservation:
+            decision = reserve_dispatch(
+                session,
+                sub,
+                submitter,
+                now,
+                execution_key=key,
+                actor=principal.agent_id if key else None,
+                probe_binding=getattr(principal, "probe_binding", None),
+            )
+            if decision in {"skip_operator", "skip_row"}:
+                reservation.rollback()
         if decision == "skip_operator":
             skipped_ops.add(sub.op_slug)
             continue

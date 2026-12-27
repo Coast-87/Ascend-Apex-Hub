@@ -231,6 +231,10 @@ def get_principal(
         "private" if private else "rest",
         request.scope["state"],
     )
+    if ticket:
+        # Bind the in-transaction check to the very same policy snapshot as the
+        # response guard. A response-time denial alone cannot undo a commit.
+        session.info["judge_policy_guard"] = guard
     if private:
         raw = (
             credentials.credentials

@@ -19,7 +19,7 @@ from app.platform.models import (
     ProbeEvent,
 )
 from app.platform.probe_budget import daily_used_on, reservation_fits
-from app.platform.probe_plans import digest, lock_space
+from app.platform.probe_plans import digest, lock_judge_budget, lock_space
 
 
 def channels(principal):
@@ -276,7 +276,7 @@ def dispatch_key(
     )
 
 
-def recheck_local_session(db, principal, rules):
+def recheck_local_session(db, principal, rules, *, receipt=False):
     """Recheck the ticket and its parent after lock waits, without policy file I/O."""
     if not getattr(principal, "probe_binding", None):
         return
@@ -296,7 +296,7 @@ def recheck_local_session(db, principal, rules):
     if not cred or "proposals:write" not in cred.scopes:
         policy.deny(principal.space_id, "dispatch", "PROBE_ENROLLMENT_REVOKED")
     policy.binding(principal, rules)
-    if not rules.judge_channels.probe:
+    if not receipt and not rules.judge_channels.probe:
         policy.deny(principal.space_id, "dispatch", "EXTERNAL_GATE_DISABLED")
 
 
@@ -319,7 +319,7 @@ def _lock_confirmation(db, sub, sender):
         sender.owner_user_id,
     ):
         policy.deny(space, "dispatch", "DISPATCH_CHANGED")
-    lock_space(db, space)
+    lock_judge_budget(db, space, lock_space)
     return sender
 
 
@@ -440,8 +440,21 @@ def receipt_operator(db, principal, sender, sub):
         != getattr(principal, "probe_binding", None)
     ):
         policy.deny(sub.space_id, "report", "SUBMITTER_IDENTITY_MISMATCH")
+    recheck_receipt(db, principal)
     return check_operator(
         principal, sender.kind, sender.label, receipt=True, required=True
+    )
+
+
+def recheck_receipt(db, principal):
+    """A stopped lane can settle a valid pickup. A revoked identity cannot."""
+    if not getattr(principal, "probe_binding", None):
+        return
+    current = db.info.get("judge_policy_guard")
+    if not current or not current():
+        policy.deny(principal.space_id, "report", "PROBE_ENROLLMENT_REVOKED")
+    recheck_local_session(
+        db, principal, policy.policy(principal.space_id), receipt=True
     )
 
 

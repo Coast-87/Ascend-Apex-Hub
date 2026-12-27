@@ -61,10 +61,15 @@ def _invoke(fn, *args, **kwargs):
     return fn(*args, **filtered)
 
 
-def _call_service(session: Session, fn, *args, commit: bool = False, **kwargs):
+def _call_service(
+    session: Session, fn, *args, commit: bool = False, before_commit=None, **kwargs
+):
     try:
         result = _invoke(fn, *args, **kwargs)
         if commit:
+            if before_commit is not None:
+                session.flush()
+                before_commit()
             session.commit()
         return result
     except ApiError:
@@ -1589,6 +1594,11 @@ def judge_report_submission(
         error_message=body.error_message,
         actor_name=_actor_name(principal),
         commit=True,
+        # Settlement may wait on the attempt, submitter or operator after locking
+        # the submission. Reject the whole transaction before exposing its result.
+        before_commit=(lambda: judge_channels.recheck_receipt(session, principal))
+        if principal.probe_binding
+        else None,
     )
 
 

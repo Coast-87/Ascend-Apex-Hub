@@ -449,3 +449,279 @@ def test_check_only_requires_local_cookie_for_builtin_submitter(tmp_path, monkey
     )
     with pytest.raises(edge.EdgeError, match="SESSION_INVALID"):
         edge.run_edge_loop(args)
+
+
+def _while_blocked(s, block, request, change):
+    """Only mutate after PostgreSQL confirms that the API is waiting on our tx."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy import text
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with Session(s.engine) as blocker, blocker.begin():
+            block(blocker)
+            future = worker.submit(request)
+            until = time.monotonic() + 8
+            while not blocker.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
+                    "WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))"
+                )
+            ):
+                assert not future.done() and time.monotonic() < until, (
+                    "lock not reached"
+                )
+                blocker.execute(text("SELECT pg_stat_clear_snapshot()"))
+                time.sleep(0.01)
+            change(blocker)
+        return future.result(timeout=8)
+
+
+@pytest.mark.parametrize("stage", ["pickup", "confirm"])
+@pytest.mark.parametrize("change", ["revision", "grant", "closed", "unchanged"])
+def test_deployment_change_while_waiting_for_budget(
+    scenario, monkeypatch, stage, change
+):
+    from test_judge_channels import _no_authorization
+
+    from app.platform.probe_plans import lock_space
+
+    s = scenario
+    p = local_enroll(s, monkeypatch)
+    p.headers = issue(s, p)
+    queue(s, p)
+    register(s, p)
+    if stage == "confirm":
+        pickup(s, p)
+
+    def request():
+        if stage == "confirm":
+            return s.c.post(p.route + "/confirm", headers=p.headers)
+        return s.c.post(p.poll, headers=p.headers, json={"protocol": "judge-v1"})
+
+    def change_policy(_):
+        if change == "revision":
+            s.rules["revision"] = str(uuid4())
+        elif change == "grant":
+            del s.rules["subjects"][p.member]["probe_enrollment"]
+        elif change == "closed":
+            s.rules["judge_channels"]["probe"] = False
+        s.save()
+
+    result = _while_blocked(
+        s, lambda db: lock_space(db, s.space), request, change_policy
+    )
+    if change == "unchanged":
+        assert result.status_code == 200
+        assert result.json()["confirmed" if stage == "confirm" else "job"]
+    else:
+        assert result.status_code == 403
+    with Session(s.engine) as db:
+        sub = db.get(JudgeSubmission, p.row)
+        attempt = db.get(ProbeAttempt, p.row)
+        if stage == "pickup" and change != "unchanged":
+            assert sub.queue_status == "queued" and sub.submitter_id is None
+            assert attempt is None
+            assert not db.scalar(
+                select(ProbeEvent.id).where(
+                    ProbeEvent.space_id == s.space,
+                    ProbeEvent.kind == "judge_transition",
+                )
+            )
+        elif change == "unchanged":
+            assert sub.queue_status == "dispatched" and attempt.state == "uncertain"
+            assert bool(
+                db.scalar(
+                    select(ProbeEvent.id).where(
+                        ProbeEvent.space_id == s.space, ProbeEvent.kind == "judge_send"
+                    )
+                )
+            ) == (stage == "confirm")
+        else:
+            _no_authorization(s, p)
+
+
+@pytest.mark.parametrize("change", ["revoked", "scope", "expired", "still_valid"])
+@pytest.mark.parametrize("blocked_row", ["submission", "operator"])
+def test_closed_channel_receipt_waits_for_row_then_checks_parent(
+    scenario, monkeypatch, change, blocked_row
+):
+    from sqlalchemy import func
+
+    from app.platform.models import OpState
+
+    s = scenario
+    p = local_enroll(s, monkeypatch)
+    p.headers = issue(s, p)
+    queue(s, p)
+    register(s, p)
+    pickup(s, p)
+    assert s.c.post(p.route + "/confirm", headers=p.headers).json()["confirmed"]
+    s.rules["judge_channels"]["probe"] = False
+    s.save()
+    receipt = issue(s, p, receipt_only=True)
+
+    def change_key(db):
+        cred = db.get(AgentCredential, UUID(p.member))
+        if change == "revoked":
+            cred.revoked_at = func.now()
+        elif change == "scope":
+            cred.scopes = ["knowledge:read"]
+        elif change == "expired":
+            cred.expires_at = func.now()
+
+    def hold_row(db):
+        if blocked_row == "submission":
+            db.get(JudgeSubmission, p.row, with_for_update=True)
+        else:
+            assert db.scalar(
+                select(OpState)
+                .where(OpState.space_id == s.space, OpState.op_slug == s.op)
+                .with_for_update()
+            )
+
+    result = _while_blocked(
+        s,
+        hold_row,
+        lambda: s.c.post(
+            p.route + "/report",
+            headers=receipt,
+            json={"status": "Pass", "submission_id": "synthetic-wait"},
+        ),
+        change_key,
+    )
+    with Session(s.engine) as db:
+        sub = db.get(JudgeSubmission, p.row)
+        attempt = db.get(ProbeAttempt, p.row)
+        node = db.get(JudgeSubmitter, sub.submitter_id)
+        if change == "still_valid":
+            assert result.status_code == 200
+            assert (sub.queue_status, attempt.state, node.daily_used) == (
+                "completed",
+                "consumed",
+                1,
+            )
+        else:
+            assert result.status_code == 403
+            assert (sub.queue_status, attempt.state, node.daily_used) == (
+                "dispatched",
+                "uncertain",
+                0,
+            )
+            assert not sub.submission_id and not sub.status and not attempt.receipt_key
+            assert not node.last_submit_at and not db.scalar(
+                select(ProbeEvent.id).where(
+                    ProbeEvent.space_id == s.space,
+                    ProbeEvent.kind == "judge_transition",
+                    ProbeEvent.payload["state"].astext == "consumed",
+                )
+            )
+
+
+@pytest.mark.parametrize("skip", ["skip_operator", "skip_row"])
+def test_skipped_dispatch_does_not_keep_space_lock(scenario, monkeypatch, skip):
+    from copy import copy
+
+    from sqlalchemy import text
+
+    from app.platform import judge, material_policy, probe_budget
+    from app.platform.models import OpSnapshot, OpState
+    from app.platform.probe_plans import digest
+    from app.platform.snapshots import SnapshotStore, make_tarball_from_files
+
+    s = scenario
+    p = local_enroll(s, monkeypatch)
+    p.headers = issue(s, p)
+    register(s, p)
+    queue(s, p)
+    first = p.row
+    other = copy(s)
+    other.op = "02-confusiontransposed"
+    with Session(s.engine) as db, db.begin():
+        if skip == "skip_operator":
+            now = judge._utcnow()
+            db.add(
+                ProbeEvent(
+                    space_id=s.space,
+                    task_id=first,
+                    actor_id=UUID(p.member),
+                    revision=1,
+                    kind="limit",
+                    event_key=digest(now.date().isoformat(), "operator", s.op),
+                    payload={"limit": 0},
+                )
+            )
+        else:
+            row = db.get(JudgeSubmission, first)
+            sender = db.scalar(
+                select(JudgeSubmitter).where(JudgeSubmitter.space_id == s.space)
+            )
+            assert (
+                probe_budget.reserve_dispatch(db, row, sender, judge._utcnow())
+                == "reserved"
+            )
+        name, sha = s.storage.save_snapshot(
+            str(s.space),
+            other.op,
+            1,
+            tarball_bytes=make_tarball_from_files({"base.cpp": b"base"}),
+        )
+        snap = OpSnapshot(
+            space_id=s.space,
+            op_slug=other.op,
+            rev=1,
+            archive_path=name,
+            archive_sha256=sha,
+        )
+        db.add(snap)
+        db.flush()
+        state = db.scalar(
+            select(OpState).where(
+                OpState.space_id == s.space, OpState.op_slug == other.op
+            )
+        )
+        state.best_snapshot_id = snap.id
+        state.base_rev = 1
+    queue(other, p)
+    decisions = []
+    checks = []
+    reserve = probe_budget.reserve_dispatch
+
+    def observe(db, sub, *args, **kwargs):
+        answer = reserve(db, sub, *args, **kwargs)
+        decisions.append((sub.id, answer))
+        return answer
+
+    monkeypatch.setattr(probe_budget, "reserve_dispatch", observe)
+
+    def monitor(obj, attr):
+        original = getattr(obj, attr)
+
+        def read(*args, **kwargs):
+            if len(decisions) == 1:
+                with Session(s.engine) as observer, observer.begin():
+                    checks.append(
+                        (
+                            attr,
+                            observer.scalar(
+                                text(
+                                    "SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"
+                                ),
+                                {"name": f"probe-budget:{s.space}"},
+                            ),
+                        )
+                    )
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(obj, attr, read)
+
+    monitor(material_policy, "policy")
+    monitor(SnapshotStore, "read_snapshot")
+    pickup(s, p)
+    assert decisions == [(first, skip), (p.row, "reserved")]
+    assert {kind for kind, _ in checks} == {"policy", "read_snapshot"}
+    assert all(free for _, free in checks), checks
+    with Session(s.engine) as db:
+        assert db.get(JudgeSubmission, first).queue_status == "queued"
+        assert db.get(ProbeAttempt, p.row).state == "uncertain"

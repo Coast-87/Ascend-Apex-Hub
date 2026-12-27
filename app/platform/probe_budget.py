@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, func, or_, select
 
 from app.platform.models import JudgeSubmission, OpConfig, ProbeAttempt, ProbeEvent
-from app.platform.probe_plans import OPEN, check, digest, lock_space
+from app.platform.probe_plans import OPEN, check, digest, lock_judge_budget, lock_space
 
 PENDING = "PENDING_RECONCILIATION"
 
@@ -170,7 +170,7 @@ def reserve_dispatch(
     """All existing Judge paths go through this final dequeue, including retries."""
     if daily_used_on(submitter, now) >= submitter.daily_limit:
         return "blocked"
-    lock_space(db, sub.space_id)
+    lock_judge_budget(db, sub.space_id, lock_space)
     # Two different main nodes can lock different queue rows before either reserves.
     # Recheck under the same space lock held through the dispatch commit.
     if sub.target_kind == "main" and db.scalar(
