@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -58,6 +60,8 @@ VALID_CURATION_STATUSES = frozenset(
     {"pending_curate", "ready_review", "auto_submitted", "approved", "dismissed"}
 )
 _PROTECTED_ENFORCEMENTS = frozenset({"hard_ban", "protected_rule"})
+_RECONCILIATION_KINDS = frozenset({"MERGE_DUPLICATES", "SPLIT_CONFLICT_SCOPE"})
+_MERGE_SIMILARITY_PERCENT = 72
 
 
 def _utcnow() -> datetime:
@@ -185,7 +189,7 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     inter = len(a & b)
     if inter == 0:
         return 0.0
-    return inter / len(a | b)
+    return inter / (len(a) + len(b) - inter)
 
 
 def _serialize_item(item: KbCurationItem) -> dict[str, Any]:
@@ -855,6 +859,19 @@ def _ensure_audit_proposal(
     return ev_ids
 
 
+def _require_reconciliation(item: KbCurationItem, note: str, now: datetime) -> None:
+    draft = dict(item.draft_payload_json or {})
+    draft["auto_publish_blocked"] = True
+    draft["auto_publish_block_reason"] = "MANUAL_RECONCILIATION_REQUIRED"
+    item.draft_payload_json = draft
+    if not (item.status == "approved" and item.proposal_id is not None):
+        item.status = "ready_review"
+    item.review_note = (
+        note or "合并/拆域建议需针对多条现行知识做显式修订，不走自动新增发布"
+    )[:500]
+    item.updated_at = now
+
+
 def _auto_publish_curation_item(
     session: Session,
     item: KbCurationItem,
@@ -875,16 +892,8 @@ def _auto_publish_curation_item(
 
     now = _utcnow()
     # 0. Merge/Split suggestions require dedicated multi-entry reconciliation; do not silent-dedupe
-    if item.curation_kind in {"MERGE_DUPLICATES", "SPLIT_CONFLICT_SCOPE"}:
-        draft["auto_publish_blocked"] = True
-        draft["auto_publish_block_reason"] = "MANUAL_RECONCILIATION_REQUIRED"
-        item.draft_payload_json = draft
-        if not (item.status == "approved" and item.proposal_id is not None):
-            item.status = "ready_review"
-        item.review_note = (
-            note or "合并/拆域建议需针对多条现行知识做显式修订，不走自动新增发布"
-        )[:500]
-        item.updated_at = now
+    if item.curation_kind in _RECONCILIATION_KINDS:
+        _require_reconciliation(item, note, now)
         session.flush()
         return False
 
@@ -1638,6 +1647,53 @@ def approve_curation_item(
     return {**_serialize_item(item), "proposal_id": str(prop_id), "replayed": False}
 
 
+def _duplicate_pairs(
+    entries: list[ReleaseEntry], tokens: list[set[str]]
+) -> Iterator[tuple[int, int, float]]:
+    """Exact Jaccard join, in the original snapshot pair order."""
+    # A match at 0.72 can miss at most floor(0.28 * n) tokens from
+    # either side. In a common ordering, the first shared token must
+    # therefore occur in both prefixes. Rare words prune the most pairs.
+    frequencies = Counter(word for words in tokens for word in words)
+    postings: dict[str, list[int]] = defaultdict(list)
+    prefixes = {}
+    for i, words in enumerate(tokens):
+        if entries[i].enforcement in _PROTECTED_ENFORCEMENTS or len(words) < 3:
+            continue
+        length = len(words) * (100 - _MERGE_SIMILARITY_PERCENT) // 100 + 1
+        prefix = sorted(words, key=lambda word: (frequencies[word], word))[:length]
+        prefixes[i] = prefix
+        for word in prefix:
+            postings[word].append(i)
+
+    for i, prefix in prefixes.items():
+        candidates = {j for word in prefix for j in postings[word] if j > i}
+        category = entries[i].payload.get("category")
+        for j in sorted(candidates):
+            if category != entries[j].payload.get("category"):
+                continue
+            sim = _jaccard(tokens[i], tokens[j])
+            if sim >= _MERGE_SIMILARITY_PERCENT / 100:
+                yield i, j, sim
+
+
+def _opposing_pairs(claims: list[dict]) -> Iterator[tuple[int, int]]:
+    """Pair opposite effects on a common predicate, including protected rules."""
+    opposite = {"improvement": "regression", "regression": "improvement"}
+    groups: dict[tuple[str, str], list[int]] = defaultdict(list)
+    keys = []
+    for i, claim in enumerate(claims):
+        predicate = str(claim.get("predicate") or "").lower()
+        effect = str(claim.get("effect") or "")
+        keys.append((predicate, effect))
+        groups[predicate, effect].append(i)
+    for i, (predicate, effect) in enumerate(keys):
+        if effect in opposite:
+            matches = groups.get((predicate, opposite[effect]), ())
+            for j in matches[bisect_right(matches, i) :]:
+                yield i, j
+
+
 def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, Any]:
     """Periodic KB curator scan generating cross-op, merge, split-scope, and stale proposals.
 
@@ -1645,6 +1701,31 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
     """
     created: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
+
+    # Pair suggestions never advance a release. Check only this bounded set
+    # of keys, including previously dismissed rows, and retain snapshot order.
+    suggestions: dict[str, KbCurationItem] = {}
+
+    def _flush_suggestions() -> None:
+        if not suggestions:
+            return
+        existing = session.scalars(
+            select(KbCurationItem.dedupe_key).where(
+                KbCurationItem.space_id == space_id,
+                KbCurationItem.dedupe_key.in_(suggestions.keys()),
+            )
+        )
+        for key in existing:
+            suggestions.pop(key, None)
+        if _auto_publish_enabled():
+            for row in suggestions.values():
+                _require_reconciliation(row, "", _utcnow())
+        session.add_all(suggestions.values())
+        session.flush()
+        for row in suggestions.values():
+            created.append(_serialize_item(row))
+            counts[row.curation_kind] += 1
+        suggestions.clear()
 
     def _add_if_new(
         *,
@@ -1658,16 +1739,6 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
         confidence: str = "medium",
     ) -> None:
         dkey = _dedupe_key(space_id, kind, op_slug, anchor)
-        exists_row = session.scalar(
-            select(KbCurationItem.id)
-            .where(
-                KbCurationItem.space_id == space_id,
-                KbCurationItem.dedupe_key == dkey,
-            )
-            .limit(1)
-        )
-        if exists_row is not None:
-            return
         row = KbCurationItem(
             space_id=space_id,
             op_slug=op_slug[:80],
@@ -1682,6 +1753,23 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
             dedupe_key=dkey,
             created_by="kb_curator",
         )
+        if kind in _RECONCILIATION_KINDS:
+            # Supplying the UUID lets SQLAlchemy batch INSERT RETURNING.
+            row.id = uuid4()
+            suggestions.setdefault(dkey, row)
+            if len(suggestions) >= 500:
+                _flush_suggestions()
+            return
+        exists_row = session.scalar(
+            select(KbCurationItem.id)
+            .where(
+                KbCurationItem.space_id == space_id,
+                KbCurationItem.dedupe_key == dkey,
+            )
+            .limit(1)
+        )
+        if exists_row is not None:
+            return
         session.add(row)
         session.flush()
         if _auto_publish_enabled():
@@ -1745,110 +1833,84 @@ def run_periodic_curation_scan(session: Session, space_id: UUID) -> dict[str, An
     head = get_head(session, space_id)
     if head.head_seq > 0:
         entries = load_snapshot(session, space_id, release_seq=head.head_seq)
-        token_cache = []
+        claims = []
+        tokens = []
         for entry in entries:
-            claim = (
-                entry.payload.get("claim")
-                if isinstance(entry.payload.get("claim"), dict)
-                else {}
+            claim = entry.payload.get("claim")
+            if not isinstance(claim, dict):
+                claim = {}
+            claims.append(claim)
+            tokens.append(
+                _tokenize_text(
+                    str(claim.get("statement") or "")
+                    + " "
+                    + str(claim.get("predicate") or "")
+                )
             )
-            tokens = _tokenize_text(
-                str(claim.get("statement") or "")
-                + " "
-                + str(claim.get("predicate") or "")
-            )
-            token_cache.append((entry, claim, tokens))
 
-        # 2a. Merge near-duplicates (same category & enforcement, non-protected)
-        for i in range(len(token_cache)):
-            e1, c1, t1 = token_cache[i]
-            if e1.enforcement in _PROTECTED_ENFORCEMENTS or len(t1) < 3:
-                continue
-            for j in range(i + 1, len(token_cache)):
-                e2, c2, t2 = token_cache[j]
-                if e2.enforcement in _PROTECTED_ENFORCEMENTS or len(t2) < 3:
-                    continue
-                if e1.payload.get("category") != e2.payload.get("category"):
-                    continue
-                sim = _jaccard(t1, t2)
-                if sim >= 0.72:
-                    pair = sorted([str(e1.entry_id), str(e2.entry_id)])
-                    _add_if_new(
-                        kind="MERGE_DUPLICATES",
-                        op_slug=str(
-                            (e1.payload.get("scope") or {}).get("operator") or ""
-                        ),
-                        anchor=":".join(pair),
-                        title=f"[去重合并] 相似条目合并建议（相似度 {sim:.2f}）",
-                        draft_payload={
-                            "category": str(
-                                e1.payload.get("category") or "optimization"
-                            ),
-                            "claim": dict(c1),
-                            "scope": dict(e1.payload.get("scope") or {}),
-                            "similarity": round(sim, 3),
-                            "merged_evidence_count": len(
-                                set(e1.evidence_ids) | set(e2.evidence_ids)
-                            ),
-                        },
-                        evidence_payload={
-                            "source_type": "duplicate_detection",
-                            "entry_a": str(e1.entry_id),
-                            "entry_b": str(e2.entry_id),
-                            "union_evidence_ids": sorted(
-                                {str(x) for x in e1.evidence_ids}
-                                | {str(x) for x in e2.evidence_ids}
-                            ),
-                        },
-                        target_entry_ids=pair,
-                        confidence="medium",
-                    )
+        # 2a. Merge near-duplicates in the same category.
+        for i, j, sim in _duplicate_pairs(entries, tokens):
+            e1, e2, c1 = entries[i], entries[j], claims[i]
+            pair = sorted([str(e1.entry_id), str(e2.entry_id)])
+            _add_if_new(
+                kind="MERGE_DUPLICATES",
+                op_slug=str((e1.payload.get("scope") or {}).get("operator") or ""),
+                anchor=":".join(pair),
+                title=f"[去重合并] 相似条目合并建议（相似度 {sim:.2f}）",
+                draft_payload={
+                    "category": str(e1.payload.get("category") or "optimization"),
+                    "claim": dict(c1),
+                    "scope": dict(e1.payload.get("scope") or {}),
+                    "similarity": round(sim, 3),
+                    "merged_evidence_count": len(
+                        set(e1.evidence_ids) | set(e2.evidence_ids)
+                    ),
+                },
+                evidence_payload={
+                    "source_type": "duplicate_detection",
+                    "entry_a": str(e1.entry_id),
+                    "entry_b": str(e2.entry_id),
+                    "union_evidence_ids": sorted(
+                        {str(x) for x in e1.evidence_ids}
+                        | {str(x) for x in e2.evidence_ids}
+                    ),
+                },
+                target_entry_ids=pair,
+                confidence="medium",
+            )
 
         # 2b. Split conflict scope (opposite effects on overlapping scopes)
-        for i in range(len(token_cache)):
-            e1, c1, _ = token_cache[i]
-            eff1 = str(c1.get("effect") or "")
-            if not eff1:
-                continue
-            for j in range(i + 1, len(token_cache)):
-                e2, c2, _ = token_cache[j]
-                eff2 = str(c2.get("effect") or "")
-                if {eff1, eff2} != {"improvement", "regression"}:
-                    continue
-                if (
-                    str(c1.get("predicate") or "").lower()
-                    != str(c2.get("predicate") or "").lower()
-                ):
-                    continue
-                s1 = e1.payload.get("scope") or {}
-                s2 = e2.payload.get("scope") or {}
-                overlap = scope_overlap(s1, s2)
-                if overlap in (Overlap.OVERLAP, Overlap.UNKNOWN):
-                    pair = sorted([str(e1.entry_id), str(e2.entry_id)])
-                    _add_if_new(
-                        kind="SPLIT_CONFLICT_SCOPE",
-                        op_slug=str(s1.get("operator") or ""),
-                        anchor=":".join(pair),
-                        title=f"[冲突拆域] '{c1.get('predicate')}' 存在正反例区间重叠",
-                        draft_payload={
-                            "category": str(
-                                e1.payload.get("category") or "optimization"
-                            ),
-                            "claim": dict(c1),
-                            "scope": dict(s1),
-                            "conflict_scope": dict(s2),
-                            "overlap_status": overlap.value,
-                            "when_not_to_apply": "与反例作用域相交前需先拆分为互斥区间",
-                        },
-                        evidence_payload={
-                            "source_type": "conflict_detection",
-                            "overlap": overlap.value,
-                            "entry_a": str(e1.entry_id),
-                            "entry_b": str(e2.entry_id),
-                        },
-                        target_entry_ids=pair,
-                        confidence="high" if overlap == Overlap.OVERLAP else "medium",
-                    )
+        for i, j in _opposing_pairs(claims):
+            e1, e2, c1 = entries[i], entries[j], claims[i]
+            s1 = e1.payload.get("scope") or {}
+            s2 = e2.payload.get("scope") or {}
+            overlap = scope_overlap(s1, s2)
+            if overlap in (Overlap.OVERLAP, Overlap.UNKNOWN):
+                pair = sorted([str(e1.entry_id), str(e2.entry_id)])
+                _add_if_new(
+                    kind="SPLIT_CONFLICT_SCOPE",
+                    op_slug=str(s1.get("operator") or ""),
+                    anchor=":".join(pair),
+                    title=f"[冲突拆域] '{c1.get('predicate')}' 存在正反例区间重叠",
+                    draft_payload={
+                        "category": str(e1.payload.get("category") or "optimization"),
+                        "claim": dict(c1),
+                        "scope": dict(s1),
+                        "conflict_scope": dict(s2),
+                        "overlap_status": overlap.value,
+                        "when_not_to_apply": "与反例作用域相交前需先拆分为互斥区间",
+                    },
+                    evidence_payload={
+                        "source_type": "conflict_detection",
+                        "overlap": overlap.value,
+                        "entry_a": str(e1.entry_id),
+                        "entry_b": str(e2.entry_id),
+                    },
+                    target_entry_ids=pair,
+                    confidence="high" if overlap == Overlap.OVERLAP else "medium",
+                )
+
+        _flush_suggestions()
 
     # 3. Deprecate stale dynamic rules (RuleEffectiveness only holds DO/AVOID dynamic rules)
     stale_rules = list(

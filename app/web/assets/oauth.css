@@ -1,0 +1,17 @@
+.auth-card, .bar-inner { overflow-wrap: anywhere; }
+.auth-card { width: min(490px, var(--wrap)); }
+.auth-card h1 { margin-bottom: 16px; }
+.auth-card p { color: var(--copy); }
+.auth-card code {
+  display: block;
+  background: var(--ground);
+  border-radius: 10px;
+  padding: 12px;
+  margin-bottom: 22px;
+}
+.bar-inner span { text-align: right; color: var(--muted); }
+.form-input { font: inherit; color: inherit; }
+.actions { display: flex; gap: 12px; }
+.actions button { flex: 1; margin: 0; height: 46px; border-radius: 10px; }
+.actions button[value=deny] { border: 1px solid var(--edge); }
+.actions button[value=deny]:hover { background: var(--ground); }

@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import mcp_oauth
 from app.api.maintainer import Maintainer
 from app.auth import (
     SCOPES,
@@ -257,7 +258,13 @@ def current_user(request: Request, response: Response, session: Database):
     identity = resolve_session_cookie(request, session)
     if identity is None:
         return {"authenticated": False, "user": None, "workspaces": []}
-    return _session_payload(identity)
+    payload = _session_payload(identity)
+    if origin := mcp_oauth.issuer():
+        payload["mcp_oauth"] = {
+            "resource": origin + mcp_oauth.RESOURCE_PATH,
+            "google_redirects": mcp_oauth.google_redirects_enabled(),
+        }
+    return payload
 
 
 @router.post("/auth/switch-workspace")

@@ -16,6 +16,10 @@ PostgreSQL 是 Hub 共享知识的权威数据源。REST 和 MCP 共用应用服
 flowchart LR
     CLI[Skill CLI 与 SQLite outbox] --> REST[FastAPI 与空间认证]
     MCP[MCP stdio] --> REST
+    Gemini[Gemini 客户端] --> OAuth[Hub OAuth 授权与同意]
+    OAuth --> PG
+    Gemini --> Remote[远程 MCP 与 Agent 身份校验]
+    Remote --> PG
     REST --> PG[(PostgreSQL)]
     PG --> GOV[租约治理与复验]
     GOV --> PUB[按空间串行发布]
@@ -30,6 +34,10 @@ flowchart LR
 | 发布 | 发布协调器锁定空间并重检 head、撤销 epoch 和策略版本。发布版本、快照文件和 outbox 事件同事务提交。撤销跨旧版本生效，回滚向前生成新序号。 |
 | Skill 接入 | 独立 CLI 用 SQLite 先落盘再发送，验证签名和文件摘要后切换快照。MCP 以本地 stdio 暴露受限 REST 操作。 |
 | 治理 | 证据校验、条件范围、独立复验和保护规则由确定性规则处理。相交或不明冲突保留复验任务，由同空间团队在具备匹配条件时领取。 |
+
+## 远程 MCP 委托授权
+
+[`0039_mcp_oauth`](mcp-oauth.md) 将客户端、授权和凭证分别存入 PostgreSQL。授权固定客户端、资源、空间、战队、用户、Agent 和同意的权限。授权码、客户端密钥和令牌仅存摘要。API 角色按事务局部的客户端 ID 或凭证摘要读取对应记录，不能枚举授权。浏览器只能选择本人在当前战队的 Agent，使用令牌时重新检查账号、成员关系、Agent 和材料策略。普通 REST、stdio 和后台进程继续使用原身份。
 
 ## 受控试运行前的交付条件
 

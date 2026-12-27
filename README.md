@@ -47,7 +47,7 @@ flowchart LR
 
     subgraph Platform["Ascend Apex Platform 控制面 (Zero-LLM)"]
         API["FastAPI REST + SSE (/api/v1/*) + Remote MCP (/api/mcp)"]
-        Web["3-Tab 战队工作台 (/login · /join/:code · /manage)"]
+        Web["战队工作台 (/login · /join/:code · /manage)"]
         PG[("PostgreSQL 17 + RLS (apex.space_id / apex.team_id)")]
         Snap["不可变快照库 (SHA-256 + 防穿越)"]
         Engine["确定性引擎: 排榜去噪 · 分桶租约 · CAS · 相关性门禁 · 6门禁 Skill 热演化"]
@@ -57,7 +57,7 @@ flowchart LR
         Engine --> Snap
     end
 
-    MCPClient -->|"Streamable HTTP + Bearer apx_..."| API
+    MCPClient -->|"Streamable HTTP + OAuth / Agent Token"| API
     NPU -->|"轮询 EvalJob / 回传门禁与 PMU"| API
     Sub -->|"轮询仲裁队列 / 回传得分与 h/v"| API
 ```
@@ -71,24 +71,53 @@ flowchart LR
 
 ---
 
-## 🖥️ 3-Tab 战队工作台
+## 🖥️ 战队工作台
 
-服务启动后访问 `http://127.0.0.1:8000`（默认自动跳转 `/login` 或 `/manage`）：
+服务启动后访问 `http://127.0.0.1:8000`，默认自动跳转到 `/login` 或 `/manage`。
 
 | 路由 / Tab | 核心能力 |
 |---|---|
 | `/login` | 战队账号密码登录（`HttpOnly` Session Cookie + CSRF 防护） |
 | `/join/{code}` | 邀请链接公开预览目标战队/角色，成员自助注册并自动登录 |
-| `/manage` · **Tab 1 冲榜进度** | 5 指标 KPI 条、10 题 ROI 战局矩阵（含去噪榜首、路线轨道与分桶阶梯抽屉、本地/线上相关性散点）、SSE 实时动态流 |
-| `/manage` · **Tab 2 算力与提测** | NPU 算力池状态（`team_shared` / `personal_only`）、主号/探针本地提测端健康度与 Cookie 到期预警、实验与提测流水（支持 Diff 预览与队长手动回滚） |
-| `/manage` · **Tab 3 战队与知识库** | 成员列表、邀请链接签发/撤销、单题自动化策略与回滚保护锁解除、Skill 热更新观测台（生效规则效用表 / CANARY 灰度 / NPU A/B 冲突仲裁 / 紧急回滚） |
-| **全局「30 秒一键接入」弹窗** | 零 Scope 勾选一键签发 `apx_...` 凭证（`POST /api/v1/onboarding/quick-token`），用于 MCP、Skill 同步和 NPU。提测页单独核对通道，仅引用部署方专用令牌 |
+| `/manage` 或 `/manage#welcome` · **首页** | 分时问候、城市天气、战队指标、今日简报、工单和动态。可回到当前战队上次访问的模块 |
+| `/manage#home` · **战队总览** | 排名与分数、算子战局矩阵、路线轨道与分桶阶梯抽屉、本地与线上相关性、实时动态流 |
+| `/manage#ai` · **AI 指挥台** | 按算子查看工单、审批与验收、探针和团队约定 |
+| `/manage#kb` · **知识库** | 查询知识、复核候选与证据、查看规则与 Skill 热更新 |
+| `/manage#compute` · **算力与流水** | NPU 算力池、主号与探针提测端健康度、Cookie 到期预警、实验与提测流水 |
+| `/manage#settings` · **设置与成员** | 管理成员、邀请链接、自动化策略与接入权限 |
+| **全局「30 秒一键接入」弹窗** | 零 Scope 勾选一键签发 `apx_...` 凭证（`POST /api/v1/onboarding/quick-token`），用于 MCP、Skill 同步和 NPU。Gemini OAuth 可免填密钥接入。提测页单独核对通道，仅引用部署方专用令牌 |
+
+### 首页数据与时间
+
+登录后，`GET /api/v1/welcome?city=shenzhen` 返回北京时间、问候语、场景和天气。问候语在 06:00、11:00、14:00、18:00 切换，06:00 至 18:00 显示白天场景。临时切换场景仅对当前页面生效，到下一次昼夜切换时恢复自动模式。
+
+天气默认显示深圳，可选 16 座城市，浏览器按账号保存选择。服务端通过 HTTPS 向 `api.open-meteo.com` 发送预设的城市中心坐标，不请求设备定位。各城市的天气缓存 10 分钟。上游故障时，首页会标注仍在使用的缓存，只保留当天一小时内的数据，并在约一分钟后重试。无可用数据时，天气栏提示暂不可用，战队功能照常工作。部署前请核对 [Open-Meteo 数据说明](https://open-meteo.com/en/docs) 和 [免费接口使用条款](https://open-meteo.com/en/terms)。
+
+首页与战队总览共用 `GET /api/v1/workflow/overview`。排名、总分、提测配额和动态按当前工作空间读取，趋势线只使用已有记录。`GET /api/v1/dashboard` 补充 910B 在线数量和工单。具备维护权限的成员可以进入审批和验收流程，其他成员仅可查看。切换工作空间后，旧标签页的工作空间标识如果与当前会话不一致，服务端会拒绝请求，前端随后重新载入。
 
 ---
 
 ## 🔌 Remote Streamable HTTP MCP 接口
 
-控制面内置 **Streamable HTTP MCP Server**，直接挂载在 **`/api/mcp`**（无需本地部署 `mcp_bridge`），所有请求均通过 `Authorization: Bearer apx_...` 鉴权并强制执行 RLS：
+控制面在 **`/api/mcp`** 提供 Streamable HTTP，支持 OAuth 2.0 授权码流程和原有 Agent Token。两条路径都执行空间隔离、工具权限和[材料策略](docs/material-policy.md)。
+
+### Gemini OAuth 2.0
+
+服务端升级到 `0039_mcp_oauth`，将 `APEX_MCP_OAUTH_ISSUER` 设为 Hub 的 HTTPS 源地址并重启 API。工作台「一键接入 → Gemini OAuth」会显示免填密钥的配置。将以下内容合并到 `~/.gemini/settings.json`，替换示例域名，在 Gemini CLI 中执行 `/mcp auth ascend-apex`。
+
+```json
+{
+  "mcpServers": {
+    "ascend-apex": { "httpUrl": "https://your-hub.example.com/api/mcp" }
+  }
+}
+```
+
+浏览器登录 Hub，核对回调地址，选择本人名下已获准的 Agent。默认只读，写入需要另行勾选。Gemini 网页版另需启用 Google 回调。详见[部署、网页版接入和撤销](docs/mcp-oauth.md)。
+
+### Agent Token
+
+原有客户端可继续使用 Bearer 请求头。
 
 ```json
 {

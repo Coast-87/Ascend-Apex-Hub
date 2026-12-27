@@ -5,7 +5,7 @@ export const state = {
   activeWorkspace: null,
   workspaceEpoch: 0,
   isCaptain: false,
-  activeView: 'home',
+  activeView: 'welcome',
   overview: null,
   ops: [],
   rankDays: 7,
@@ -91,6 +91,14 @@ export function svgEl(tag, attrs = {}) {
   return node;
 }
 
+export function updateTaskBadge(result) {
+  const count = result?.board_count;
+  const badge = byId('nav-order-count');
+  badge.textContent = count > 99 ? '99+' : String(count ?? '');
+  badge.title = count ? `${count} 份工单` : '';
+  badge.hidden = !count;
+}
+
 export function tagEl(text, colorClass = 'c-muted') {
   return el('span', `tag ${colorClass}`, text);
 }
@@ -117,6 +125,11 @@ export async function copyText(text, label = '已复制') {
 export async function apiFetch(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
+  const user = state.me?.user?.user_id;
+  const workspace = state.activeWorkspace;
+  if (user && workspace && path.startsWith('/api/v1/')) {
+    headers['X-Apex-Workspace'] = `${user}/${workspace.space_id}/${workspace.team_id}`;
+  }
   if (method !== 'GET' && method !== 'HEAD') {
     headers['X-Apex-Requested-With'] = 'web';
   }
@@ -141,6 +154,9 @@ export async function apiFetch(path, options = {}) {
     data = await res.json().catch(() => null);
   }
   if (!res.ok) {
+    if (res.status === 403 && data?.code === 'SESSION_CHANGED') {
+      window.location.reload();
+    }
     let detailMsg = '';
     if (Array.isArray(data?.detail)) {
       detailMsg = data.detail

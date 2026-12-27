@@ -58,6 +58,7 @@ TASK_STATUSES = frozenset(
 ACTIVE_TASK_STATUSES = frozenset(
     {"proposed", "queued", "acknowledged", "running", "waiting_evidence"}
 )
+BOARD_TASK_STATUSES = ACTIVE_TASK_STATUSES | {"blocked"}
 PRESENCE_STATUSES = frozenset(
     {
         "idle",
@@ -1089,12 +1090,28 @@ def review_task(
     return _serialize_task(task)
 
 
+def count_board_tasks(session: Session, space_id: UUID) -> int:
+    """The navigation badge always covers the whole workspace."""
+    return (
+        session.scalar(
+            select(func.count())
+            .select_from(CommandCenterTask)
+            .where(
+                CommandCenterTask.space_id == space_id,
+                CommandCenterTask.status.in_(BOARD_TASK_STATUSES),
+            )
+        )
+        or 0
+    )
+
+
 def list_tasks(
     session: Session,
     space_id: UUID,
     *,
     op_slug: str | None = None,
     status: str | None = None,
+    board_only: bool = False,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
     stmt = select(CommandCenterTask).where(CommandCenterTask.space_id == space_id)
@@ -1102,6 +1119,9 @@ def list_tasks(
         stmt = stmt.where(CommandCenterTask.op_slug == _clean(op_slug, 80))
     if status:
         stmt = stmt.where(CommandCenterTask.status == status)
+    # Filter before limiting so that completed work cannot hide pending approvals.
+    if board_only:
+        stmt = stmt.where(CommandCenterTask.status.in_(BOARD_TASK_STATUSES))
     rows = list(
         session.scalars(
             stmt.order_by(

@@ -10,18 +10,26 @@
   <main class="app">
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="11" width="16" height="9" rx="2"/>
-            <path d="M8 11V8a4 4 0 0 1 8 0v3"/>
-          </svg>
-        </div>
+        <svg class="brand-mark" aria-hidden="true" viewBox="-400 -400 800 800" width="32" height="32">
+          <defs>
+            <linearGradient id="rise" x1="0" y1="1" x2=".6" y2=".15">
+              <stop stop-color="#59f4ff"/><stop offset=".45" stop-color="#029cff"/><stop offset="1" stop-color="#1125a2"/>
+            </linearGradient>
+            <linearGradient id="peak" x1=".12" y1="0" x2=".8" y2="1">
+              <stop stop-color="#69eeff"/><stop offset=".5" stop-color="#2263ff"/><stop offset="1" stop-color="#9c7aff"/>
+            </linearGradient>
+          </defs>
+          <path d="M-365 245L-105 -282C-62 -371 61 -371 105 -282L115 -253L-124 257Q-161 343 -244 343H-312Q-413 343 -365 245Z" fill="url(#rise)"/>
+          <path d="M-105 -282C-62 -371 61 -371 105 -282L365 245Q413 343 312 343H244Q161 343 124 257L-40 -93Q-77 -168 -156 -177Z" fill="url(#peak)"/>
+          <path d="M-105 -282C-62 -371 61 -371 105 -282L365 245Q413 343 312 343C177 334 108 -360 -104 -284Z" fill="white" opacity=".27"/>
+          <circle cy="244" r="73" fill="url(#rise)"/>
+        </svg>
         <div>
           <h1>CANNJudge 同步助手</h1>
-          <p class="subtitle">仅本机 127.0.0.1 · 零上云</p>
+          <p class="subtitle">仅同步至本机 127.0.0.1</p>
         </div>
       </div>
-      <span id="receiver-pill" class="pill pill-muted">
+      <span id="receiver-pill" class="pill pill-muted" role="status">
         <span class="pill-dot"></span>
         <span id="receiver-pill-text">检测中</span>
       </span>
@@ -34,7 +42,7 @@
 
     <section class="hero-card" aria-label="当前登录态">
       <div class="hero-top">
-        <div class="hero-status">
+        <div class="hero-status" role="status">
           <span id="hero-dot" class="status-dot"></span>
           <div>
             <div id="hero-title" class="hero-title">正在读取登录态…</div>
@@ -50,7 +58,7 @@
       </div>
 
       <div class="uid-row">
-        <label for="input-uid" class="uid-label">User ID</label>
+        <label for="input-uid" class="uid-label">用户 ID</label>
         <input id="input-uid" class="uid-input" type="text" placeholder="自动读取，也可手动填写" spellcheck="false" autocomplete="off">
       </div>
 
@@ -98,7 +106,7 @@
           <input id="input-port" type="number" min="1" max="65535" value="18765">
         </label>
         <div class="field field-token">
-          <span>配对口令（Bearer Token）</span>
+          <label for="input-token">配对口令（Bearer Token）</label>
           <div class="token-wrap">
             <input id="input-token" type="password" placeholder="粘贴口令或用自动启动获取" spellcheck="false" autocomplete="off">
             <button id="btn-eye" type="button" class="icon-btn icon-btn-sm" title="显示或隐藏口令" aria-label="显示或隐藏口令">
@@ -117,7 +125,7 @@
           <button id="btn-copy-install" type="button" class="mini-link">复制安装命令</button>
         </div>
         <p class="native-desc">
-          扩展 ID：<code id="ext-id-text">-</code>。终端执行一次安装命令并重载扩展后，即可直接点「启动接收器」免填口令。
+          当前扩展 ID 为 <code id="ext-id-text">-</code>。在终端执行安装命令并重载扩展，再点击「启动接收器」即可自动填写口令。
         </p>
       </div>
     </section>

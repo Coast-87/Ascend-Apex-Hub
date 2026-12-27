@@ -104,6 +104,7 @@ def start_receiver(cfg: dict[str, Any]) -> tuple[bool, str]:
     DEFAULT_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(cfg["python"]),
+        "-B",
         str(receiver_py),
         "--port",
         str(port),

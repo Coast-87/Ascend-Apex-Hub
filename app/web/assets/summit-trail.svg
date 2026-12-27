@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 440" preserveAspectRatio="none">
+  <defs><linearGradient id="fade"><stop stop-color="white" stop-opacity="0"/><stop offset=".24" stop-color="white"/></linearGradient><mask id="mask"><rect x="470" width="690" height="440" fill="url(#fade)"/></mask></defs>
+  <g mask="url(#mask)">
+     <defs><linearGradient id="routeInk"><stop offset="0" stop-color="#2577ff" stop-opacity="0"/><stop offset=".23" stop-color="#2577ff"/><stop offset=".97" stop-color="#1b59ff"/></linearGradient></defs>
+     <path id="ascent" d="M476 348Q558 325 640 276T775 239C836 250 846 217 886 202S932 206 960 190 981 172 1015 170 1092 135 1146 80" fill="none" vector-effect="non-scaling-stroke"/>
+     <use href="#ascent" stroke="white" stroke-width="3" opacity=".8"/>
+     <use href="#ascent" stroke="url(#routeInk)" stroke-width="1.65" stroke-dasharray="5 4" stroke-linecap="round"/>
+     <g fill="#2368fa" stroke="white" stroke-width="2.4">
+      <circle cx="640" cy="276" r="5.5"/><circle cx="775" cy="239" r="5.5"/><circle cx="886" cy="202" r="5.5"/><circle cx="1015" cy="170" r="5.5"/>
+     </g>
+      </g>
+  <g transform="translate(1130 23)">
+     <defs><linearGradient id="flagBlue" x2=".98" y2=".6"><stop stop-color="#2051f4"/><stop offset=".4" stop-color="#317afa"/><stop offset="1" stop-color="#193ada"/></linearGradient></defs>
+     <path d="M16 57V11" stroke="#184aba" stroke-width="1.9" stroke-linecap="round"/>
+     <path fill="url(#flagBlue)" d="M16 11C29 3 38 20 54 12V35C37 42 29 26 16 34Z"/>
+     <path fill="white" d="m25 26 5.65-11.1q1.4-2.3 2.85.75l5.8 13-3.9-.83-3.45-8.32-3.35 7.13Z"/><circle cx="32" cy="25.5" r="1.22" fill="#fff"/>
+     <circle cx="16" cy="57" r="11" fill="#0e5fff" opacity=".2"/><circle cx="16" cy="57" r="6" fill="#1563ff" stroke="white" stroke-width="2.5"/>
+      </g>
+</svg>

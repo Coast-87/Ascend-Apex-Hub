@@ -95,6 +95,36 @@ class FamilyInputTests(unittest.TestCase):
 
 
 class ScopeSearchTests(unittest.TestCase):
+    def test_blank_query_still_ranks_error_codes_and_applies_scope(self):
+        normal = sample_entry(UUID(int=1))
+        error = sample_entry(UUID(int=2))
+        error.payload["error_codes"] = ["SYN123"]
+        unrelated = sample_entry(UUID(int=3), soc="other-device")
+        request = SearchRequest(
+            release=1,
+            query="   ",
+            context=SearchContext(soc="synthetic-device", error_codes=["syn123"]),
+        )
+        with patch("app.publisher.search._extract_document") as extract:
+            result = rank_entries([normal, error, unrelated], request)
+        extract.assert_not_called()
+        self.assertEqual([hit.entry for hit in result.items], [error, normal])
+
+    def test_rerank_uses_first_24_hits_before_pagination(self):
+        entries = [sample_entry(UUID(int=i)) for i in range(1, 27)]
+        request = SearchRequest(release=1, query="合成", limit=2)
+        with patch(
+            "app.publisher.search._optional_embedding_rerank",
+            return_value={entries[23].entry_id: 4.0},
+        ) as rerank:
+            result = rank_entries(reversed(entries), request)
+        self.assertEqual(
+            [key for key, _ in rerank.call_args.args[1]],
+            [e.entry_id for e in entries[:24]],
+        )
+        self.assertEqual([hit.entry for hit in result.items], [entries[23], entries[0]])
+        self.assertEqual(result.next_cursor, 2)
+
     def test_proven_mismatch_wins_over_unknown(self):
         entry = sample_entry()
         self.assertEqual(scope_match(entry, SearchContext(total_bytes=16)), "NO_MATCH")

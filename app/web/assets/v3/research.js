@@ -1,7 +1,7 @@
 /* H11: 10-view Research Explorer for KB Probes Pool (per-op pagination, provenance & invalidation chain) */
 
-import { apiFetch, clear, el, showToast, tagEl } from './api.js?v=10';
-import { buildServerScoringView } from './scoring.js?v=10';
+import { apiFetch, clear, el, showToast, tagEl } from './api.js?v=13';
+import { buildServerScoringView } from './scoring.js?v=13';
 
 export const RESEARCH_VIEWS = [
   { id: 'operator_overview', label: '算子概览' },

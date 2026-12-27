@@ -1,10 +1,12 @@
 """Explicit rule snapshots, local scenarios and paired backtests."""
 
 import math
+from bisect import bisect_left
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from statistics import mean
 
+_MIN_CALIBRATION_PAIRS = 3
 SEGMENT = (
     "scope",
     "architecture",
@@ -448,6 +450,10 @@ def forecast(p):
     return out
 
 
+def _training_values(row):
+    return num(row.get("raw_delta", row["delta_estimate"])), num(row["actual_delta"])
+
+
 def calibrate(rows, target):
     """Fit a zero-intercept transfer on independent prior version pairs only."""
     seen = {}
@@ -465,12 +471,9 @@ def calibrate(rows, target):
             continue
         if key in seen or key[::-1] in seen:
             raise ValueError("同一训练版本对重复，请先按既定口径聚合")
-        seen[key] = (
-            num(x.get("raw_delta", x["delta_estimate"])),
-            num(x["actual_delta"]),
-        )
+        seen[key] = _training_values(x)
     den = sum(x * x for x, y in seen.values())
-    if not den or len(seen) < 3:
+    if not den or len(seen) < _MIN_CALIBRATION_PAIRS:
         return unavailable("有效历史版本对不足或无变化")
     return dict(
         slope=sum(x * y for x, y in seen.values()) / den,
@@ -482,6 +485,45 @@ def calibrate(rows, target):
     )
 
 
+def _rolling_fits(rows):
+    """Fit a single segment of unique pairs, without re-parsing every prefix."""
+    targets = sorted((stamp(r["data_cutoff"]), i) for i, r in enumerate(rows))
+    try:
+        available = [stamp(r["available_at"]) for r in rows]
+        pending = [
+            (available[i], i, *_training_values(r))
+            for i, r in enumerate(rows)
+            if r["baseline_hash"] != r["candidate_hash"]
+        ]
+        pending.sort(reverse=True)
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        # Some fields might never be consulted. Preserve calibrate's lazy
+        # validation and the order in which it reports invalid inputs.
+        pending = None
+
+    order, xx, xy = [], [], []
+    versions = set()
+    for cutoff, i in targets:
+        t = rows[i]
+        at = stamp(t["available_at"]) if pending is None else available[i]
+        if at <= cutoff:
+            raise ValueError("目标实分在回测截止前已知")
+        while pending and pending[-1][0] < cutoff:
+            _, j, x, y = pending.pop()
+            # The time window grows monotonically, but sum must see the
+            # products in input order, including for late receipts.
+            pos = bisect_left(order, j)
+            order.insert(pos, j)
+            xx.insert(pos, x * x)
+            xy.insert(pos, x * y)
+            versions.update((rows[j]["baseline_hash"], rows[j]["candidate_hash"]))
+        if pending is None or t["candidate_hash"] in versions:
+            # Reused targets require pair-specific exclusions.
+            yield t, calibrate(rows, t)
+        elif len(xx) >= _MIN_CALIBRATION_PAIRS and (den := sum(xx)):
+            yield t, {"slope": sum(xy) / den, "n": len(xx)}
+
+
 def backtest(rows):
     results = []
     rows = [r for r in rows if not _is_diagnostic_row(r)]
@@ -491,10 +533,7 @@ def backtest(rows):
         rows
     ):
         return unavailable("存在重复版本对，须先按既定口径聚合")
-    for t in sorted(rows, key=lambda row: stamp(row["data_cutoff"])):
-        if stamp(t["available_at"]) <= stamp(t["data_cutoff"]):
-            raise ValueError("目标实分在回测截止前已知")
-        fit = calibrate(rows, t)
+    for t, fit in _rolling_fits(rows):
         if "slope" not in fit:
             continue
         actual = num(t["actual_delta"])

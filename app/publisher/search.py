@@ -108,6 +108,8 @@ def _tokenize(text_value: str) -> list[str]:
             continue
         low = raw.casefold()
         tokens.append(low)
+        if raw == low and raw.isalnum():
+            continue
         split_camel = _CAMEL_BOUNDARY.sub(" ", raw)
         parts = [p.casefold() for p in re.split(r"[\s_.\-]+", split_camel) if p]
         if len(parts) > 1:
@@ -194,11 +196,16 @@ def _params_match(scope_params, supplied_params: dict) -> ScopeMatch:
 
 
 def scope_match(entry: ReleaseEntry, context: SearchContext) -> ScopeMatch:
+    supplied = context.model_dump(exclude_none=True, include=SCOPE_FIELDS)
+    return _scope_match(entry, supplied, context.params or {})
+
+
+def _scope_match(
+    entry: ReleaseEntry, supplied: dict, supplied_params: dict
+) -> ScopeMatch:
     scope = entry.payload.get("scope")
     if not isinstance(scope, dict) or not scope:
         return "UNKNOWN"
-    supplied = context.model_dump(exclude_none=True, include=SCOPE_FIELDS)
-    supplied_params = context.params or {}
     dimensions = (scope.keys() | supplied.keys()) - {"params"}
     unknown = False
     for dimension in dimensions:
@@ -431,6 +438,10 @@ def _hybrid_score(
 def rank_entries(
     entries: Iterable[ReleaseEntry], request: SearchRequest
 ) -> SearchResult:
+    query_groups = _query_groups(request.query)
+    terms = {term for term, _ in query_groups}
+    context = request.context
+    supplied = context.model_dump(exclude_none=True, include=SCOPE_FIELDS)
     candidates: list[
         tuple[ReleaseEntry, ScopeMatch, set[str], str, Counter[str], float]
     ] = []
@@ -438,14 +449,18 @@ def rank_entries(
     total_tokens = 0.0
 
     for entry in entries:
-        match = scope_match(entry, request.context)
+        match = _scope_match(entry, supplied, context.params)
         if match == "NO_MATCH":
+            continue
+        # Empty queries only use error codes, scope, enforcement and grade.
+        if not query_groups:
+            candidates.append((entry, match, set(), "", Counter(), 1.0))
             continue
         exact, searchable, token_counts = _extract_document(entry)
         doc_len = float(sum(token_counts.values()) or 1)
         total_tokens += doc_len
         candidates.append((entry, match, exact, searchable, token_counts, doc_len))
-        doc_freq.update(token_counts.keys())
+        doc_freq.update(terms & token_counts.keys())
 
     total_docs = max(1, len(candidates))
     avg_dl = total_tokens / total_docs if candidates else 1.0
@@ -454,7 +469,6 @@ def rank_entries(
         for term, df in doc_freq.items()
     }
 
-    query_groups = _query_groups(request.query)
     error_codes = {code.casefold() for code in request.context.error_codes}
 
     scored_hits: list[tuple[ReleaseEntry, ScopeMatch, bool, float, str]] = []
@@ -475,46 +489,33 @@ def rank_entries(
         full_match, score = scored
         scored_hits.append((entry, match, full_match, score, searchable))
 
-    top_for_rerank = sorted(
-        scored_hits,
-        key=lambda item: (
-            item[1] != "MATCH",
-            not item[2],
-            ENFORCEMENT_PRIORITY[item[0].enforcement],
-            -round(item[3], 4),
-            GRADE_PRIORITY[item[0].grade],
-            item[0].entry_id,
-        ),
-    )[:24]
-    embed_boosts = (
-        _optional_embedding_rerank(
-            request.query,
-            [
-                (entry.entry_id, searchable)
-                for entry, _, _, _, searchable in top_for_rerank
-            ],
-        )
-        if request.query.strip() and top_for_rerank
-        else {}
-    )
+    boosts: dict[UUID, float] = {}
 
-    ranked = []
-    for entry, match, full_match, score, _ in scored_hits:
-        total_score = score + embed_boosts.get(entry.entry_id, 0.0)
-        priority = (
+    def priority(item):
+        entry, match, full_match, score, _ = item
+        return (
             match != "MATCH",
             not full_match,
             ENFORCEMENT_PRIORITY[entry.enforcement],
-            -round(total_score, 4),
+            -round(score + boosts.get(entry.entry_id, 0.0), 4),
             GRADE_PRIORITY[entry.grade],
             entry.entry_id,
         )
-        ranked.append((priority, SearchHit(entry=entry, scope_match=match)))
 
-    ranked.sort(key=lambda item: item[0])
+    ranked = sorted(scored_hits, key=priority)
+    if query_groups and ranked:
+        boosts = _optional_embedding_rerank(
+            request.query,
+            [(entry.entry_id, text) for entry, _, _, _, text in ranked[:24]],
+        )
+        if boosts:
+            # Start from input order again, preserving stable ties.
+            ranked = sorted(scored_hits, key=priority)
+
     page = []
     remaining = MAX_SEARCH_PAGE_BYTES
-    for _, hit in ranked[request.cursor : request.cursor + request.limit]:
+    for entry, match, *_ in ranked[request.cursor : request.cursor + request.limit]:
+        hit = SearchHit(entry=entry, scope_match=match)
         # Preserve an offset for omitted hits so a client can fetch the next page.
         hit_size = len(hit.model_dump_json().encode("utf-8")) + 1
         if page and hit_size > remaining:

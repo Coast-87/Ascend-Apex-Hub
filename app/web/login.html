@@ -1,40 +1,41 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark light">
+  <meta name="color-scheme" content="light dark">
   <title>登录 · Ascend Apex 战队工作台</title>
   <link rel="icon" type="image/png" sizes="64x64" href="/manage/assets/apex-icon-64.png?v=3">
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
-  <link rel="stylesheet" href="/manage/assets/platform.css?v=1">
-  <script type="module" src="/manage/assets/login.js?v=1"></script>
+  <script src="/manage/assets/summit-theme.js?v=1"></script>
+  <link rel="stylesheet" href="/manage/assets/summit-auth.css?v=1">
+  <script type="module" src="/manage/assets/login.js?v=3"></script>
 </head>
-<body class="auth-body">
+<body>
   <header class="auth-topbar">
-    <div class="auth-origin mono" id="login-origin"></div>
-    <button class="icon-btn" id="theme-toggle" type="button" title="切换深色 / 浅色主题" aria-label="切换主题">
-      <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="4"/>
-        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
-      </svg>
-    </button>
+    <div class="bar-inner">
+      <div class="brand">
+        <img src="/manage/assets/ascend-a-summit.svg" alt="" width="34" height="34">
+        Ascend Apex
+      </div>
+      <div class="bar-actions">
+        <span id="login-origin"></span>
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换深色外观">
+          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <use class="moon" href="/manage/assets/apex-symbols.svg#moon"></use>
+            <use class="sun" href="/manage/assets/apex-symbols.svg#sun"></use>
+          </svg>
+        </button>
+      </div>
+    </div>
   </header>
 
   <main class="auth-stage">
     <section class="auth-card" aria-labelledby="login-title">
-      <div class="auth-brand">
-        <span class="brand-mark" aria-hidden="true">
-          <img src="/manage/assets/apex-icon-64.png?v=3" alt="" width="30" height="30">
-        </span>
-        <div>
-          <h1 id="login-title" class="auth-title">登录 Ascend Apex 战队工作台</h1>
-          <p class="auth-subtitle">CANN 9.1.0 算子冲榜 · 工业级控制面</p>
-        </div>
-      </div>
+      <h1 id="login-title">登录战队工作台</h1>
 
-      <div class="alert-banner alert-error" id="login-error" role="alert" hidden></div>
+      <div class="alert-banner" id="login-error" role="alert" hidden></div>
 
       <form class="auth-form" id="login-form" novalidate>
         <div class="form-field">
@@ -45,10 +46,11 @@
             name="username"
             type="text"
             maxlength="80"
-            placeholder="请输入战队账号，例如 coast"
+            placeholder="请输入战队账号"
             required
             autofocus
             autocomplete="username"
+            autocapitalize="none"
             spellcheck="false"
           >
         </div>
@@ -66,16 +68,17 @@
               required
               autocomplete="current-password"
             >
-            <button class="input-action-btn" id="pw-toggle" type="button" aria-label="显示密码" title="显示或隐藏密码">
+            <button class="input-action-btn" id="pw-toggle" type="button" aria-label="显示密码" aria-controls="login-password">
               <svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
                 <circle cx="12" cy="12" r="3"/>
+                <path class="eye-slash" d="m3 3 18 18"/>
               </svg>
             </button>
           </div>
         </div>
 
-        <button class="btn btn-primary btn-block" id="login-submit" type="submit">进入战队工作台</button>
+        <button class="btn-primary" id="login-submit" type="submit">进入战队工作台</button>
       </form>
 
       <footer class="auth-footer">
@@ -83,5 +86,7 @@
       </footer>
     </section>
   </main>
+
+  <footer class="platform-info">Ascend 910B <span aria-hidden="true">/</span> CANN 9.1.0</footer>
 </body>
 </html>

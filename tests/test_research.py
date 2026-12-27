@@ -1091,3 +1091,80 @@ def test_empty_public_points_are_unavailable():
         )
     )
     assert result["status"] == "不可计算" and result["missing"]
+
+
+def test_batch_scores_reuse_only_unchanged_inputs(monkeypatch):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from app.auth import SCOPES, Principal
+    from app.platform.research import ledger
+    from app.platform.research.schema import Batch
+
+    principal = Principal(uuid4(), uuid4(), uuid4(), SCOPES)
+    session = Mock()
+    session.execute.return_value = []
+    counted_graph = Mock(wraps=graph)
+    monkeypatch.setattr(ledger, "graph", counted_graph)
+
+    def score(key, **extra):
+        return dict(
+            calc(key, "score_point", {"rule": "r"}, {"latency_us": 2, "tbest_us": 2}),
+            **extra,
+        )
+
+    def preview(entries):
+        return ledger.ingest(
+            session, principal, Batch(scope=SCOPE, entries=entries, dry_run=True)
+        )["results"]
+
+    rule = item("r", "rule", RULE)
+    independent = [score(f"p{i}") for i in range(50)]
+    out = preview([rule, *independent])
+    assert out == {"r": {}, **{f"p{i}": {"score": 100} for i in range(50)}}
+    assert counted_graph.call_count == 2  # shared input graph and final audit
+    out = preview(
+        [
+            rule,
+            score("ok"),
+            score("failed", execution="failed"),
+            score("from_failed", depends_on=["failed"]),
+            score("still_ok"),
+            item("review", "acceptance", acceptance="returned", depends_on=["r"]),
+            score("after_review"),
+            item(
+                "withdraw",
+                "revision",
+                {"action": "withdraw"},
+                supersedes="review",
+                reason="synthetic",
+            ),
+            score("restored"),
+            item(
+                "new_rule",
+                "rule",
+                dict(RULE, rule_id="new_rule"),
+                supersedes="r",
+                reason="replacement",
+            ),
+            score("after_replacement"),
+        ]
+    )
+    for key in ("ok", "still_ok", "restored"):
+        assert out[key] == {"score": 100}
+    for key in ("from_failed", "after_review", "after_replacement"):
+        assert out[key]["missing"] == ["withdrawn, unresolved or restricted input"]
+    assert all(
+        not getattr(call.args[0], "is_insert", False)
+        for call in session.execute.call_args_list
+    )
+
+    from app.errors import ApiError
+
+    invalid = item("exp", "experiment", {"device": "x" * 201})
+    with pytest.raises(ApiError) as error:
+        preview([invalid, item("exp", "experiment")])
+    assert error.value.code == "RESEARCH_ID_CONFLICT"
+    with pytest.raises(ApiError) as error:
+        preview([invalid, rule, score("unrelated")])
+    assert error.value.code == "INVALID_RESEARCH_ENTRY"

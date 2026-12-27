@@ -1,6 +1,6 @@
 /* H11: Server-computed scoring, replay, forecast, and feedback display (zero client-side scoring math) */
 
-import { el, fmtNum, tagEl } from './api.js?v=10';
+import { el, fmtNum, tagEl } from './api.js?v=13';
 
 /**
  * Format server-computed scoring/prediction/feedback records into separate panels:
