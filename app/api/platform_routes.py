@@ -22,7 +22,7 @@ from sqlalchemy import and_, func, or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from app.api.maintainer import Maintainer
-from app.auth import Principal, bearer, get_principal, require_scope
+from app.auth import Principal, bearer, get_principal, require_scope, token_digest
 from app.db import get_session
 from app.errors import ApiError
 from app.platform import judge_channels
@@ -61,10 +61,15 @@ def _invoke(fn, *args, **kwargs):
     return fn(*args, **filtered)
 
 
-def _call_service(session: Session, fn, *args, commit: bool = False, **kwargs):
+def _call_service(
+    session: Session, fn, *args, commit: bool = False, before_commit=None, **kwargs
+):
     try:
         result = _invoke(fn, *args, **kwargs)
         if commit:
+            if before_commit is not None:
+                session.flush()
+                before_commit()
             session.commit()
         return result
     except ApiError:
@@ -256,6 +261,14 @@ class ReportEvalJobBody(BaseModel):
     attempt_id: str | None = Field(default=None, max_length=64)
     dispatch_attempt: int | None = Field(default=None, ge=1, strict=True)
     node_id: UUID | None = None
+
+
+class LocalProbeSessionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["probe"]
+    account_fingerprint: str = Field(pattern=r"^[a-f0-9]{16}$")
+    label: str = Field(default="", max_length=80, pattern=r"^[\w.-]*$")
+    receipt_only: bool = Field(default=False, strict=True)
 
 
 class RegisterJudgeSubmitterBody(BaseModel):
@@ -1367,6 +1380,25 @@ def judge_channels_status(principal: Contributor, response: Response):
     return judge_channels.channels(principal)
 
 
+@router.post("/judge/probe-session")
+def judge_probe_session(
+    body: LocalProbeSessionBody,
+    principal: Contributor,
+    response: Response,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+):
+    if not credentials or principal.auth_method != "token":
+        raise ApiError(403, "PROBE_KEY_REQUIRED", "请在本机使用获准的 Apex Key")
+    response.headers["Cache-Control"] = "private, no-store"
+    return judge_channels.enroll_probe(
+        principal,
+        token_digest(credentials.credentials),
+        label=body.label,
+        account_fingerprint=body.account_fingerprint,
+        receipt_only=body.receipt_only,
+    )
+
+
 @router.get("/judge/submissions/{submission_row_id}/material/{snapshot_id}")
 def judge_dispatch_artifact(
     submission_row_id: UUID,
@@ -1458,8 +1490,9 @@ def judge_register_submitter(
         label=body.label,
         owner_user_id=principal.user_id,
         cookie_expires_at=body.cookie_expires_at,
-        daily_used=body.daily_used,
-        daily_limit=body.daily_limit,
+        daily_used=0 if principal.probe_binding else body.daily_used,
+        daily_limit=50 if principal.probe_binding else body.daily_limit,
+        preserve_quota=bool(principal.probe_binding),
         actor_name=_actor_name(principal),
         commit=True,
     )
@@ -1482,8 +1515,8 @@ def judge_heartbeat_submitter(
         principal.space_id,
         submitter_id,
         cookie_expires_at=body.cookie_expires_at,
-        daily_used=body.daily_used,
-        daily_limit=body.daily_limit,
+        daily_used=None if principal.probe_binding else body.daily_used,
+        daily_limit=None if principal.probe_binding else body.daily_limit,
         commit=True,
     )
 
@@ -1556,11 +1589,16 @@ def judge_report_submission(
         est_hid=body.est_hid,
         hv=body.hv,
         vis_score=body.vis_score,
-        daily_used=body.daily_used,
+        daily_used=None if principal.probe_binding else body.daily_used,
         cookie_expires_at=body.cookie_expires_at,
         error_message=body.error_message,
         actor_name=_actor_name(principal),
         commit=True,
+        # Settlement may wait on the attempt, submitter or operator after locking
+        # the submission. Reject the whole transaction before exposing its result.
+        before_commit=(lambda: judge_channels.recheck_receipt(session, principal))
+        if principal.probe_binding
+        else None,
     )
 
 

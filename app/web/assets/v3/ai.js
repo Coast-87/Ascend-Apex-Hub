@@ -17,7 +17,7 @@ import {
   updateTaskBadge,
 } from './api.js?v=13';
 import { renderMarkdown } from '../markdown.js';
-import { openNewTaskModal } from './modals.js?v=13';
+import { openNewTaskModal } from './modals.js?v=14';
 import {
   classifyReserveResponse,
   renderProtocolOverviewRail,

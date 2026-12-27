@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import and_, func, or_, select
 
 from app.platform.models import JudgeSubmission, OpConfig, ProbeAttempt, ProbeEvent
-from app.platform.probe_plans import OPEN, check, digest, lock_space
+from app.platform.probe_plans import OPEN, check, digest, lock_judge_budget, lock_space
 
 PENDING = "PENDING_RECONCILIATION"
 
@@ -68,7 +68,7 @@ def remaining(db, space, now, account, op, limits, *, task_id=None, revision=Non
     return {name: limit - count for (name, limit), count in zip(limits.items(), counts)}
 
 
-def transition(db, a, reason, actor=None):
+def transition(db, a, reason, actor=None, *, probe_binding=None):
     db.add(
         ProbeEvent(
             space_id=a.space_id,
@@ -81,6 +81,7 @@ def transition(db, a, reason, actor=None):
             else digest(a.id, uuid4()),
             payload={
                 "attempt_id": str(a.id),
+                **({"probe_binding": probe_binding} if probe_binding else {}),
                 "state": a.state,
                 "reason": reason,
                 "period": a.period,
@@ -163,11 +164,13 @@ def reservation_fits(db, sub, submitter, now):
     )
 
 
-def reserve_dispatch(db, sub, submitter, now, *, execution_key=None, actor=None) -> str:
+def reserve_dispatch(
+    db, sub, submitter, now, *, execution_key=None, actor=None, probe_binding=None
+) -> str:
     """All existing Judge paths go through this final dequeue, including retries."""
     if daily_used_on(submitter, now) >= submitter.daily_limit:
         return "blocked"
-    lock_space(db, sub.space_id)
+    lock_judge_budget(db, sub.space_id, lock_space)
     # Two different main nodes can lock different queue rows before either reserves.
     # Recheck under the same space lock held through the dispatch commit.
     if sub.target_kind == "main" and db.scalar(
@@ -212,7 +215,7 @@ def reserve_dispatch(db, sub, submitter, now, *, execution_key=None, actor=None)
     )
     # Once a dispatch response is committed we cannot prove whether it was sent.
     db.add(a)
-    transition(db, a, "judge_dispatch", actor=actor)
+    transition(db, a, "judge_dispatch", actor=actor, probe_binding=probe_binding)
     return "reserved"
 
 

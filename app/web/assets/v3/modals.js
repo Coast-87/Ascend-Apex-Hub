@@ -11,7 +11,7 @@ import {
   state,
 } from './api.js?v=13';
 
-import { judgeSnippet, judgeStatus } from '../judge-onboarding.js?v=1';
+import { judgeSnippet, judgeStatus } from '../judge-onboarding.js?v=2';
 
 let channels;
 const refreshChannels = judgeStatus(apiFetch, (result) => {
@@ -51,7 +51,9 @@ function renderOnboardSnippet() {
 
   byId('btn-issue-token').disabled = issuing || onboardTab === 'submitter' || gemini;
   byId('onboard-token-val').textContent = onboardTab === 'submitter'
-    ? '仅使用部署方绑定的专用提测凭证'
+    ? (byId('ob-sub-kind').value === 'main'
+      ? '主号仅限独立提测令牌'
+      : '探针端可复用获准的 Apex Key，也可使用专用令牌')
     : onboardToken ? onboardToken.slice(0, 18) + '...' : '点击右侧生成个人接入凭证';
   byId('btn-copy-onboard').disabled = false;
   let code = '';
@@ -99,7 +101,7 @@ function renderOnboardSnippet() {
   } else {
     const kind = byId('ob-sub-kind').value || 'probe';
     const spath = byId('ob-sub-path').value.trim() || '~/.cannjudge/session.json';
-    const snippet = judgeSnippet({ origin: hub, kind, session: spath }, channels);
+    const snippet = judgeSnippet({ origin: hub, kind, session: spath, checkOnly: byId('ob-sub-mode').value === 'check' }, channels);
     code = snippet.text;
     byId('btn-copy-onboard').disabled = !snippet.enabled;
   }
@@ -108,6 +110,7 @@ function renderOnboardSnippet() {
 
 export function openOnboardModal(initialTab = 'mcp') {
   onboardTab = initialTab;
+  byId('ob-sub-mode').value = 'check';
   document.querySelectorAll('#onboard-seg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.ob === onboardTab);
   });
@@ -197,7 +200,8 @@ export function initModals({ onJumpAi, onTaskCreated, onProfileUpdated }) {
       refreshTab();
     });
   });
-  ['ob-gemini-client', 'ob-npu-vis', 'ob-npu-dev', 'ob-npu-name', 'ob-sub-kind', 'ob-sub-path'].forEach((id) => {
+  byId('ob-sub-kind').addEventListener('change', () => { byId('ob-sub-mode').value = 'check'; });
+  ['ob-gemini-client', 'ob-npu-vis', 'ob-npu-dev', 'ob-npu-name', 'ob-sub-kind', 'ob-sub-path', 'ob-sub-mode'].forEach((id) => {
     byId(id).addEventListener('input', renderOnboardSnippet);
     byId(id).addEventListener('change', renderOnboardSnippet);
   });

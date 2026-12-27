@@ -538,11 +538,9 @@ def probe_overview(
     lanes = {k: material_policy.enabled(rules, k) for k in ("probe", "main")}
     enrolled = (
         {
-            (g.submitter.kind, g.submitter.label)
+            (node.kind, node.label)
             for g in rules.subjects.values()
-            if g.submitter
-            and lanes[g.submitter.kind]
-            and g.expires_at > datetime.now(UTC)
+            if (node := material_policy.active_node(g)) is not None and lanes[node.kind]
         }
         if rules
         else set()

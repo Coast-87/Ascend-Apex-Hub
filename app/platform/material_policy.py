@@ -21,6 +21,7 @@ from pydantic import (
 from sqlalchemy import select
 
 from app.errors import ApiError
+from app.platform import probe_sessions
 from app.platform.models import OpSnapshot
 from app.platform.snapshots import SnapshotStore
 
@@ -64,12 +65,19 @@ class SubmitterIdentity(Closed):
     account_fingerprint: Annotated[str, Field(pattern=r"^[a-f0-9]{16}$")]
 
 
+class ProbeEnrollment(SubmitterIdentity):
+    kind: Literal["probe"] = "probe"
+    approval_id: UUID
+    expires_at: AwareDatetime
+
+
 class Binding(Closed):
     approval_id: UUID
     role: Literal["internal", "information", "main_review", "submitter"]
     expires_at: AwareDatetime
     reviews: list[ReviewGrant] = Field(default_factory=list, max_length=64)
     submitter: SubmitterIdentity | None = None
+    probe_enrollment: ProbeEnrollment | None = None
 
     @model_validator(mode="after")
     def check_submitter(self):
@@ -77,6 +85,10 @@ class Binding(Closed):
             self.submitter and self.reviews
         ):
             raise ValueError("A submitter requires a dedicated credential")
+        if self.probe_enrollment and (self.role != "internal" or self.reviews):
+            raise ValueError(
+                "Local probe enrollment requires an internal Agent without review grants"
+            )
         return self
 
 
@@ -90,7 +102,7 @@ class Policy(Closed):
     def check_accounts(self):
         labels, accounts = set(), set()
         for grant in self.subjects.values():
-            node = grant.submitter
+            node = grant.submitter or grant.probe_enrollment
             if not node:
                 continue
             if node.label in labels or node.account_fingerprint in accounts:
@@ -100,15 +112,23 @@ class Policy(Closed):
         return self
 
 
+def active_node(grant):
+    now = datetime.now(UTC)
+    if grant.expires_at <= now:
+        return None
+    local = grant.probe_enrollment
+    if local and local.expires_at > now and probe_sessions.configured():
+        return local
+    return grant.submitter
+
+
 def enabled(rules, kind):
     return bool(
         rules
         and kind in {"main", "probe"}
         and getattr(rules.judge_channels, kind)
         and any(
-            g.submitter
-            and g.submitter.kind == kind
-            and g.expires_at > datetime.now(UTC)
+            (node := active_node(g)) is not None and node.kind == kind
             for g in rules.subjects.values()
         )
     )
@@ -191,7 +211,10 @@ def policy(space):
 
 
 def binding(principal, rules):
+    session = getattr(principal, "auth_method", None) == "probe_session"
     if rules is None:
+        if session:
+            deny(principal.space_id, "identity", "PROBE_ENROLLMENT_REVOKED")
         return None
     # Web sessions use the user id as their agent id. Tokens need their own grant.
     match = rules.subjects.get(principal.agent_id)
@@ -201,6 +224,35 @@ def binding(principal, rules):
             "identity",
             "UNBOUND_OR_EXPIRED",
             actor=principal.agent_id,
+        )
+    if session:
+        # Never fall back to the parent's internal role, even after a policy edit.
+        enrollment = match.probe_enrollment
+        if (
+            not enrollment
+            or not active_node(match)
+            or principal.probe_until <= datetime.now(UTC).timestamp()
+            or principal.probe_binding != probe_sessions.binding_id(principal, match)
+        ):
+            deny(
+                principal.space_id,
+                "identity",
+                "PROBE_ENROLLMENT_REVOKED",
+                actor=principal.agent_id,
+            )
+        return Binding(
+            role="submitter",
+            approval_id=enrollment.approval_id,
+            expires_at=min(
+                enrollment.expires_at,
+                match.expires_at,
+                datetime.fromtimestamp(principal.probe_until, UTC),
+            ),
+            submitter=SubmitterIdentity(
+                kind="probe",
+                label=enrollment.label,
+                account_fingerprint=enrollment.account_fingerprint,
+            ),
         )
     return match
 
@@ -236,7 +288,7 @@ def authorize(principal, endpoint, *, channel="rest", rules=_UNSET):
     if (
         grant.submitter
         and channel == "private"
-        and principal.auth_method == "token"
+        and principal.auth_method in {"token", "probe_session"}
         and endpoint in SUBMITTER_ENDPOINTS
     ):
         return principal

@@ -17,7 +17,7 @@ import {
   tagEl,
   updateTaskBadge,
 } from './api.js?v=13';
-import { openDiffModal } from './modals.js?v=13';
+import { openDiffModal } from './modals.js?v=14';
 import { renderOpResearchSummary } from './probe-review.js?v=13';
 import { queryResearchView } from './research.js?v=13';
 

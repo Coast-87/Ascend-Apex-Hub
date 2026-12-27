@@ -43,6 +43,29 @@ def lock_space(db, space):
     )
 
 
+def lock_judge_budget(db, space, acquire):
+    """Wait without pinning a stale deployment policy across a contested lock."""
+    current = db.info.get("judge_policy_guard")
+    if current is None:
+        acquire(db, space)
+        return
+    # End the waiting lock's lifetime before reading the deployment file. A
+    # nonblocking reacquire closes the wait window. Never fall back to waiting
+    # on a checked snapshot or to reading the policy under the budget lock.
+    for _ in range(3):
+        with db.begin_nested() as waiting:
+            acquire(db, space)
+            waiting.rollback()
+        if not current():
+            raise ApiError(403, "PROBE_ENROLLMENT_REVOKED", "探针接入策略已变更或过期")
+        if db.scalar(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:name,0))"),
+            {"name": f"probe-budget:{space}"},
+        ):
+            return
+    raise ApiError(409, "BUDGET_BUSY", "预算锁繁忙，未完成本次授权")
+
+
 def check(ok, code, status=409):
     if not ok:
         raise ApiError(

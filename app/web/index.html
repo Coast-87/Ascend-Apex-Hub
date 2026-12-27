@@ -20,7 +20,7 @@
   <link rel="stylesheet" href="/manage/assets/summit-compute.css?v=1">
   <link rel="stylesheet" href="/manage/assets/summit-settings.css?v=1">
   <link rel="stylesheet" href="/manage/assets/summit-welcome.css?v=1">
-  <script type="module" src="/manage/assets/v3/main.js?v=13&amp;rev=welcome"></script>
+  <script type="module" src="/manage/assets/v3/main.js?v=14&amp;rev=welcome"></script>
 </head>
 <body>
   <div class="shell">
@@ -935,6 +935,7 @@
               </div>
               <div class="inline-row" id="ob-sub-opts" hidden>
                 <select class="inp" id="ob-sub-kind" aria-label="提测通道"><option value="probe">探针端 (probe)</option><option value="main">主号端 (main)</option></select>
+                <select class="inp" id="ob-sub-mode" aria-label="提测端操作"><option value="check">仅检查接入</option><option value="run">启动并轮询</option></select>
                 <input class="inp mono" id="ob-sub-path" type="text" value="~/.cannjudge/session.json" aria-label="会话路径">
               </div>
               <pre class="code-snippet" id="onboard-code"></pre>

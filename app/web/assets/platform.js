@@ -2,7 +2,7 @@
 import { initCommanderModule } from './commander.js?v=38';
 import { initWorkbench, renderOverview, renderLibrary, renderCompute, icon, enterPage, teamView, computeView } from './workbench.js?v=2';
 
-import { judgeSnippet, judgeStatus } from './judge-onboarding.js?v=1';
+import { judgeSnippet, judgeStatus } from './judge-onboarding.js?v=2';
 
 let judgeChannels;
 const refreshJudge = judgeStatus(apiFetch, (result) => {
@@ -2870,7 +2870,7 @@ function closeOnboardingModal() {
   if (byId('onboard-token-value')) byId('onboard-token-value').textContent = '';
   if (byId('onboard-token-row')) byId('onboard-token-row').hidden = true;
   if (byId('onboard-token-hint')) {
-    byId('onboard-token-hint').textContent = '个人凭证可用于 MCP、技能同步和 NPU，提测需专用令牌';
+    byId('onboard-token-hint').textContent = '个人凭证可用于 MCP、技能同步和 NPU，获准探针端可复用原 Key，主号需专用令牌';
   }
   refreshOnboardingSnippets();
 }
@@ -3106,7 +3106,7 @@ function bindEvents() {
       if (byId('onboard-token-value')) byId('onboard-token-value').textContent = state.onboardToken;
       if (byId('onboard-token-row')) byId('onboard-token-row').hidden = false;
       if (byId('onboard-token-hint')) {
-        byId('onboard-token-hint').textContent = '个人凭证已填入 MCP、技能同步和 NPU，提测需专用令牌';
+        byId('onboard-token-hint').textContent = '个人凭证已填入 MCP、技能同步和 NPU，获准探针端可复用原 Key，主号需专用令牌';
       }
       refreshOnboardingSnippets();
       if (!silent) showToast('已生成接入凭证并自动回填', 'success');

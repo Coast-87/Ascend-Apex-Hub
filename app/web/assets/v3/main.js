@@ -10,14 +10,14 @@ import {
   showToast,
   state,
 } from './api.js?v=13';
-import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=13';
-import { initCompute, loadComputeView } from './compute.js?v=13';
-import { initHome, loadHomeView, openHomeEvents } from './home.js?v=13';
+import { initAi, loadAiRail, loadAiView, stopAiPoll } from './ai.js?v=14';
+import { initCompute, loadComputeView } from './compute.js?v=14';
+import { initHome, loadHomeView, openHomeEvents } from './home.js?v=14';
 import { initWelcome, loadWelcome, resetWelcome } from './welcome.js?v=13';
 import { initWelcomeClock } from './welcome-clock.js?v=13';
 import { initKb, loadKbView } from './kb.js?v=13';
-import { initModals } from './modals.js?v=13';
-import { initSettings, loadSettingsView } from './settings.js?v=13';
+import { initModals } from './modals.js?v=14';
+import { initSettings, loadSettingsView } from './settings.js?v=14';
 
 const THEME_KEY = 'apex-theme';
 const VIEW_TITLES = {

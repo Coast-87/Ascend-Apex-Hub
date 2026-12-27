@@ -14,7 +14,7 @@ import {
   svgEl,
   tagEl,
 } from './api.js?v=13';
-import { openDiffModal, openOnboardModal } from './modals.js?v=13';
+import { openDiffModal, openOnboardModal } from './modals.js?v=14';
 import { renderComputeBudgetLedger } from './probe-policy.js?v=13';
 
 let savedOnJumpAi = () => {};

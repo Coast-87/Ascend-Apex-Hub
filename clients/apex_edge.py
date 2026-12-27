@@ -204,8 +204,15 @@ class EdgeHubClient:
     def __init__(self, origin: str, token: str, *, timeout: float = 30.0):
         self.origin = normalize_origin(origin)
         self._token = _validate_token(token)
+        self._local_probe = None
+        self.allow_probe_enrollment = False
         self.timeout = timeout
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+
+    def _bearer(self, path):
+        if self._local_probe is not None:
+            return self._local_probe.bearer(path)
+        return self._token
 
     def _build_url(self, path_or_url: str) -> str:
         if path_or_url.startswith("http://") or path_or_url.startswith("https://"):
@@ -235,7 +242,7 @@ class EdgeHubClient:
         timeout: float | None = None,
     ) -> tuple[bytes, dict[str, str]]:
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {self._bearer(path_or_url)}",
             "Accept": accept,
             "User-Agent": "apex-edge/1.0",
         }
@@ -321,7 +328,7 @@ class EdgeHubClient:
         timeout: float | None = None,
     ) -> str:
         headers = {
-            "Authorization": f"Bearer {self._token}",
+            "Authorization": f"Bearer {self._bearer(path_or_url)}",
             "Accept": "application/octet-stream, application/gzip, */*",
             "User-Agent": "apex-edge/1.0",
         }
@@ -601,6 +608,11 @@ def read_session_metadata(session_path: str | Path) -> dict[str, Any]:
         "cookie_expires_at": expires_iso,
         "user_id_masked": _mask_user_id(raw_uid),
         "account_fingerprint": acct_fp,
+        "has_cookie": isinstance(raw.get("cookies"), list)
+        and any(
+            isinstance(c, dict) and c.get("name") and c.get("value")
+            for c in raw["cookies"]
+        ),
         "expired": expired,
     }
 
@@ -1792,13 +1804,112 @@ def _require_local_channel(kind: str | None) -> None:
     if kind not in {"main", "probe"} or os.environ.get("APEX_EDGE_JUDGE_KIND") != kind:
         raise EdgeError(
             "EXTERNAL_GATE_DISABLED",
-            "Local Judge channel disabled or mismatched (APEX_EDGE_JUDGE_KIND)",
+            "本机通道未启用或用途不符。请在提测进程环境中设置与 --kind 一致的 APEX_EDGE_JUDGE_KIND。",
         )
+
+
+class _LocalProbeSession:
+    """Keep the parent key on the exchange path. Never retry a dispatch or a send."""
+
+    def __init__(self, client, session_path, label, fingerprint):
+        self._issuer = EdgeHubClient(
+            client.origin, client._token, timeout=client.timeout
+        )
+        self._session_path = session_path
+        self._fingerprint = fingerprint
+        self._label = label
+        self._lock = threading.Lock()
+        self._until = 0.0
+        self._ticket = ""
+
+    def bearer(self, path):
+        _require_local_channel("probe")
+        if not path.startswith("/api/v1/judge/"):
+            raise EdgeError("PROBE_SESSION_SCOPE", "探针会话仅可用于 Judge 接口")
+        receipt = path.endswith("/report")
+        if not receipt:
+            meta = read_session_metadata(self._session_path)
+            if (
+                meta.get("expired")
+                or not meta.get("has_cookie")
+                or meta.get("account_fingerprint") != self._fingerprint
+            ):
+                raise EdgeError(
+                    "SUBMITTER_ACCOUNT_MISMATCH", "本机探针登录态已失效或账号发生变化"
+                )
+        with self._lock:
+            now = time.monotonic()
+            if self._ticket and now < self._until:
+                return self._ticket
+            result = self._issuer.request_json(
+                "POST",
+                "/api/v1/judge/probe-session",
+                {
+                    "kind": "probe",
+                    "account_fingerprint": self._fingerprint,
+                    "label": self._label,
+                    "receipt_only": receipt,
+                },
+            )
+            token = result.get("token")
+            lifetime = result.get("expires_in")
+            if (
+                not isinstance(token, str)
+                or not token.startswith("ajp_")
+                or type(lifetime) is not int
+                or not 0 < lifetime <= 600
+                or result.get("receipt_only") is not receipt
+            ):
+                raise EdgeError("INVALID_PROBE_SESSION", "Hub 未签发有效的短期探针会话")
+            if not receipt:
+                self._ticket = _validate_token(token)
+                self._until = now + max(0, lifetime - 30)
+            return _validate_token(token)
+
+
+_ENROLLMENT_HELP = {
+    "CHANNEL_CLOSED": "空间的探针通道未开启，请核对 judge_channels.probe。",
+    "PROBE_SESSION_DISABLED": "部署方尚未配置探针会话密钥 APEX_JUDGE_SESSION_KEY。",
+    "PROBE_KEY_NOT_ENROLLED": "请部署方为已有 Apex Key 的 agent_id 配置 probe_enrollment，无需新建长期 Key。",
+    "PROBE_GRANT_EXPIRED": "此 Key 的探针端授权已过期，请部署方复核。",
+}
 
 
 def _judge_identity(client, kind, session_path, *, label="", state_dir=None):
     _require_local_channel(kind)
     status = client.request_json("GET", "/api/v1/judge/channels")
+    if (
+        kind == "probe"
+        and not status.get("binding")
+        and getattr(client, "allow_probe_enrollment", False)
+    ):
+        state = status.get("probe_enrollment")
+        if state in _ENROLLMENT_HELP:
+            raise EdgeError(state, _ENROLLMENT_HELP[state], status_code=403)
+        if (
+            state == "READY"
+            and status.get("probe") is True
+            and client._local_probe is None
+        ):
+            meta = _guard_submitter_account_isolation(
+                state_dir or Path(DEFAULT_STATE_DIR).expanduser(),
+                kind=kind,
+                session_path=session_path,
+            )
+            if (
+                not meta.get("account_fingerprint")
+                or not meta.get("has_cookie")
+                or meta.get("expired")
+            ):
+                raise EdgeError(
+                    "SUBMITTER_ACCOUNT_MISMATCH",
+                    "请检查 --session 的探针账号 ID、Cookie 和有效期",
+                )
+            client._local_probe = _LocalProbeSession(
+                client, session_path, label, meta["account_fingerprint"]
+            )
+            client._token = ""
+            status = client.request_json("GET", "/api/v1/judge/channels")
     node = status.get("binding")
     if (
         status.get(kind) is not True
@@ -1809,7 +1920,7 @@ def _judge_identity(client, kind, session_path, *, label="", state_dir=None):
     ):
         raise EdgeError(
             "EXTERNAL_GATE_DISABLED",
-            "Hub channel closed or submitter not enrolled for this kind/label",
+            "Hub 未授予此通道或标签。请核对服务版本、通道开关及该 Key 的探针授权或专用提测绑定。",
             status_code=403,
         )
     meta = _guard_submitter_account_isolation(
@@ -1850,9 +1961,16 @@ def _prepare_submitter(args):
     client = EdgeHubClient(
         args.hub_url or os.environ.get("APEX_HUB_URL", ""), token, timeout=args.timeout
     )
-    node, _ = _judge_identity(
+    client.allow_probe_enrollment = args.role == "submitter" and kind == "probe"
+    node, meta = _judge_identity(
         client, kind, args.session, label=args.label, state_dir=_state_dir(args)
     )
+    if (
+        getattr(args, "check_enrollment", False)
+        and not getattr(args, "submit_cmd", None)
+        and not meta.get("has_cookie")
+    ):
+        raise EdgeError("SESSION_INVALID", "本机登录态缺少 Cookie，请重新登录后检查。")
     args.label = node["label"]
     return client
 
@@ -3549,6 +3667,24 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 
 def run_edge_loop(args: argparse.Namespace) -> int:
+    if getattr(args, "check_enrollment", False):
+        if args.role != "submitter" or args.daemon or args.once:
+            raise EdgeError(
+                "INVALID_CHECK_MODE",
+                "--check-enrollment 仅用于前台 submitter，不能与 --daemon 或 --once 混用",
+            )
+        client = _prepare_submitter(args)
+        print(
+            json.dumps(
+                {
+                    "event": "judge_enrollment_ready",
+                    "kind": args.kind,
+                    "label": args.label,
+                    "mode": "short_lived" if client._local_probe else "dedicated",
+                }
+            )
+        )
+        return 0
     if getattr(args, "daemon", False) and not getattr(args, "daemon_child", False):
         return _spawn_daemon(args)
     judge_client = (
@@ -4863,6 +4999,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Submitter flags
+    p_run.add_argument(
+        "--check-enrollment",
+        action="store_true",
+        help="Verify local Judge access only. Do not register, poll or submit.",
+    )
     p_run.add_argument(
         "--kind",
         choices=["probe", "main"],
