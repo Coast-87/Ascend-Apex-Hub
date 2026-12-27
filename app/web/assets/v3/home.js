@@ -1,4 +1,4 @@
-/* View 1: Home (Welcome + Leaderboard + Trend + Resource Rings + ROI Ops + Op Hologram Drawer) */
+/* Team overview, leaderboard, operators and detail drawer */
 
 import {
   apiFetch,
@@ -10,18 +10,19 @@ import {
   el,
   fmtNum,
   fmtRelativeAge,
-  greetingText,
   opOrder,
   showToast,
   state,
   svgEl,
   tagEl,
-} from './api.js?v=10';
-import { openDiffModal } from './modals.js?v=11';
-import { renderOpResearchSummary } from './probe-review.js?v=10';
-import { queryResearchView } from './research.js?v=10';
+  updateTaskBadge,
+} from './api.js?v=13';
+import { openDiffModal } from './modals.js?v=13';
+import { renderOpResearchSummary } from './probe-review.js?v=13';
+import { queryResearchView } from './research.js?v=13';
 
 let drawerOpSlug = '';
+let drawerRequest = 0;
 let drawerTab = 'buckets';
 let drawerDetail = null;
 let drawerDossier = null;
@@ -30,327 +31,425 @@ let drawerResearch = { scopesResp: null, researchResp: null, errorMessage: null 
 let savedHomeNav = () => {};
 let savedHomeJumpAi = () => {};
 
+const dayMs = 86_400_000;
+const symbols = '/manage/assets/apex-symbols.svg?v=2#';
+let overviewRequest = 0;
+let sortColumn = '';
+let direction = 1;
+let eventsExpanded = false;
+
+function icon(name) {
+  const svg = svgEl('svg', { class: 'ic', 'aria-hidden': 'true' });
+  svg.append(svgEl('use', { href: symbols + name }));
+  return svg;
+}
+
+function topFive(op) {
+  return op.online_rank > 0 && op.online_rank <= 5;
+}
+
 function isSealedOp(op) {
-  if (typeof op.online_rank === 'number' && op.online_rank > 0 && op.online_rank <= 5) return true;
-  return op.route_track === 'SEALED' || op.route_track === 'SATURATED';
+  return topFive(op) || op.route_track === 'SEALED' || op.route_track === 'SATURATED';
 }
 
 function gapOf(op) {
   const leader = op.leader_score_clean ?? op.leader_score;
-  if (leader === null || leader === undefined) return null;
-  return Math.max(0, Number(leader) - Number(op.main_best_score || 0));
+  if (!Number.isFinite(leader) || !Number.isFinite(op.main_best_score)) return null;
+  return Math.max(0, leader - op.main_best_score);
 }
 
 function weightedGap(op) {
-  const g = gapOf(op);
-  if (g === null) return -1;
-  return g * Math.max(1, Number(op.difficulty_weight || 1));
+  const gap = gapOf(op);
+  return gap === null ? -1 : gap * Math.max(1, Number(op.difficulty_weight || 1));
 }
 
-function renderRankChart(history, days) {
-  const wrap = byId('rank-chart');
-  clear(wrap);
-  const cutoff = Date.now() - days * 86400 * 1000;
-  const ptsRaw = (Array.isArray(history) ? history : []).filter(
-    (p) => typeof p?.rank === 'number' && Date.parse(p.at) >= cutoff,
-  );
-  if (ptsRaw.length < 2) {
-    wrap.appendChild(el('div', 'empty', '同步榜单后将展示排名走势'));
-    return;
-  }
-  const W = 400;
-  const H = 116;
-  const pX = 18;
-  const pT = 16;
-  const pB = 24;
-  const ranks = ptsRaw.map((p) => p.rank);
-  const minR = Math.max(1, Math.min(...ranks) - 1);
-  const maxR = Math.max(...ranks) + 1;
-  const pts = ptsRaw.map((p, i) => ({
-    x: pX + (i / (ptsRaw.length - 1)) * (W - pX * 2),
-    y: pT + ((p.rank - minR) / Math.max(1, maxR - minR)) * (H - pT - pB),
-    rank: p.rank,
-    at: p.at,
-  }));
+function dateLabel(time) {
+  const d = new Date(time);
+  const clock = d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+  return d.toDateString() === new Date().toDateString() ? clock : `${d.getMonth() + 1}/${d.getDate()} ${clock}`;
+}
 
-  const svg = svgEl('svg', { viewBox: `0 0 ${W} ${H}` });
+// Both graphs use observed timestamps. Never fill missing days or synthesize a baseline.
+export function samples(history, key, days) {
+  const now = Date.now();
+  const cutoff = now - days * dayMs;
+  return (Array.isArray(history) ? history : [])
+    .map((p) => ({ time: Date.parse(p?.at), value: p?.[key] }))
+    .filter((p) => p.time >= cutoff && p.time <= now && Number.isFinite(p.value) && (key !== 'rank' || p.value > 0))
+    .sort((a, b) => a.time - b.time);
+}
+
+export function trend(points, id, ranking = false, compact = false) {
+  const first = points[0];
+  const last = points.at(-1);
+  if (points.length < 2 || first.time === last.time) return null;
+
+  const detailed = ranking && !compact;
+  const w = detailed ? 390 : 90;
+  const h = detailed ? 124 : compact ? 46 : 32;
+  const pad = detailed ? 11 : 4;
+  const values = points.map((p) => p.value);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const label = (p) => `${dateLabel(p.time)} ${ranking ? '第 ' + p.value + ' 名' : fmtNum(p.value, 2) + ' 分'}`;
+  const svg = svgEl('svg', {
+    viewBox: `0 0 ${w} ${h}`,
+    role: 'img',
+    'aria-label': label(first) + ' 至 ' + label(last),
+  });
   const defs = svgEl('defs');
-  const grad = svgEl('linearGradient', { id: 'apexRankFill', x1: 0, y1: 0, x2: 0, y2: 1 });
-  grad.appendChild(svgEl('stop', { offset: '0%', 'stop-color': 'var(--blue)', 'stop-opacity': '0.22' }));
-  grad.appendChild(svgEl('stop', { offset: '100%', 'stop-color': 'var(--blue)', 'stop-opacity': '0' }));
-  defs.appendChild(grad);
-  svg.appendChild(defs);
-
-  svg.appendChild(svgEl('line', { x1: pX, y1: H - pB, x2: W - pX, y2: H - pB, stroke: 'var(--line)' }));
-  const lineD = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-  const areaD = `${lineD} L${pts.at(-1).x.toFixed(1)},${H - pB} L${pts[0].x.toFixed(1)},${H - pB} Z`;
-  svg.appendChild(svgEl('path', { d: areaD, fill: 'url(#apexRankFill)' }));
-  svg.appendChild(
+  const grad = svgEl('linearGradient', { id, x2: 0, y2: 1 });
+  grad.append(
+    svgEl('stop', { 'stop-color': 'var(--blue)', 'stop-opacity': '.21' }),
+    svgEl('stop', { offset: 1, 'stop-color': 'var(--blue)', 'stop-opacity': 0 }),
+  );
+  defs.append(grad);
+  svg.append(defs);
+  if (detailed) {
+    for (const y of [pad, h / 2, h - pad]) {
+      svg.append(svgEl('line', { x1: pad, x2: w - pad, y1: y, y2: y, stroke: 'var(--edge)', 'stroke-dasharray': '4 4' }));
+    }
+  }
+  const plot = points.map((p) => {
+    const offset = ranking ? p.value - min : max - p.value;
+    const x = pad + ((p.time - first.time) / (last.time - first.time)) * (w - pad * 2);
+    const y = min === max ? h / 2 : pad + (offset / (max - min)) * (h - pad * 2);
+    return { x: x.toFixed(2), y: y.toFixed(2) };
+  });
+  const d = 'M' + plot.map(({ x, y }) => `${x} ${y}`).join('L');
+  svg.append(
+    svgEl('path', { d: `${d}L${w - pad} ${h}H${pad}Z`, fill: `url(#${id})` }),
     svgEl('path', {
-      d: lineD,
-      fill: 'none',
-      stroke: 'var(--blue)',
-      'stroke-width': '2.6',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
+      d, fill: 'none', stroke: 'var(--blue)', 'stroke-width': ranking ? 2.5 : 1.7,
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round',
     }),
   );
-  const last = pts.at(-1);
-  for (const p of pts) {
-    svg.appendChild(
-      svgEl('circle', {
-        cx: p.x.toFixed(1),
-        cy: p.y.toFixed(1),
-        r: p === last ? '5' : '3',
-        fill: p === last ? 'var(--blue)' : 'var(--card)',
-        stroke: 'var(--blue)',
-        'stroke-width': '2',
-      }),
-    );
-  }
-  const labelIdxs = [0, Math.floor(pts.length / 2), pts.length - 1];
-  for (const idx of new Set(labelIdxs)) {
-    const p = pts[idx];
-    const dt = new Date(p.at);
-    const lbl = idx === pts.length - 1 ? '最新' : `${dt.getMonth() + 1}/${dt.getDate()}`;
-    const t = svgEl('text', {
-      x: p.x.toFixed(1),
-      y: H - 5,
-      'text-anchor': 'middle',
-      fill: 'var(--secondary)',
-      'font-size': '11.5',
+  if (detailed) {
+    // At up to one observation per hour, 30 days would otherwise be a solid band of dots.
+    plot.forEach(({ x, y }, i) => {
+      const end = i === plot.length - 1;
+      if (plot.length > 30 && i && !end) return;
+      const dot = svgEl('circle', {
+        cx: x, cy: y, r: end ? 5 : 3, fill: end ? 'var(--blue)' : 'var(--paper)',
+        stroke: 'var(--blue)', 'stroke-width': 2,
+      });
+      const title = svgEl('title');
+      title.textContent = label(points[i]);
+      dot.append(title);
+      svg.append(dot);
     });
-    t.textContent = lbl;
-    svg.appendChild(t);
   }
-  wrap.appendChild(svg);
+  if (compact) {
+    const { x, y } = plot.at(-1);
+    svg.append(svgEl('circle', { cx: x, cy: y, r: 4, fill: 'var(--blue)' }));
+    svg.setAttribute('class', 'aw-line');
+  }
+  return svg;
 }
 
-function renderLeaderboard(kpi, ops) {
-  const box = byId('home-leaderboard');
-  clear(box);
-  const top = Array.isArray(kpi?.leaderboard_top) ? kpi.leaderboard_top : [];
-  const teamName = (kpi?.board_team_name || '').trim().toLowerCase();
+function renderRankChart() {
+  const wrap = byId('rank-chart');
+  const points = samples(state.overview?.kpi?.rank_history, 'rank', state.rankDays);
+  const chart = trend(points, 'rank-fill', true);
+  if (!chart) {
+    wrap.replaceChildren(el('div', 'empty', '该时段的排名记录不足两次，请同步榜单'));
+    return;
+  }
+  const labels = el('div', 'rank-labels');
+  for (const { time, value } of [points[0], points.at(-1)]) {
+    labels.append(el('span', '', `${dateLabel(time)}　#${value}`));
+  }
+  wrap.replaceChildren(chart, labels);
+}
 
-  if (top.length > 0) {
-    for (const row of top.slice(0, 6)) {
-      const isMe =
-        (teamName && String(row.team || '').toLowerCase() === teamName) ||
-        (kpi?.team_rank && Number(row.rank) === Number(kpi.team_rank));
-      const div = el('div', `lb-row${row.rank === 1 ? ' top1' : ''}${isMe ? ' me' : ''}`);
-      div.appendChild(el('span', 'lb-rank mono', String(row.rank ?? '—')));
-      div.appendChild(el('span', 'lb-name', row.team || `第 ${row.rank} 名`));
-      div.appendChild(el('span', 'lb-score mono', fmtNum(row.score, 1)));
-      box.appendChild(div);
+function renderLeaderboard(kpi) {
+  const list = byId('home-leaderboard');
+  const summary = byId('home-rank-summary');
+  const top = Array.isArray(kpi.leaderboard_top) ? kpi.leaderboard_top : [];
+  const teamName = kpi.board_team_name?.trim() || '';
+  const rank = kpi.team_rank ? `#${kpi.team_rank}${kpi.estimated_rank ? '（估算）' : ''}` : '暂无排名';
+  summary.replaceChildren(
+    el('span', '', teamName || '未绑定队名'),
+    el('strong', '', rank),
+    el('strong', '', kpi.team_total_score == null ? '—' : fmtNum(kpi.team_total_score, 2) + ' 分'),
+  );
+  clear(list);
+  if (!top.length) {
+    list.append(el('div', 'empty', teamName ? '暂无总榜数据，请同步榜单' : '绑定队名并同步后查看赛事榜单'));
+    return;
+  }
+  for (const row of top) {
+    const isMe = teamName && String(row.team || '').trim().toLowerCase() === teamName.toLowerCase();
+    const div = el('div', `lb-row${isMe ? ' me' : ''}`);
+    div.append(
+      el('span', 'lb-rank', row.rank ? '#' + row.rank : '—'),
+      el('span', 'lb-name', row.team || '—'),
+      el('span', 'lb-score', fmtNum(row.score, 2)),
+    );
+    list.append(div);
+  }
+}
+
+function renderRanking(kpi, ops) {
+  const rank = byId('kpi-rank');
+  const hint = byId('home-brief');
+  const delta = byId('kpi-rank-delta');
+  const points = samples(kpi.rank_history, 'rank', 7);
+  rank.textContent = '—';
+  hint.textContent = kpi.board_team_name ? '待同步榜单' : '未绑定队名';
+  delta.hidden = true;
+  if (kpi.team_rank) {
+    rank.replaceChildren(el('span', '', '#'), String(kpi.team_rank));
+    hint.textContent = kpi.estimated_rank ? '估算排名' : '';
+    if (!kpi.estimated_rank && points.length > 1 && points.at(-1).value === kpi.team_rank) {
+      const diff = points[0].value - kpi.team_rank;
+      const chip = el('span', diff < 0 ? 'down' : '');
+      if (diff) chip.append(icon('arrow-up'), String(Math.abs(diff)));
+      else chip.textContent = '持平';
+      const start = dateLabel(points[0].time);
+      delta.replaceChildren(chip, '较 ' + start.split(' ')[0]);
+      delta.setAttribute('aria-label', `较 ${start} ${diff ? (diff > 0 ? '上升' : '下降') + Math.abs(diff) + ' 名' : '持平'}`);
+      delta.hidden = false;
     }
-    return;
   }
+  hint.hidden = !hint.textContent;
+  rank.setAttribute('aria-label', `战队总排名 ${rank.textContent} ${hint.textContent}，查看排名走势`);
+  byId('kpi-total').textContent = fmtNum(kpi.team_total_score, 2);
+  const gap = byId('kpi-gap');
+  gap.previousElementSibling.textContent = kpi.estimated_gap_to_top10 ? '距前十（估算）' : '距前十';
+  gap.textContent = fmtNum(kpi.gap_to_top10, 2);
+  if (kpi.gap_to_top10 != null) gap.append(el('small', '', '分'));
+  const count = byId('kpi-top-five');
+  count.textContent = '—';
+  if (ops.length) count.replaceChildren(String(ops.filter(topFive).length), el('em', '', ' / ' + ops.length));
 
-  // Graceful fallback: show top ranked ops standings from real OpState
-  const rankedOps = [...ops]
-    .filter((o) => typeof o.online_rank === 'number' && o.online_rank > 0)
-    .sort((a, b) => a.online_rank - b.online_rank)
-    .slice(0, 5);
-  if (!rankedOps.length) {
-    box.appendChild(el('div', 'empty', '绑定队名并同步后显示榜单'));
-    return;
-  }
-  for (const op of rankedOps) {
-    const div = el('div', `lb-row${op.online_rank <= 3 ? ' top1' : ''}`);
-    div.appendChild(el('span', 'lb-rank mono', `#${op.online_rank}`));
-    div.appendChild(el('span', 'lb-name mono', op.op_slug));
-    div.appendChild(el('span', 'lb-score mono', fmtNum(op.main_best_score, 1)));
-    box.appendChild(div);
-  }
+  renderLeaderboard(kpi);
+  renderRankChart();
+}
+
+function renderSyncTime({ ops, recent_events }) {
+  const latest = Math.max(...ops.map((op) => Date.parse(op.last_board_sync_at)).filter(Number.isFinite));
+  const sync = Array.isArray(recent_events) && recent_events.find((event) => event.kind === 'board.synced');
+  const warning = sync && ['warn', 'error'].includes(sync.severity) && Date.parse(sync.created_at) >= latest;
+  const stamp = byId('home-sync-time');
+  stamp.hidden = !warning && !Number.isFinite(latest);
+  stamp.classList.toggle('warning', Boolean(warning));
+  if (stamp.hidden) return;
+  const dt = new Date(latest);
+  const label = dt.toDateString() === new Date().toDateString()
+    ? dateLabel(latest) : `${dt.getMonth() + 1}/${dt.getDate()}`;
+  stamp.textContent = warning ? '同步有告警' : label + ' 同步';
+  stamp.title = warning ? sync.summary : '最近一次算子榜单同步 ' + dt.toLocaleString('zh-CN');
 }
 
 function renderResourceRings(kpi) {
-  const svg = byId('resource-rings');
-  const legend = byId('resource-legend');
-  clear(svg);
-  clear(legend);
-
-  const npuRatio = kpi.total_npus ? Math.min(1, kpi.active_npus / kpi.total_npus) : 0;
-  const remain = Math.max(0, (kpi.main_daily_limit || 50) - (kpi.main_daily_used || 0));
-  const quotaRatio = kpi.main_daily_limit ? Math.min(1, remain / kpi.main_daily_limit) : 0;
-  const agentRatio = Math.min(1, (kpi.online_agents || 0) / Math.max(1, (kpi.online_agents || 0) + 1));
-
-  const rings = [
-    { r: 58, ratio: npuRatio, color: 'var(--blue)' },
-    { r: 43, ratio: quotaRatio, color: 'var(--purple)' },
-    { r: 28, ratio: agentRatio, color: 'var(--green)' },
-  ];
-  for (const ring of rings) {
-    const c = 2 * Math.PI * ring.r;
-    svg.appendChild(
-      svgEl('circle', { r: ring.r, fill: 'none', stroke: 'var(--soft)', 'stroke-width': '11' }),
-    );
-    svg.appendChild(
-      svgEl('circle', {
-        r: ring.r,
-        fill: 'none',
-        stroke: ring.color,
-        'stroke-width': '11',
-        'stroke-linecap': 'round',
-        'stroke-dasharray': `${(c * ring.ratio).toFixed(1)} ${c.toFixed(1)}`,
-        transform: 'rotate(-90)',
-      }),
-    );
+  const remain = kpi.main_submitters > 0 && Number.isFinite(kpi.main_daily_limit) && Number.isFinite(kpi.main_daily_used)
+    ? Math.max(0, kpi.main_daily_limit - kpi.main_daily_used) : null;
+  function meter(ringId, labelId, value, limit) {
+    const ratio = limit > 0 && value > 0 ? Math.min(1, value / limit) : 0;
+    const arc = byId(ringId);
+    arc.setAttribute('stroke-dasharray', `${100 * ratio} ${100 * (1 - ratio)}`);
+    arc.setAttribute('stroke-linecap', ratio > 0 ? 'round' : 'butt');
+    byId(labelId).replaceChildren(String(value ?? '—'), el('small', '', ' / ' + (limit ?? '—')));
   }
-
-  const items = [
-    { dot: 'd-blue', label: '910B 在线', main: String(kpi.active_npus || 0), sub: `/ ${kpi.total_npus || 0}` },
-    { dot: 'd-purple', label: '主号配额', main: String(remain), sub: `/ ${kpi.main_daily_limit || 50}` },
-    { dot: 'd-green', label: '在线 Agent', main: String(kpi.online_agents || 0), sub: '活跃' },
-  ];
-  for (const it of items) {
-    const row = el('div', 'rl-item');
-    const lbl = el('span');
-    lbl.appendChild(el('i', `rl-dot ${it.dot}`));
-    lbl.appendChild(document.createTextNode(it.label));
-    const val = el('b', 'mono');
-    val.appendChild(document.createTextNode(`${it.main} `));
-    val.appendChild(el('em', '', it.sub));
-    row.appendChild(lbl);
-    row.appendChild(val);
-    legend.appendChild(row);
-  }
+  meter('npu-ring', 'kpi-npu', kpi.active_npus, kpi.total_npus);
+  meter('quota-ring', 'kpi-quota', remain, kpi.main_submitters > 0 ? kpi.main_daily_limit : null);
+  if (kpi.main_submitters === 0) byId('kpi-quota').textContent = '未接入';
+  byId('kpi-agents').textContent = kpi.online_agents ?? '—';
 }
 
 function opStatusBadge(op) {
-  if (op.bench_mode === 'CALIBRATE_BENCH') return { text: '需校准基准', cls: 'c-red' };
-  const leased = (op.active_leases?.length || 0) + (op.bucket_counts?.leased || 0);
-  if (leased > 0) return { text: 'Agent 优化中', cls: 'c-blue' };
-  if (isSealedOp(op)) return { text: '前五 / 封口', cls: 'c-green' };
-  const g = gapOf(op);
-  if (g !== null && g >= 8) return { text: `差 ${g.toFixed(1)} · 优先`, cls: 'c-orange' };
-  return { text: op.route_track || '待优化', cls: 'c-muted' };
+  if (op.bench_mode === 'CALIBRATE_BENCH') return ['待校准', 'amber'];
+  if (op.bench_mode === 'HALT_FOR_HUMAN') return ['待介入', 'amber'];
+  if (op.active_leases?.length || op.bucket_counts?.leased) return ['优化中', 'blue'];
+  if (topFive(op)) return ['前五', 'green'];
+  if (op.route_track === 'SATURATED') return ['已饱和', 'violet'];
+  if (op.route_track === 'SEALED') return ['已封口', 'green'];
+  if (gapOf(op) >= 8) return ['优先', 'amber'];
+  return ['待优化', 'gray'];
 }
 
-function renderOpsTable(ops) {
+function compareOps(a, b) {
+  const values = {
+    rank: (op) => op.online_rank || null,
+    gap: gapOf,
+    score: (op) => op.main_best_score,
+  };
+  if (sortColumn === 'name') {
+    return direction * (opOrder(a.op_slug) - opOrder(b.op_slug) ||
+      (a.display_name || a.op_slug).localeCompare(b.display_name || b.op_slug, 'zh-CN'));
+  }
+  if (sortColumn) {
+    const left = values[sortColumn](a);
+    const right = values[sortColumn](b);
+    if (left == null || right == null) return Number(left == null) - Number(right == null);
+    return direction * (left - right);
+  }
+  return weightedGap(b) - weightedGap(a) || opOrder(a.op_slug) - opOrder(b.op_slug);
+}
+
+function renderOpsTable() {
+  const query = byId('op-query').value.trim().toLowerCase();
+  const rows = state.ops.filter((op) => {
+    if (state.opFilter === 'focus' && isSealedOp(op)) return false;
+    if (state.opFilter === 'sealed' && !isSealedOp(op)) return false;
+    return [op.op_slug, op.display_name, op.problem_id].join(' ').toLowerCase().includes(query);
+  }).sort(compareOps);
   const box = byId('home-op-table');
   clear(box);
-  const sorted = [...ops].sort((a, b) => weightedGap(b) - weightedGap(a) || opOrder(a.op_slug) - opOrder(b.op_slug));
-  const filtered = sorted.filter((op) => {
-    if (state.opFilter === 'focus') return !isSealedOp(op);
-    if (state.opFilter === 'sealed') return isSealedOp(op);
-    return true;
-  });
-  if (!filtered.length) {
-    box.appendChild(el('div', 'empty', '暂无匹配算子'));
-    return;
+  byId('home-op-count').textContent = state.overview ? rows.length : '—';
+  byId('home-ops-empty').hidden = Boolean(rows.length);
+  byId('btn-reset-ops').hidden = !state.ops.length;
+  if (state.overview) byId('home-ops-message').textContent = state.ops.length ? '没有匹配的算子' : '战队暂无算子';
+  for (const b of document.querySelectorAll('#op-filter-seg button')) {
+    b.setAttribute('aria-pressed', b.dataset.filter === state.opFilter);
+    b.classList.toggle('active', b.dataset.filter === state.opFilter);
   }
-  for (const op of filtered) {
-    const btn = el('button', 'op-row');
+  for (const btn of document.querySelectorAll('#view-home [data-sort]')) {
+    const active = btn.dataset.sort === sortColumn;
+    if (active) btn.parentElement.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
+    else btn.parentElement.removeAttribute('aria-sort');
+    btn.querySelector('use').setAttribute('href', symbols + (active ? 'arrow-up' : 'chevrons-up-down'));
+  }
+
+  for (const [i, op] of rows.entries()) {
+    const row = el('tr');
+    const name = el('td');
+    const btn = el('button', 'opname');
     btn.type = 'button';
-    btn.appendChild(el('b', 'mono', op.op_slug));
-    btn.appendChild(el('span', 'mono', op.online_rank ? `#${op.online_rank}` : '—'));
-    btn.appendChild(el('span', 'mono', fmtNum(op.main_best_score, 1)));
-    const st = opStatusBadge(op);
-    const cell = el('span');
-    cell.appendChild(tagEl(st.text, st.cls));
-    btn.appendChild(cell);
-    btn.appendChild(el('span', 'chevron', '›'));
-    btn.addEventListener('click', () => openOpDrawer(op.op_slug));
-    box.appendChild(btn);
-  }
-}
-
-function renderActivityFeed(events, onJumpAi) {
-  const box = byId('home-activity-feed');
-  clear(box);
-  const list = Array.isArray(events) ? events.slice(0, 8) : [];
-  if (!list.length) {
-    box.appendChild(el('div', 'empty', '暂无近期动态'));
-    return;
-  }
-  for (const ev of list) {
-    const btn = el('button', 'feed-item');
-    btn.type = 'button';
-    const sev = String(ev.severity || 'info');
-    const cls = sev === 'error' ? 'c-red' : sev === 'warn' ? 'c-orange' : sev === 'success' ? 'c-green' : 'c-blue';
-    const sym = sev === 'error' || sev === 'warn' ? '!' : sev === 'success' ? '✓' : '●';
-    btn.appendChild(el('span', `feed-ico ${cls}`, sym));
-    const body = el('span', 'feed-body');
-    body.appendChild(el('b', '', ev.summary || ev.kind || '系统事件'));
-    body.appendChild(el('span', '', `${fmtRelativeAge(ev.created_at)}${ev.op_slug ? ` · ${ev.op_slug}` : ''}`));
-    btn.appendChild(body);
-    btn.addEventListener('click', () => {
-      if (ev.op_slug) {
-        if (sev === 'warn' || sev === 'error') onJumpAi(ev.op_slug);
-        else openOpDrawer(ev.op_slug);
-      }
-    });
-    box.appendChild(btn);
-  }
-}
-
-export async function loadHomeView({ onJumpAi }) {
-  const data = await apiFetch('/api/v1/workflow/overview');
-  state.overview = data;
-  const kpi = data.kpi || {};
-  const ops = Array.isArray(data.ops) ? data.ops : [];
-  state.ops = ops;
-
-  const displayName = state.me?.user?.display_name || state.me?.user?.username || '成员';
-  if (state.activeView === 'home') {
-    byId('stage-title').textContent = greetingText(displayName);
-  }
-
-  // Welcome single-line brief
-  const brief = byId('home-brief');
-  clear(brief);
-  const topRoi = [...ops].sort((a, b) => weightedGap(b) - weightedGap(a))[0];
-  brief.appendChild(document.createTextNode('当前总榜 '));
-  brief.appendChild(el('b', 'mono', kpi.team_rank ? `#${kpi.team_rank}` : '未绑定'));
-  if (kpi.gap_to_top10 !== null && kpi.gap_to_top10 !== undefined) {
-    brief.appendChild(document.createTextNode(' · 距前十线 '));
-    brief.appendChild(el('b', 'mono', `${fmtNum(kpi.gap_to_top10, 1)} 分`));
-  }
-  if (topRoi) {
-    brief.appendChild(document.createTextNode(' · 当前优先题 '));
-    brief.appendChild(el('b', 'mono', topRoi.op_slug));
-  }
-
-  byId('kpi-rank').textContent = kpi.team_rank ? `#${kpi.team_rank}` : '—';
-  const gapParts = [];
-  if (kpi.team_total_score !== null && kpi.team_total_score !== undefined) {
-    gapParts.push(`${fmtNum(kpi.team_total_score, 1)} 分`);
-  }
-  if (kpi.board_team_name) gapParts.push(kpi.board_team_name);
-  byId('kpi-gap').textContent = gapParts.join(' · ');
-
-  const hist = Array.isArray(kpi.rank_history) ? kpi.rank_history : [];
-  const deltaEl = byId('kpi-rank-delta');
-  if (hist.length >= 2) {
-    const diff = hist[0].rank - hist.at(-1).rank;
-    if (diff !== 0) {
-      deltaEl.textContent = diff > 0 ? `↑ ${diff}` : `↓ ${Math.abs(diff)}`;
-      deltaEl.className = `up${diff < 0 ? ' down' : ''}`;
-      deltaEl.hidden = false;
-    } else {
-      deltaEl.hidden = true;
+    btn.setAttribute('aria-haspopup', 'dialog');
+    btn.title = op.op_slug;
+    const index = op.op_slug.match(/^\d+(?=-)/)?.[0];
+    if (index) btn.append(el('span', 'opid', index));
+    const label = el('span');
+    const nameParts = (op.display_name || op.op_slug.replace(/^\d+-/, '')).split(/(?<=[a-z])(?=[A-Z][a-z])/);
+    for (const part of nameParts) {
+      if (label.firstChild) label.append(el('wbr'));
+      label.append(part);
     }
-  } else {
-    deltaEl.hidden = true;
-  }
+    btn.append(label);
+    name.append(btn);
 
-  renderRankChart(hist, state.rankDays);
-  renderLeaderboard(kpi, ops);
-  renderResourceRings(kpi);
+    const rank = el('td', '', '—');
+    if (op.online_rank > 0) rank.replaceChildren(el('span', 'hash', '#'), String(op.online_rank));
+    const gap = el('td', '', fmtNum(gapOf(op), 2));
+    gap.title = gapOf(op) == null ? '缺少榜单得分' : `难度权重 ${op.difficulty_weight ?? 1}，加权分差 ${fmtNum(weightedGap(op), 2)}`;
+    const graph = el('td');
+    const points = samples(op.score_history, 'score', 7);
+    const mini = trend(points, 'op-fill-' + i);
+    graph.title = mini?.getAttribute('aria-label') || '最近 7 天的榜单得分记录不足两次';
+    graph.append(mini || el('span', 'trend-empty', '—'));
+
+    const status = el('td');
+    const [text, color] = opStatusBadge(op);
+    status.append(el('span', 'op-tag ' + color, text));
+    status.title = [op.route_track, op.bench_mode].filter(Boolean).join(' / ');
+    const arrow = el('td');
+    arrow.append(icon('chevron-right'));
+    row.append(name, rank, el('td', '', fmtNum(op.main_best_score, 2)), gap, graph, status, arrow);
+    row.addEventListener('click', () => openOpDrawer(op.op_slug));
+    box.append(row);
+  }
+}
+
+function eventMeta(ev) {
+  if (ev.severity === 'error' || ev.severity === 'warn') return ['target', 'amber'];
+  if (ev.kind?.startsWith('node.')) return ['cpu', 'green'];
+  if (ev.severity === 'success') return ['circle-check', 'green'];
+  if (/^(skill|kb)\./.test(ev.kind)) return ['book-open', 'violet'];
+  if (ev.kind?.startsWith('board.')) return ['trophy', 'blue'];
+  return ['bot', 'blue'];
+}
+
+export function openTeamEvent(ev) {
+  if (ev.op_slug) {
+    if (ev.severity === 'warn' || ev.severity === 'error') savedHomeJumpAi(ev.op_slug);
+    else openOpDrawer(ev.op_slug);
+  } else if (/^(kb|skill)\./.test(ev.kind)) savedHomeNav('kb');
+  else if (ev.kind?.startsWith('board.')) byId('kpi-rank').click();
+  else if (ev.kind?.startsWith('command_center.')) savedHomeNav('ai', { board: true, opSlug: '' });
+  else savedHomeNav('compute', { computeTab: 'resources' });
+}
+
+function renderActivityFeed() {
+  const list = state.overview?.recent_events;
+  const box = byId('home-activity-feed');
+  const toggle = byId('btn-home-events');
+  clear(box);
+  toggle.hidden = !Array.isArray(list) || list.length <= 6;
+  toggle.setAttribute('aria-expanded', eventsExpanded);
+  toggle.textContent = eventsExpanded ? '收起动态' : '全部动态';
+  if (!Array.isArray(list) || !list.length) {
+    box.append(el('div', 'empty', Array.isArray(list) ? '暂无近期动态' : '未能加载团队动态'));
+    return;
+  }
+  for (const ev of eventsExpanded ? list : list.slice(0, 6)) {
+    const [symbol, color] = eventMeta(ev);
+    const op = state.ops.find((o) => o.op_slug === ev.op_slug);
+    const entry = el('button', 'entry');
+    entry.type = 'button';
+    const badge = el('span', 'event-icon ' + color);
+    badge.append(icon(symbol));
+    const body = el('span', 'story');
+    const title = el('strong', '', ev.summary || ev.kind || '系统事件');
+    entry.title = title.textContent;
+    body.append(title, el('small', '', op?.display_name || ev.op_slug || ev.actor_name || ev.kind));
+    const time = el('time', '', fmtRelativeAge(ev.created_at));
+    if (ev.created_at) time.dateTime = ev.created_at;
+    entry.append(badge, body, time);
+    entry.addEventListener('click', () => openTeamEvent(ev));
+    box.append(entry);
+  }
+}
+
+export function openHomeEvents() {
+  eventsExpanded = true;
+  renderActivityFeed();
+  byId('home-activity-feed').closest('section').scrollIntoView({ block: 'start' });
+}
+
+export async function loadHomeView() {
+  const epoch = state.workspaceEpoch;
+  const request = ++overviewRequest;
+  const stale = () => epoch !== state.workspaceEpoch || request !== overviewRequest;
+  let data;
+  try {
+    data = await apiFetch('/api/v1/workflow/overview');
+    if (!data?.kpi || !Array.isArray(data.ops)) throw new Error('战队总览数据不完整');
+  } catch (error) {
+    if (stale()) return;
+    byId('home-notice').hidden = false;
+    byId('home-notice-text').textContent = state.overview
+      ? '刷新失败，当前仍显示上次加载的数据。' : '无法加载战队总览。';
+    if (!state.overview) {
+      byId('home-brief').textContent = '加载失败';
+      byId('home-ops-message').textContent = '未能加载算子';
+      renderActivityFeed();
+    }
+    throw error;
+  }
+  if (stale()) return;
+  byId('home-notice').hidden = true;
+  state.overview = data;
+  state.ops = data.ops;
+  renderRanking(data.kpi, data.ops);
+  renderSyncTime(data);
+  renderResourceRings(data.kpi);
+  renderOpsTable();
+  renderActivityFeed();
 
   const kitVer = data.contest_kit?.version || '版本未上报';
-  byId('btn-home-skill-ver').textContent = `Skill ${kitVer} · v${kpi.skill_release_seq || 0}`;
-
-  renderOpsTable(ops);
-  renderActivityFeed(data.recent_events, onJumpAi);
+  const seq = data.kpi.skill_release_seq;
+  byId('btn-home-skill-ver').querySelector('span').textContent =
+    `Skill ${kitVer}${seq ? ' · v' + seq : ''}`;
 
   // Lightweight badge refresh for KB curation, pending skill rules & active orders
   const [curData, skillsData, ccData] = await Promise.all([
-    apiGetOptional('/api/v1/kb/curation-queue?limit=50'),
+    apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
-    apiGetOptional('/api/v1/command-center/tasks?limit=30'),
+    apiGetOptional('/api/v1/command-center/tasks?board_only=true&limit=1'),
   ]);
+  if (stale()) return;
   const pendingCur = (Array.isArray(curData?.items) ? curData.items : []).filter((c) =>
     ['pending_curate', 'ready_review', 'auto_submitted'].includes(c.status),
   ).length;
@@ -361,17 +460,33 @@ export async function loadHomeView({ onJumpAi }) {
   const kbBadge = byId('nav-kb-count');
   kbBadge.textContent = String(pendingKb);
   kbBadge.hidden = pendingKb <= 0;
-  byId('btn-home-kb-pending').textContent = pendingKb > 0 ? `${pendingKb} 条待审 ›` : '知识库 ›';
+  const pending = byId('btn-home-kb-pending');
+  pending.textContent = pendingKb > 0 ? `知识库 · ${pendingKb} 条待审` : '知识库';
+  pending.title = curData && skillsData ? '查看知识库' : '待审统计未全部加载，点击查看知识库';
 
-  const activeOrders = (Array.isArray(ccData?.items) ? ccData.items : []).filter((t) =>
-    ['proposed', 'queued', 'acknowledged', 'running', 'waiting_evidence'].includes(t.status),
-  ).length;
-  const orderBadge = byId('nav-order-count');
-  orderBadge.textContent = String(activeOrders);
-  orderBadge.hidden = activeOrders <= 0;
+  updateTaskBadge(ccData);
 }
 
-/* ==================== OP HOLOGRAM DRAWER ==================== */
+/* Operator details, including the score history hidden on small screens. */
+function renderScoreSummary(op) {
+  const summary = el('div', 'soft-box op-score-summary');
+  const values = el('div');
+  for (const [label, value] of [
+    ['单题排名', op.online_rank > 0 ? '#' + op.online_rank : '—'],
+    ['最高分', fmtNum(op.main_best_score, 2)],
+    ['距榜首', fmtNum(gapOf(op), 2)],
+  ]) {
+    const cell = el('div');
+    cell.append(el('span', 'lbl', label), el('b', '', value));
+    values.append(cell);
+  }
+  const line = el('div', 'op-score-chart');
+  const chart = trend(samples(op.score_history, 'score', 7), 'drawer-score-fill');
+  line.append(el('span', 'lbl', '7 天得分趋势'), chart || el('span', 'lbl', '得分记录不足两次'));
+  summary.append(values, line);
+  return summary;
+}
+
 function renderCorrelationScatter(points, rho, tau) {
   const box = el('div', 'soft-box');
   const top = el('div', 'row-between');
@@ -430,6 +545,8 @@ function renderDrawerBody() {
 
   if (drawerTab === 'buckets') {
     const st = drawerDetail.state || {};
+    const op = state.ops.find((item) => item.op_slug === drawerOpSlug);
+    if (op) body.append(renderScoreSummary(op));
     const lf = drawerDossier?.dossier?.local_frontier || null;
     if (lf && (lf.opt_tag || lf.working_rev != null || lf.active_direction)) {
       const fBox = el('div', 'soft-box');
@@ -574,6 +691,10 @@ function renderDrawerBody() {
     });
     body.appendChild(resWrap);
 
+    if (drawerProbes === null) {
+      body.appendChild(el('div', 'empty', '未能加载探针记录，请重新打开算子重试'));
+      return;
+    }
     if (!drawerProbes.length) {
       body.appendChild(el('div', 'empty', '本题暂无探针记录'));
       return;
@@ -670,27 +791,37 @@ function renderDrawerBody() {
 
 export async function openOpDrawer(opSlug) {
   const epoch = state.workspaceEpoch;
+  const request = ++drawerRequest;
   drawerOpSlug = opSlug;
   drawerTab = 'buckets';
   drawerDetail = null;
+  byId('dr-captain-bar').hidden = true;
+  byId('btn-dr-download').hidden = true;
   drawerResearch = { scopesResp: null, researchResp: null, errorMessage: null };
   byId('dr-title').textContent = opSlug;
   byId('op-drawer').hidden = false;
   renderDrawerBody();
 
+  const stale = () => epoch !== state.workspaceEpoch || drawerRequest !== request || byId('op-drawer').hidden;
   const [detail, dossier, probes, scopesResp] = await Promise.all([
     apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}`),
     apiGetOptional(`/api/v1/workflow/ops/${encodeURIComponent(opSlug)}/dossier`),
-    apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(opSlug)}&limit=20`),
+    apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(opSlug)}`),
     apiGetOptional(`/api/v1/probes/research/scopes?op_slug=${encodeURIComponent(opSlug)}`),
-  ]);
-  if (epoch !== state.workspaceEpoch) return;
+  ]).catch((err) => {
+    if (!stale()) {
+      byId('op-drawer').hidden = true;
+      showToast(err.message);
+    }
+    return [];
+  });
+  if (stale() || !detail) return;
   drawerDetail = detail;
   drawerDossier = dossier;
-  drawerProbes = Array.isArray(probes?.records) ? probes.records : Array.isArray(probes?.items) ? probes.items : [];
+  drawerProbes = Array.isArray(probes?.records) ? probes.records : Array.isArray(probes?.items) ? probes.items : null;
   drawerResearch.scopesResp = scopesResp;
   if (scopesResp === null) {
-    drawerResearch.errorMessage = '研究范围加载失败，未覆盖或伪装为空状态';
+    drawerResearch.errorMessage = '未能加载研究范围，请重新打开算子重试';
   } else {
     const firstScope = Array.isArray(scopesResp?.scopes) ? scopesResp.scopes[0]?.scope : null;
     if (firstScope) {
@@ -702,10 +833,10 @@ export async function openOpDrawer(opSlug) {
           level: 2,
           limit: 50,
         });
-        if (epoch !== state.workspaceEpoch) return;
+        if (stale()) return;
         drawerResearch.researchResp = rResp;
       } catch (err) {
-        if (epoch !== state.workspaceEpoch) return;
+        if (stale()) return;
         drawerResearch.errorMessage = err.message;
       }
     }
@@ -733,40 +864,129 @@ export async function openOpDrawer(opSlug) {
   renderDrawerBody();
 }
 
+function syncResult(data) {
+  const count = data?.synced_ops?.length ?? 0;
+  const warnings = data?.errors?.length ?? 0;
+  if (warnings) return `已同步 ${count} 道题，${warnings} 项告警：${data.errors[0]}`;
+  return count ? `已同步 ${count} 道题的榜单` : '本次未同步任何算子，请检查榜单配置';
+}
+
+function initRankModal(onNavigate) {
+  const modal = byId('modal-ranks');
+  const close = byId('btn-close-ranks');
+  function dismiss() {
+    modal.hidden = true;
+  }
+  for (const button of document.querySelectorAll('[data-ranks]')) {
+    button.addEventListener('click', () => {
+      if (!state.overview) return;
+      modal.hidden = false;
+      modal.querySelector('.modal-body').scrollTop = 0;
+    });
+  }
+  close.addEventListener('click', dismiss);
+  modal.addEventListener('click', (event) => {
+    if (event.target === modal) dismiss();
+  });
+  byId('btn-bind-team').addEventListener('click', () => {
+    dismiss();
+    onNavigate('settings', { settingsTab: 'policy' });
+  });
+  const ranges = document.querySelectorAll('#rank-range button');
+  for (const btn of ranges) {
+    btn.addEventListener('click', () => {
+      state.rankDays = Number(btn.dataset.days);
+      for (const option of ranges) {
+        option.setAttribute('aria-pressed', option === btn);
+        option.classList.toggle('active', option === btn);
+      }
+      renderRankChart();
+    });
+  }
+}
+
+function initOpsControls() {
+  const search = byId('btn-op-search');
+  const input = byId('op-query');
+  const box = byId('home-search');
+  function toggleSearch(show) {
+    box.hidden = !show;
+    search.setAttribute('aria-expanded', show);
+    if (show) input.focus();
+    else {
+      input.value = '';
+      renderOpsTable();
+      search.focus();
+    }
+  }
+  search.addEventListener('click', () => toggleSearch(box.hidden));
+  byId('btn-close-search').addEventListener('click', () => toggleSearch(false));
+  input.addEventListener('input', renderOpsTable);
+  input.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !event.isComposing) {
+      event.preventDefault();
+      toggleSearch(false);
+    }
+  });
+  byId('btn-reset-ops').addEventListener('click', () => {
+    sortColumn = '';
+    state.opFilter = 'all';
+    toggleSearch(false);
+  });
+  for (const btn of document.querySelectorAll('#op-filter-seg button')) {
+    btn.addEventListener('click', () => {
+      state.opFilter = btn.dataset.filter;
+      renderOpsTable();
+    });
+  }
+  for (const btn of document.querySelectorAll('#view-home [data-sort]')) {
+    btn.addEventListener('click', () => {
+      const column = btn.dataset.sort;
+      const initial = ['rank', 'name'].includes(column) ? 1 : -1;
+      if (column !== sortColumn) {
+        sortColumn = column;
+        direction = initial;
+      } else if (direction === initial) direction *= -1;
+      else sortColumn = '';
+      renderOpsTable();
+    });
+  }
+}
+
 export function initHome({ onNavigate, onJumpAi }) {
-  savedHomeNav = typeof onNavigate === 'function' ? onNavigate : () => {};
-  savedHomeJumpAi = typeof onJumpAi === 'function' ? onJumpAi : () => {};
-  document.querySelectorAll('#rank-range button').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.rankDays = Number(b.dataset.days || 7);
-      document.querySelectorAll('#rank-range button').forEach((x) => x.classList.toggle('active', x === b));
-      renderRankChart(state.overview?.kpi?.rank_history || [], state.rankDays);
-    });
+  savedHomeNav = onNavigate;
+  savedHomeJumpAi = onJumpAi;
+  initRankModal(onNavigate);
+  initOpsControls();
+  byId('btn-home-events').addEventListener('click', () => {
+    eventsExpanded = !eventsExpanded;
+    renderActivityFeed();
   });
-
-  document.querySelectorAll('#op-filter-seg button').forEach((b) => {
-    b.addEventListener('click', () => {
-      state.opFilter = b.dataset.filter || 'all';
-      document.querySelectorAll('#op-filter-seg button').forEach((x) => x.classList.toggle('active', x === b));
-      renderOpsTable(state.ops);
-    });
+  byId('btn-home-go-ai').addEventListener('click', () => onNavigate('ai', { board: true, opSlug: '' }));
+  for (const id of ['btn-home-go-compute', 'btn-home-go-runs', 'btn-home-resources']) {
+    const computeTab = id === 'btn-home-go-runs' ? 'runs' : 'resources';
+    byId(id).addEventListener('click', () => onNavigate('compute', { computeTab }));
+  }
+  byId('btn-home-skill-ver').addEventListener('click', () => onNavigate('kb', { stage: 'active' }));
+  byId('btn-home-kb-pending').addEventListener('click', () => {
+    onNavigate('kb', byId('nav-kb-count').hidden ? {} : { stage: 'pending' });
   });
-
-  byId('btn-home-go-ai').addEventListener('click', () => onNavigate('ai'));
-  byId('btn-home-go-compute').addEventListener('click', () => onNavigate('compute'));
-  byId('btn-home-go-runs').addEventListener('click', () => onNavigate('compute'));
-  byId('btn-home-skill-ver').addEventListener('click', () => onNavigate('kb'));
-  byId('btn-home-kb-pending').addEventListener('click', () => onNavigate('kb'));
-  byId('btn-bind-team').addEventListener('click', () => onNavigate('settings', { settingsTab: 'policy' }));
-
-  byId('btn-home-sync-board').addEventListener('click', async () => {
+  byId('btn-home-reload').addEventListener('click', () => loadHomeView().catch((err) => showToast(err.message)));
+  const sync = byId('btn-home-sync-board');
+  sync.addEventListener('click', async () => {
+    const epoch = state.workspaceEpoch;
+    sync.disabled = true;
+    sync.querySelector('span').textContent = '同步中…';
     try {
-      showToast('正在同步线上榜单...');
-      await apiFetch('/api/v1/workflow/sync-board', { method: 'POST', body: JSON.stringify({}) });
-      await loadHomeView({ onJumpAi });
-      showToast('榜单已同步');
+      const result = await apiFetch('/api/v1/workflow/sync-board', { method: 'POST', body: JSON.stringify({}) });
+      if (epoch !== state.workspaceEpoch) return;
+      showToast(syncResult(result));
+      await loadHomeView();
     } catch (err) {
-      showToast(err.message);
+      if (epoch === state.workspaceEpoch) showToast(err.message);
+    } finally {
+      sync.disabled = false;
+      sync.querySelector('span').textContent = '同步榜单';
     }
   });
 
@@ -786,12 +1006,16 @@ export function initHome({ onNavigate, onJumpAi }) {
     if (!drawerOpSlug || !btn) return;
     btn.disabled = true;
     try {
-      await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(drawerOpSlug)}/sync-board`, {
+      const slug = drawerOpSlug;
+      const result = await apiFetch(`/api/v1/workflow/ops/${encodeURIComponent(slug)}/sync-board`, {
         method: 'POST',
         body: JSON.stringify({}),
       });
-      showToast(`${drawerOpSlug} 榜单已同步`);
-      await Promise.all([openOpDrawer(drawerOpSlug), loadHomeView({ onJumpAi })]);
+      showToast(syncResult(result));
+      await Promise.all([
+        drawerOpSlug === slug && !byId('op-drawer').hidden ? openOpDrawer(slug) : null,
+        loadHomeView(),
+      ]);
     } catch (err) {
       showToast(err.message);
     } finally {

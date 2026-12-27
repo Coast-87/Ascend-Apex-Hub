@@ -1,7 +1,10 @@
 """Compute results from immutable scoped inputs. Never trust a caller-supplied result."""
 
 import math
+from collections.abc import Mapping
 from datetime import datetime
+
+from sqlalchemy import Row
 
 from app.platform.models import ResearchEntry
 
@@ -250,7 +253,9 @@ def _feedback(e, inputs, scope, rows):
     return out
 
 
-def compute(e: Entry, rows: dict[str, ResearchEntry], scope: str, now: datetime):
+def compute(
+    e: Entry, rows: Mapping[str, ResearchEntry | Row], scope: str, now: datetime
+):
     inputs = {k: rows[v] for k, v in e.inputs.items()}
     data = e.data
     op = e.operation

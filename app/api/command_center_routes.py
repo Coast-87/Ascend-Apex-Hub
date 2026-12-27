@@ -198,18 +198,23 @@ def command_center_tasks(
     principal: Reader,
     op_slug: str | None = Query(default=None, max_length=80),
     status: str | None = Query(default=None, max_length=32),
+    board_only: bool = Query(default=False),
     limit: int = Query(default=50, ge=1, le=150),
 ):
-    return {
+    result = {
         "items": _call(
             "list_tasks",
             session,
             principal.space_id,
             op_slug=op_slug,
             status=status,
+            board_only=board_only,
             limit=limit,
         )
     }
+    if board_only:
+        result["board_count"] = _call("count_board_tasks", session, principal.space_id)
+    return result
 
 
 @router.get("/tasks/{task_id}")

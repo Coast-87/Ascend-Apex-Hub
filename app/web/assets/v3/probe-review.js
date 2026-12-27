@@ -1,6 +1,6 @@
 /* H11: Per-attribute coverage summary and independent 4-status display for Home Op Drawer */
 
-import { clear, el, tagEl } from './api.js?v=10';
+import { clear, el, tagEl } from './api.js?v=13';
 
 /**
  * Summarize research claims by attribute without fabricating percentages or extrapolating

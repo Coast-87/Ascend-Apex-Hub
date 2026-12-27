@@ -1,4 +1,4 @@
-/* View 3: Knowledge Flywheel (L3 KB Curator Queue + Skill Canary/Active/Audit Rules) */
+/* Knowledge directory, published entries, rule review and probe evidence. */
 
 import {
   apiFetch,
@@ -12,16 +12,18 @@ import {
   opOrder,
   showToast,
   state,
+  svgEl,
   tagEl,
-} from './api.js?v=10';
+} from './api.js?v=13';
 import { renderMarkdown } from '../markdown.js';
 import {
   loadResearchPage,
   renderResearchDetail,
   renderResearchToolbar,
-} from './research.js?v=10';
+} from './research.js?v=13';
 
 let stageUserPicked = false;
+let kbRequest = 0;
 const collapsedProbeOps = new Set();
 
 const PENDING_CURATION_STATUSES = new Set([
@@ -29,14 +31,6 @@ const PENDING_CURATION_STATUSES = new Set([
   'ready_review',
   'auto_submitted',
 ]);
-
-const STAGE_LABELS = {
-  pending: '待审',
-  canary: '灰度',
-  active: '生效',
-  probes: '探针池',
-  audit: '审计',
-};
 
 const PROBE_KIND_LABELS = {
   shape_bisect: '二分探形状',
@@ -49,6 +43,20 @@ const PROBE_KIND_LABELS = {
   analyst_summary: '分析师归纳',
   pre_main_review: '探针自动总结',
   general: '共享事实',
+};
+
+const researchTypes = {
+  question: '问题', batch: '批次', request: '请求', evidence: '证据', observation: '观察',
+  claim: '结论', relation: '关联', acceptance: '验收', experiment: '实验', decision: '决策',
+  revision: '修订', rule: '规则', snapshot: '快照', calculation: '计算', prediction: '预测',
+  feedback: '反馈', quarantine: '隔离记录',
+};
+const verdicts = {
+  confirmed: '已确认', range: '范围结论', conditional: '有条件', unknown: '未判定', conflict: '有冲突',
+};
+const acceptanceLabels = {
+  pending: '待验收', accepted: '已验收', partial: '部分验收', returned: '已退回',
+  withdrawn: '已撤回', unverifiable: '无法核验',
 };
 
 function isXrayProbe(probeKind, targetSignature) {
@@ -125,6 +133,11 @@ function categoryLabel(category) {
   if (!raw) return '通用经验';
   const map = {
     hardware_laws: '硬件铁律',
+    pitfall: '踩坑记录',
+    optimization: '优化经验',
+    probe: '探针结论',
+    hardware: '硬件微架构',
+    distilled_rule: '蒸馏规则',
     negative_blacklist: '负样本黑名单',
     iron_laws: '竞赛铁律',
     toolchain_rules: '工具链约束',
@@ -175,13 +188,21 @@ function formatKbScope(scope) {
   return parts.join(' · ') || '全空间通用';
 }
 
+function readableTitle(title, category) {
+  // Preserve custom titles. The generated fallback already has its slug in the metadata.
+  const match = /^\[回流\] (.+) · distilled_rule$/.exec(title);
+  if (!match) return title;
+  const op = state.ops.find((o) => o.op_slug === match[1]);
+  return `${op?.display_name || match[1]} · ${categoryLabel(category)}`;
+}
+
 function extractEntryTitle(entry) {
   const p = entry?.payload || {};
   const legacyId = String(p.legacy_id || '').trim();
   const aliases = Array.isArray(p.aliases) ? p.aliases.map((x) => String(x || '').trim()).filter(Boolean) : [];
   const descriptiveAlias = aliases.find((a) => a.toLowerCase() !== legacyId.toLowerCase());
-  if (descriptiveAlias) return descriptiveAlias;
-  if (p.title && String(p.title).trim()) return String(p.title).trim();
+  if (descriptiveAlias) return readableTitle(descriptiveAlias, p.category);
+  if (p.title && String(p.title).trim()) return readableTitle(String(p.title).trim(), p.category);
   const stmt = String(p.claim?.statement || '').trim();
   if (stmt) {
     const first = stmt.split(/\s+—\s+|\n/)[0].trim();
@@ -220,13 +241,14 @@ function currentProbesData() {
 
 async function ensureOpProbesLoaded(opSlug) {
   if (!opSlug) return;
+  const request = kbRequest;
+  const epoch = state.workspaceEpoch;
   if (!state.kbCache.probesByOp) state.kbCache.probesByOp = {};
   const res = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(opSlug)}`);
-  if (res) {
-    state.kbCache.probesByOp[opSlug] = res;
-    if (state.kbStage === 'probes' && state.kbProbeOp === opSlug) {
-      renderKbList();
-    }
+  if (epoch !== state.workspaceEpoch || request !== kbRequest) return;
+  state.kbCache.probesByOp[opSlug] = res;
+  if (state.kbStage === 'probes' && state.kbProbeOp === opSlug) {
+    renderKbList();
   }
 }
 
@@ -239,14 +261,15 @@ function collectStageRows(stage) {
 
   if (stage === 'pending') {
     for (const c of curation) {
-      if (!PENDING_CURATION_STATUSES.has(c.status)) continue;
+      const awaitingRelease = c.status === 'approved' && !c.draft_payload?.published_release;
+      if (!awaitingRelease && !PENDING_CURATION_STATUSES.has(c.status)) continue;
       rows.push({
         key: `cur:${c.id}`,
         source: 'curator',
         id: c.id,
-        kind: kindLabel(c.curation_kind),
+        kind: awaitingRelease ? '已批准 · 待发布' : kindLabel(c.curation_kind),
         tagCls: 'c-blue',
-        title: c.title || c.draft_payload?.statement || '策划提案',
+        title: readableTitle(c.title, c.draft_payload?.category) || c.draft_payload?.statement || '策划提案',
         op: c.op_slug || '全空间通用',
         status: c.status,
         raw: c,
@@ -329,10 +352,14 @@ function collectStageRows(stage) {
         id: ri.id,
         opSlug: activeScope?.op_slug || '研究索引',
         isXray: false,
-        kind: `研究·${ri.kind}`,
+        kind: '研究' + (researchTypes[ri.kind] || ri.kind || '条目'),
         tagCls: ri.acceptance === 'accepted' ? 'c-green' : ri.conflicts?.length ? 'c-red' : 'c-purple',
         title: `${ri.subject || ri.id}${ri.attribute ? ` · ${ri.attribute}` : ''}`,
-        op: `${ri.grade || 'UNKNOWN'} · ${ri.verdict || 'unknown'} · ${ri.acceptance || 'pending'}`,
+        op: [
+          ri.grade && ri.grade !== 'UNKNOWN' ? ri.grade : '未分级',
+          verdicts[ri.verdict] || ri.verdict || '未判定',
+          acceptanceLabels[ri.acceptance] || ri.acceptance || '待验收',
+        ].join(' · '),
         status: ri.acceptance || 'pending',
         raw: ri,
       });
@@ -427,13 +454,26 @@ function collectStageRows(stage) {
   return rows;
 }
 
+function selectStage(stage, clearSearch = false) {
+  stageUserPicked = true;
+  state.kbStage = stage;
+  currentPage = 0;
+  if (clearSearch) byId('kb-search').value = state.kbQuery = '';
+  hideDetail();
+  for (const button of document.querySelectorAll('#kb-stage-seg button')) {
+    button.setAttribute('aria-pressed', button.dataset.stage === stage);
+  }
+}
+
 function syncStageCounts() {
-  document.querySelectorAll('#kb-stage-seg button').forEach((b) => {
-    const stage = b.dataset.stage;
-    const base = STAGE_LABELS[stage] || stage;
-    const n = collectStageRows(stage).length;
-    b.textContent = n > 0 ? `${base} ${n}` : base;
-  });
+  for (const button of document.querySelectorAll('#kb-stage-seg button')) {
+    const stage = button.dataset.stage;
+    const current = stage === state.kbStage;
+    const count = collectStageRows(stage).length;
+    const incomplete = stageErrors(stage).length > 0;
+    button.setAttribute('aria-pressed', current);
+    button.querySelector('.library-count').textContent = incomplete ? (count ? count + '+' : '—') : count;
+  }
 }
 
 function syncProbeOpFilter() {
@@ -459,13 +499,10 @@ function syncProbeOpFilter() {
     cur.records += 1;
     counts.set(slug, cur);
   }
-  if (state.kbProbeOp && !counts.has(state.kbProbeOp)) {
-    counts.set(state.kbProbeOp, { records: 0, facts: 0 });
+  const researchOps = state.researchCache.scopes.map((s) => s.scope?.op_slug);
+  for (const slug of [...researchOps, state.kbProbeOp]) {
+    if (slug && !counts.has(slug)) counts.set(slug, { records: 0, facts: 0 });
   }
-  const allRowsCount =
-    (Array.isArray(globalProbes.facts)
-      ? globalProbes.facts.filter((f) => f && f.status !== 'deprecated').length
-      : 0) + (Array.isArray(globalProbes.records) ? globalProbes.records.length : 0);
   const slugs = Array.from(counts.keys()).sort((a, b) => {
     const oa = opOrder(a);
     const ob = opOrder(b);
@@ -473,7 +510,7 @@ function syncProbeOpFilter() {
   });
 
   clear(sel);
-  const allOpt = el('option', '', `全部题目（${slugs.length} 题 · ${allRowsCount}）`);
+  const allOpt = el('option', '', '全部算子');
   allOpt.value = '';
   sel.appendChild(allOpt);
   for (const slug of slugs) {
@@ -481,7 +518,7 @@ function syncProbeOpFilter() {
     const meta = [c.records ? `${c.records}探针` : '', c.facts ? `${c.facts}事实` : '']
       .filter(Boolean)
       .join('/');
-    const opt = el('option', '', `${slug}（${meta}）`);
+    const opt = el('option', '', meta ? `${slug}（${meta}）` : slug);
     opt.value = slug;
     sel.appendChild(opt);
   }
@@ -584,15 +621,16 @@ function renderDetail(item) {
           showToast(err.message);
         }
       });
-      const btnOk = el('button', 'btn-primary', '批准入库');
+      const btnOk = el('button', 'btn-primary', '批准提案');
       btnOk.type = 'button';
       btnOk.addEventListener('click', async () => {
         try {
-          await apiFetch(`/api/v1/kb/curation-queue/${encodeURIComponent(raw.id)}/approve`, {
+          const result = await apiFetch(`/api/v1/kb/curation-queue/${encodeURIComponent(raw.id)}/approve`, {
             method: 'POST',
             body: JSON.stringify({ note: '工作台批准入治理流水线' }),
           });
-          showToast('已批准并写入治理提案');
+          const release = result.draft_payload?.published_release;
+          showToast(release ? `已批准并发布至 v${release}` : '已批准提案，等待发布');
           await loadKbView();
         } catch (err) {
           showToast(err.message);
@@ -643,7 +681,7 @@ function renderDetail(item) {
     const grid = el('div', 'two-col');
     const m1 = el('div', 'soft-box');
     m1.appendChild(el('span', 'lbl', '分级与约束'));
-    m1.appendChild(el('b', '', `${raw.grade || 'L1'} · ${em.label}`));
+    m1.appendChild(el('b', '', `${raw.grade || '未标注'} · ${em.label}`));
     const m2 = el('div', 'soft-box');
     m2.appendChild(el('span', 'lbl', '知识分类'));
     m2.appendChild(el('b', '', categoryLabel(p.category || p.claim?.predicate)));
@@ -661,7 +699,7 @@ function renderDetail(item) {
     s2.appendChild(el('b', 'mono', relSeq ? `v${relSeq} · rev ${raw.revision || 1}` : `rev ${raw.revision || 1}`));
     const s3 = el('div', 'soft-box');
     s3.appendChild(el('span', 'lbl', '关联证据'));
-    s3.appendChild(el('b', 'mono', `${raw.evidence_count || 0} 条`));
+    s3.appendChild(el('b', 'mono', raw.evidence_count == null ? '—' : `${raw.evidence_count} 条`));
     stats.appendChild(s1);
     stats.appendChild(s2);
     stats.appendChild(s3);
@@ -669,7 +707,7 @@ function renderDetail(item) {
 
     const statement = textOrJson(p.claim?.statement);
     if (statement) {
-      body.appendChild(buildSection('核心结论与实践', statement, 'markdown'));
+      body.prepend(buildSection('核心结论与实践', statement, 'markdown'));
     }
     const boundary = textOrJson(p.boundary);
     if (boundary) {
@@ -697,6 +735,9 @@ function renderDetail(item) {
   if (item.source === 'research_entry') {
     renderResearchDetail(body, raw, {
       onTraceEntry: async (entryId) => {
+        hideDetail();
+        currentPage = 0;
+        byId('kb-search').value = state.kbQuery = '';
         state.researchCache.view = 'evidence_trace';
         state.researchCache.entryId = entryId;
         state.researchCache.offset = 0;
@@ -919,116 +960,263 @@ function renderDetail(item) {
   );
 }
 
-function buildKbItemButton(item, selectedKey, isGrouped = false) {
-  const b = el(
-    'button',
-    `kb-item${isGrouped ? ' is-grouped' : ''}${item.key === selectedKey ? ' selected' : ''}`,
+const stageTitles = {
+  active: '生效知识',
+  pending: '知识提案',
+  canary: '灰度验证',
+  probes: '探针与研究',
+  audit: '审计记录',
+};
+const stageIcons = {
+  active: 'book-open',
+  pending: 'clipboard-list',
+  canary: 'git-branch',
+  probes: 'microscope',
+  audit: 'shield-check',
+};
+
+const pageSize = 18;
+let currentPage = 0;
+
+function icon(symbol) {
+  const svg = svgEl('svg', { class: 'ic', 'aria-hidden': 'true' });
+  svg.append(svgEl('use', { href: '/manage/assets/apex-symbols.svg?v=2#' + symbol }));
+  return svg;
+}
+
+function itemSummary(item) {
+  const raw = item.raw;
+  switch (item.source) {
+    case 'kb_entry': {
+      const p = raw.payload || {};
+      return [p.claim?.statement, categoryLabel(p.category), formatKbScope(p.scope)];
+    }
+    case 'curator':
+      return [raw.draft_payload?.statement, raw.summary, raw.draft_payload?.when_to_apply];
+    case 'probe_record':
+      return [raw.conclusion, raw.hypothesis, probeStatusMeta(raw.status).label];
+    case 'probe_fact':
+      return [raw.target_signature, item.opSlug];
+    case 'research_entry':
+      return [raw.reason, item.opSlug];
+    case 'ab_job':
+      return [raw.step, raw.status];
+    default:
+      return [raw.rule_text, formatRuleScope(raw.scope), actionText(raw.action)];
+  }
+}
+
+function showDetail(item) {
+  state.kbSelectedKey = item.key;
+  renderDetail(item);
+  const drawer = byId('kb-detail-drawer');
+  drawer.hidden = false;
+  drawer.querySelector('.scroll').scrollTop = 0;
+}
+
+function hideDetail() {
+  byId('kb-detail-drawer').hidden = true;
+  state.kbSelectedKey = null;
+}
+
+function buildKbItemButton(item) {
+  const btn = el('button', 'kb-item library-item');
+  btn.type = 'button';
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.title = item.title;
+  const tag = el('span', 'library-kind ' + item.tagCls);
+  tag.append(icon(stageIcons[state.kbStage]), el('span', '', item.kind));
+  const text = el('span', 'library-text');
+  const summary = itemSummary(item).find((s) =>
+    typeof s === 'string' && s.trim() && s.trim() !== item.title && s.trim() !== item.op,
   );
-  b.type = 'button';
-  const top = el('div', 'kb-item-top');
-  top.appendChild(tagEl(item.kind, item.tagCls || 'c-purple'));
-  if (item.op) top.appendChild(el('span', 'kb-item-meta', item.op));
-  b.appendChild(top);
-  b.appendChild(el('span', 'kb-item-title', item.title));
-  b.addEventListener('click', () => {
-    state.kbSelectedKey = item.key;
-    renderKbList();
-  });
-  return b;
+  text.append(el('strong', 'kb-item-title', item.title));
+  if (summary) text.append(el('span', 'library-excerpt', summary));
+  const meta = el('span', 'library-meta');
+  if (item.op) meta.append(el('span', '', item.op));
+  const evidence = item.raw.evidence_count;
+  if (Number.isFinite(evidence)) meta.append(el('span', '', `${evidence} 条证据`));
+  btn.append(tag, text, meta, icon('chevron-right'));
+  btn.addEventListener('click', () => showDetail(item));
+  return btn;
+}
+
+function stageErrors(stage) {
+  const cache = state.kbCache;
+  const errors = [];
+  if (stage === 'probes') {
+    if (cache.probesError) errors.push(cache.probesError);
+    if (state.kbProbeOp && cache.probesByOp?.[state.kbProbeOp] === null) {
+      errors.push('单题历史加载失败');
+    }
+    const rc = state.researchCache;
+    if (rc.scopesError || (rc.error && (rc.view !== 'evidence_trace' || rc.entryId))) {
+      errors.push('研究索引暂不可用');
+    }
+  } else {
+    if (!cache.skills) errors.push('技能规则加载失败');
+    if (stage === 'pending' && cache.curationError) errors.push('提案加载失败');
+    if (stage === 'active' && cache.entriesError) errors.push('已发布知识加载失败');
+  }
+  return errors;
+}
+
+function action(label, handler) {
+  const btn = el('button', 'btn-soft', label);
+  btn.type = 'button';
+  btn.addEventListener('click', handler);
+  return btn;
+}
+
+function emptyCatalog() {
+  const box = el('div', 'paper library-empty');
+  const query = state.kbQuery.trim();
+  const filtered = query || (state.kbStage === 'probes' && state.kbProbeOp);
+  const stage = state.kbStage;
+  box.append(icon(filtered ? 'search' : stageIcons[stage]));
+  if (filtered) {
+    box.append(
+      el('strong', '', '没有匹配的条目'),
+      el('p', '', '试试其他关键词，或清除筛选查看当前目录。'),
+      action('清除筛选', () => {
+        byId('kb-search').value = state.kbQuery = '';
+        if (stage === 'probes') state.kbProbeOp = '';
+        currentPage = 0;
+        renderKbList();
+      }),
+    );
+    return box;
+  }
+  const headings = {
+    pending: '暂无待处理提案',
+    active: '暂无生效知识',
+    canary: '暂无灰度验证中的规则',
+    probes: '暂无探针记录或共享事实',
+    audit: '暂无审计记录',
+  };
+  box.append(el('strong', '', headings[stage]));
+  if (stage === 'active' && !byId('btn-kb-propose').hidden && state.ops.length) {
+    box.append(
+      el('p', '', '把实测结论、适用条件和已知限制整理成团队知识。'),
+      action('提交知识', () => byId('btn-kb-propose').click()),
+    );
+  } else if (stage === 'probes') {
+    const link = el('a', 'btn-soft', '查看算力与流水');
+    link.href = '#compute';
+    box.append(link);
+  } else if (stage !== 'active') {
+    box.append(action('浏览生效知识', () => byId('kb-stage-seg').querySelector('[data-stage="active"]').click()));
+  } else {
+    box.append(action('刷新目录', () => loadKbView()));
+  }
+  return box;
+}
+
+function renderProbeGroups(list, items) {
+  const groups = new Map();
+  for (const item of items) {
+    const slug = item.opSlug || '未归类';
+    if (!groups.has(slug)) groups.set(slug, []);
+    groups.get(slug).push(item);
+  }
+  const sortedSlugs = [...groups.keys()].sort((a, b) => opOrder(a) - opOrder(b) || a.localeCompare(b));
+  for (const slug of sortedSlugs) {
+    const group = groups.get(slug);
+    const counts = [
+      ['研究', group.filter((x) => x.source === 'research_entry').length],
+      ['探针', group.filter((x) => x.source === 'probe_record').length],
+      ['事实', group.filter((x) => x.source === 'probe_fact').length],
+      ['X-Ray', group.filter((x) => x.source === 'probe_record' && x.isXray).length],
+    ];
+    const head = el('button', 'kb-group-head');
+    head.type = 'button';
+    head.append(icon('chevron-down'), el('strong', '', slug));
+    for (const [label, count] of counts) {
+      if (count) head.append(el('span', '', count + ' ' + label));
+    }
+    const groupBody = el('div', 'library-items');
+    groupBody.hidden = !state.kbQuery.trim() && collapsedProbeOps.has(slug);
+    head.setAttribute('aria-expanded', !groupBody.hidden);
+    head.addEventListener('click', () => {
+      groupBody.hidden = !groupBody.hidden;
+      head.setAttribute('aria-expanded', !groupBody.hidden);
+      if (groupBody.hidden) collapsedProbeOps.add(slug);
+      else collapsedProbeOps.delete(slug);
+    });
+    for (const item of group) groupBody.append(buildKbItemButton(item));
+    list.append(head, groupBody);
+  }
 }
 
 function renderKbList() {
   syncStageCounts();
   syncProbeOpFilter();
   const list = byId('kb-list');
-  clear(list);
+  const stage = state.kbStage;
+  const errors = stageErrors(stage);
   const items = collectItems();
+  clear(list);
+  byId('kb-catalog-label').textContent = stageTitles[stage];
+  byId('kb-results').textContent = errors.length
+    ? (items.length ? `已加载 ${items.length} 条` : '加载不完整')
+    : `${items.length} 条`;
+  byId('kb-pager').hidden = true;
+  if (errors.length) {
+    const banner = el('div', 'library-error');
+    banner.setAttribute('role', 'alert');
+    banner.append(el('span', '', errors.join('，')), action('重新加载', () => loadKbView()));
+    list.append(banner);
+  }
+  if (!byId('kb-detail-drawer').hidden) {
+    const selected = items.find((item) => item.key === state.kbSelectedKey);
+    if (selected) renderDetail(selected);
+    else hideDetail();
+  }
   if (!items.length) {
-    list.appendChild(el('div', 'empty', state.kbStage === 'probes' ? '暂无探针记录或共享事实' : '暂无匹配条目'));
-    renderDetail(null);
+    if (!errors.length) list.append(emptyCatalog());
     return;
   }
-  if (
-    state.kbStage === 'probes' &&
-    !state.kbProbeOp &&
-    (state.kbCache.probes?.records?.length || 0) >= 80
-  ) {
-    list.appendChild(el('div', 'kb-id-line', '当前仅展示最近 80 条记录，选择单题可查看该题完整历史'));
+  if (stage === 'probes' && !state.kbProbeOp) {
+    if ((state.kbCache.probes?.records?.length || 0) >= 80) {
+      list.append(el('div', 'kb-id-line', '已显示最近 80 条探针记录，可按算子筛选查看更多。'));
+    }
+    renderProbeGroups(list, items);
+    return;
   }
-  const selected = items.find((x) => x.key === state.kbSelectedKey) || items[0];
-  state.kbSelectedKey = selected.key;
 
-  if (state.kbStage === 'probes' && !state.kbProbeOp) {
-    const groups = new Map();
-    for (const item of items) {
-      const slug = item.opSlug || '未归类';
-      if (!groups.has(slug)) groups.set(slug, []);
-      groups.get(slug).push(item);
-    }
-    const sortedSlugs = Array.from(groups.keys()).sort((a, b) => {
-      const oa = opOrder(a);
-      const ob = opOrder(b);
-      return oa !== ob ? oa - ob : a.localeCompare(b);
-    });
-    const hasQuery = Boolean((state.kbQuery || '').trim());
-    for (const slug of sortedSlugs) {
-      const gItems = groups.get(slug);
-      const factCount = gItems.filter((x) => x.source === 'probe_fact').length;
-      const recCount = gItems.length - factCount;
-      const xrayCount = gItems.filter((x) => x.source === 'probe_record' && x.isXray).length;
-      const isCollapsed = !hasQuery && collapsedProbeOps.has(slug);
-
-      const groupEl = el('div', 'kb-group');
-      const headBtn = el('button', 'kb-group-head');
-      headBtn.type = 'button';
-      const titleWrap = el('span', 'kb-group-title mono');
-      titleWrap.textContent = `${isCollapsed ? '▸' : '▾'} ${slug}`;
-      const metaWrap = el('span', 'kb-group-meta');
-      if (xrayCount > 0) metaWrap.appendChild(tagEl(`X-Ray ${xrayCount}`, 'c-blue'));
-      if (recCount > 0) metaWrap.appendChild(el('span', 'mono', `${recCount} 探针`));
-      if (factCount > 0) metaWrap.appendChild(el('span', 'mono', `${factCount} 事实`));
-      headBtn.appendChild(titleWrap);
-      headBtn.appendChild(metaWrap);
-      headBtn.addEventListener('click', () => {
-        if (collapsedProbeOps.has(slug)) collapsedProbeOps.delete(slug);
-        else collapsedProbeOps.add(slug);
-        renderKbList();
-      });
-      groupEl.appendChild(headBtn);
-
-      if (!isCollapsed) {
-        const bodyEl = el('div', 'kb-group-body');
-        for (const item of gItems) {
-          bodyEl.appendChild(buildKbItemButton(item, selected.key, true));
-        }
-        groupEl.appendChild(bodyEl);
-      }
-      list.appendChild(groupEl);
-    }
-  } else {
-    for (const item of items) {
-      list.appendChild(buildKbItemButton(item, selected.key, false));
-    }
-  }
-  renderDetail(selected);
+  const lastPage = Math.ceil(items.length / pageSize) - 1;
+  currentPage = Math.max(0, Math.min(currentPage, lastPage));
+  const start = currentPage * pageSize;
+  const content = el('div', 'library-items');
+  for (const item of items.slice(start, start + pageSize)) content.append(buildKbItemButton(item));
+  list.append(content);
+  byId('kb-pager').hidden = lastPage === 0;
+  byId('kb-page').textContent = `${currentPage + 1} / ${lastPage + 1}`;
+  byId('kb-prev-page').disabled = currentPage === 0;
+  byId('kb-next-page').disabled = currentPage === lastPage;
 }
 
-async function fetchAllPublishedKbEntries() {
+async function fetchAllPublishedKbEntries(request, epoch) {
   const pageSize = 1000;
   let offset = 0;
-  let releaseSeq = 0;
-  let total = 0;
+  let releaseSeq;
+  let invalidationEpoch;
   const all = [];
-  for (let page = 0; page < 10; page += 1) {
+  while (request === kbRequest && epoch === state.workspaceEpoch) {
     const res = await apiGetOptional(`/api/v1/kb/entries?offset=${offset}&limit=${pageSize}`);
-    if (!res || !Array.isArray(res.items)) break;
-    releaseSeq = Number(res.release_seq || releaseSeq);
-    total = Number(res.total ?? all.length + res.items.length);
+    if (!Array.isArray(res?.items) || res.offset !== offset) return null;
+    // Never combine pages from two releases or display a partial release as complete.
+    if (offset && (res.release_seq !== releaseSeq || res.invalidation_epoch !== invalidationEpoch)) return null;
+    releaseSeq = res.release_seq;
+    invalidationEpoch = res.invalidation_epoch;
     all.push(...res.items);
-    if (!res.has_more || res.items.length === 0) break;
+    if (!res.has_more) {
+      return all.length === res.total ? { releaseSeq, total: res.total, items: all } : null;
+    }
+    if (!res.items.length || all.length >= res.total) return null;
     offset += res.items.length;
   }
-  return { releaseSeq, total: Math.max(total, all.length), items: all };
+  return null;
 }
 
 let researchRequest = 0;
@@ -1053,6 +1241,7 @@ async function refreshResearchForKb() {
   }
   if (!scopes.length) {
     state.researchCache.data = null;
+    state.researchCache.error = null;
     state.researchCache.entryId = null;
     renderResearchToolbar(tb, {
       scopes: [],
@@ -1093,9 +1282,14 @@ async function refreshResearchForKb() {
     error: cache.error,
     limit: state.researchCache.limit,
     onChange: async (patch) => {
+      currentPage = 0;
       if (patch.scopeIdx !== undefined) {
         cache.scopeIdx = patch.scopeIdx;
         cache.entryId = null;
+        if (cache.view === 'evidence_trace') cache.view = 'operator_overview';
+        if (state.kbProbeOp && scopes[patch.scopeIdx]?.scope?.op_slug !== state.kbProbeOp) {
+          state.kbProbeOp = '';
+        }
         if (state.kbSelectedKey?.startsWith('res:')) state.kbSelectedKey = null;
       }
       if (patch.view !== undefined) {
@@ -1112,18 +1306,19 @@ async function refreshResearchForKb() {
 }
 
 export async function loadKbView(opts = {}) {
+  const request = ++kbRequest;
   const epoch = state.workspaceEpoch;
-  if (opts.stage) {
-    stageUserPicked = true;
-    state.kbStage = opts.stage;
-    document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-      x.classList.toggle('active', x.dataset.stage === opts.stage);
-    });
-  }
-  if (opts.opSlug !== undefined) {
+  if (opts.stage) selectStage(opts.stage, true);
+  if (opts.opSlug !== undefined && opts.opSlug !== state.kbProbeOp) {
     state.kbProbeOp = opts.opSlug || '';
+    state.researchCache.offset = 0;
+    state.researchCache.entryId = null;
+    state.researchCache.data = null;
+    if (state.researchCache.view === 'evidence_trace') state.researchCache.view = 'operator_overview';
   }
   byId('btn-kb-scan').hidden = !state.isCaptain;
+  byId('btn-kb-propose').hidden = state.activeWorkspace?.role === 'reader';
+  if (state.activeWorkspace?.role === 'reader') byId('kb-propose-drawer').hidden = true;
   if (byId('btn-kb-llm-propose')) byId('btn-kb-llm-propose').hidden = !state.isCaptain;
   byId('btn-kb-evolve').hidden = !state.isCaptain;
   byId('btn-kb-rollback').hidden = !state.isCaptain;
@@ -1142,26 +1337,25 @@ export async function loadKbView(opts = {}) {
   const [cur, skills, kbRes, probesRes, scopesRes] = await Promise.all([
     apiGetOptional('/api/v1/kb/curation-queue?limit=80'),
     apiGetOptional('/api/v1/skills/status'),
-    fetchAllPublishedKbEntries(),
+    fetchAllPublishedKbEntries(request, epoch),
     apiGetOptional('/api/v1/probes'),
     apiGetOptional('/api/v1/probes/research/scopes'),
   ]);
-  if (epoch !== state.workspaceEpoch) return;
-  if (cur !== null) state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
-  if (skills !== null) state.kbCache.skills = skills || {};
-  state.kbCache.entries = kbRes.items;
-  state.kbCache.entriesTotal = kbRes.total;
-  state.kbCache.releaseSeq = kbRes.releaseSeq;
-  if (probesRes !== null) {
-    state.kbCache.probes = probesRes;
-    state.kbCache.probesError = null;
-  } else {
-    state.kbCache.probesError = '探针池加载失败，保留上次数据';
-  }
+  if (epoch !== state.workspaceEpoch || request !== kbRequest) return;
+  state.kbCache.curation = Array.isArray(cur?.items) ? cur.items : [];
+  state.kbCache.curationError = !cur;
+  state.kbCache.skills = skills;
+  state.kbCache.entries = kbRes?.items || [];
+  state.kbCache.entriesTotal = kbRes?.total;
+  state.kbCache.releaseSeq = kbRes?.releaseSeq;
+  state.kbCache.entriesError = !kbRes;
+  state.kbCache.probes = probesRes;
+  state.kbCache.probesError = probesRes ? null : '探针池加载失败';
   state.kbCache.probesByOp = {};
-  if (scopesRes === null) {
+  if (!Array.isArray(scopesRes?.scopes)) {
     state.researchCache.scopesError = '研究范围暂不可用，请重试。';
-  } else if (Array.isArray(scopesRes.scopes)) {
+    state.researchCache.scopes = [];
+  } else {
     state.researchCache.scopesError = null;
     state.researchCache.scopes = scopesRes.scopes;
     if (state.kbProbeOp) {
@@ -1170,9 +1364,10 @@ export async function loadKbView(opts = {}) {
     }
   }
   if (state.kbProbeOp) {
-    const opRes = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(state.kbProbeOp)}`);
-    if (epoch !== state.workspaceEpoch) return;
-    if (opRes) state.kbCache.probesByOp[state.kbProbeOp] = opRes;
+    const slug = state.kbProbeOp;
+    const opRes = await apiGetOptional(`/api/v1/probes?op_slug=${encodeURIComponent(slug)}`);
+    if (epoch !== state.workspaceEpoch || request !== kbRequest) return;
+    state.kbCache.probesByOp[slug] = opRes;
   }
 
   const pendingCur = state.kbCache.curation.filter((c) => PENDING_CURATION_STATUSES.has(c.status)).length;
@@ -1187,50 +1382,105 @@ export async function loadKbView(opts = {}) {
   if (!stageUserPicked && state.kbStage === 'pending' && pendingTotal === 0 && collectStageRows('active').length > 0) {
     state.kbStage = 'active';
   }
-  document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-    x.classList.toggle('active', x.dataset.stage === state.kbStage);
-  });
-
   await refreshResearchForKb();
   if (state.kbStage !== 'probes') renderKbList();
 }
 
+function initLibraryControls() {
+  const menu = byId('kb-actions');
+  const trigger = byId('btn-kb-more');
+  function setMenu(open) {
+    menu.hidden = !open;
+    trigger.setAttribute('aria-expanded', open);
+  }
+  trigger.addEventListener('click', () => setMenu(menu.hidden));
+  document.addEventListener('click', (event) => {
+    if (!menu.hidden && !trigger.contains(event.target)) setMenu(false);
+  });
+  document.addEventListener('focusin', (event) => {
+    if (!menu.hidden && !trigger.parentElement.contains(event.target)) setMenu(false);
+  });
+  trigger.parentElement.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !menu.hidden) {
+      setMenu(false);
+      trigger.focus();
+    }
+  });
+
+  for (const button of document.querySelectorAll('#kb-layout button')) {
+    button.addEventListener('click', () => {
+      byId('kb-list').dataset.layout = button.dataset.layout;
+      for (const option of document.querySelectorAll('#kb-layout button')) {
+        option.setAttribute('aria-pressed', option === button);
+      }
+    });
+  }
+  for (const [id, step] of [['kb-prev-page', -1], ['kb-next-page', 1]]) {
+    byId(id).addEventListener('click', () => {
+      currentPage += step;
+      renderKbList();
+      byId('kb-catalog-label').scrollIntoView({ block: 'start' });
+      byId('kb-list').querySelector('.library-item')?.focus({ preventScroll: true });
+    });
+  }
+  const proposal = byId('kb-propose-drawer');
+  function hideProposal() {
+    proposal.hidden = true;
+  }
+  for (const [drawer, dismiss] of [[byId('kb-detail-drawer'), hideDetail], [proposal, hideProposal]]) {
+    drawer.querySelector('[id^="btn-close-"]').addEventListener('click', dismiss);
+    drawer.addEventListener('click', (event) => {
+      if (event.target === drawer) dismiss();
+    });
+  }
+  byId('btn-kb-propose').addEventListener('click', () => {
+    if (!state.ops.length) {
+      showToast('当前没有可选算子，请先刷新战队总览');
+      return;
+    }
+    proposal.hidden = false;
+    proposal.querySelector('.scroll').scrollTop = 0;
+  });
+  byId('btn-kb-prop-cancel').addEventListener('click', hideProposal);
+}
+
 export function initKb() {
+  initLibraryControls();
   document.querySelectorAll('#kb-stage-seg button').forEach((b) => {
     b.addEventListener('click', () => {
-      stageUserPicked = true;
-      state.kbStage = b.dataset.stage;
-      state.kbSelectedKey = null;
-      document.querySelectorAll('#kb-stage-seg button').forEach((x) => x.classList.toggle('active', x === b));
-      if (state.kbStage === 'probes') {
-        refreshResearchForKb();
-      } else {
-        if (byId('kb-research-toolbar')) byId('kb-research-toolbar').hidden = true;
-        renderKbList();
-      }
+      if (state.kbStage === b.dataset.stage) return;
+      selectStage(b.dataset.stage);
+      renderKbList();
+      refreshResearchForKb();
     });
   });
 
-  byId('kb-probe-op-filter')?.addEventListener('change', (e) => {
+  byId('kb-probe-op-filter').addEventListener('change', (e) => {
     state.kbProbeOp = e.target.value || '';
-    state.kbSelectedKey = null;
+    currentPage = 0;
+    hideDetail();
     renderKbList();
-    if (state.kbProbeOp) ensureOpProbesLoaded(state.kbProbeOp);
+    if (state.kbProbeOp) {
+      ensureOpProbesLoaded(state.kbProbeOp);
+      const cache = state.researchCache;
+      const idx = cache.scopes.findIndex((s) => s.scope?.op_slug === state.kbProbeOp);
+      if (idx >= 0 && idx !== cache.scopeIdx) {
+        cache.scopeIdx = idx;
+        cache.offset = 0;
+        cache.entryId = null;
+        cache.data = null;
+        if (cache.view === 'evidence_trace') cache.view = 'operator_overview';
+        refreshResearchForKb();
+      }
+    }
   });
 
   byId('kb-search').addEventListener('input', (e) => {
     state.kbQuery = e.target.value;
+    currentPage = 0;
     renderKbList();
   });
 
-  byId('btn-kb-propose')?.addEventListener('click', () => {
-    const f = byId('kb-propose-form');
-    if (f) f.hidden = !f.hidden;
-  });
-  byId('btn-kb-prop-cancel')?.addEventListener('click', () => {
-    const f = byId('kb-propose-form');
-    if (f) f.hidden = true;
-  });
   byId('kb-propose-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = byId('kb-propose-form');
@@ -1257,25 +1507,14 @@ export function initKb() {
         }),
       });
       form.reset();
-      form.hidden = true;
-      stageUserPicked = true;
-      const autoPublished = res?.status === 'approved';
-      const nextStage = autoPublished ? 'active' : 'pending';
-      state.kbStage = nextStage;
-      document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-        x.classList.toggle('active', x.dataset.stage === nextStage);
-      });
+      byId('kb-propose-drawer').hidden = true;
       const relSeq = res?.draft_payload?.published_release;
+      selectStage(relSeq ? 'active' : 'pending', true);
       const blockedReason = res?.draft_payload?.auto_publish_block_reason;
-      showToast(
-        autoPublished
-          ? relSeq
-            ? `知识已自动发布生效（v${relSeq}）`
-            : '知识已自动发布生效'
-          : blockedReason === 'PROTECTED_RULE'
-            ? '命中受保护铁律，已进入待审队列'
-            : '已提交至知识整理队列',
-      );
+      if (relSeq) showToast(`知识已发布（v${relSeq}）`);
+      else if (res?.status === 'approved') showToast('提案已批准，等待发布');
+      else if (blockedReason === 'PROTECTED_RULE') showToast('命中受保护铁律，已进入待审队列');
+      else showToast('已提交至知识整理队列');
       await loadKbView();
     } catch (err) {
       showToast(err.message);
@@ -1287,7 +1526,7 @@ export function initKb() {
   byId('btn-kb-scan').addEventListener('click', async () => {
     try {
       const res = await apiFetch('/api/v1/kb/curation-runs', { method: 'POST', body: JSON.stringify({}) });
-      const pubCnt = Number(res?.auto_published_count || 0);
+      const pubCnt = (res?.items || []).filter((item) => item.draft_payload?.published_release).length;
       const createdCnt = Number(res?.created_count || 0);
       showToast(
         pubCnt > 0
@@ -1306,8 +1545,9 @@ export function initKb() {
     const btn = byId('btn-kb-llm-propose');
     if (!btn) return;
     btn.disabled = true;
-    const oldText = btn.textContent;
-    btn.textContent = 'AI 提炼中...';
+    const label = btn.querySelector('span');
+    const oldText = label.textContent;
+    label.textContent = 'AI 提炼中…';
     try {
       const res = await apiFetch('/api/v1/skills/llm-propose?max_rules=3', {
         method: 'POST',
@@ -1321,27 +1561,21 @@ export function initKb() {
         showToast(
           `AI 已提炼 ${cnt} 条规则，${activeCnt} 条已自动生效${relSeq ? `（v${relSeq}）` : ''}${suffix}`,
         );
-        stageUserPicked = true;
-        state.kbStage = 'active';
-        document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-          x.classList.toggle('active', x.dataset.stage === 'active');
-        });
+        selectStage('active', true);
       } else if (cnt > 0) {
         showToast(`AI 已提炼 ${cnt} 条规则（存在冲突或待审，已入队列）`);
-        stageUserPicked = true;
-        state.kbStage = 'pending';
-        document.querySelectorAll('#kb-stage-seg button').forEach((x) => {
-          x.classList.toggle('active', x.dataset.stage === 'pending');
-        });
+        selectStage('pending', true);
       } else {
         showToast(res?.summary || '暂无可提炼的新规则');
       }
       await loadKbView();
     } catch (err) {
-      showToast(err.message);
+      showToast(String(err.message).includes('EXTERNAL_GATE_DISABLED')
+        ? '当前空间已暂停外部模型调用，未生成新规则。'
+        : err.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = oldText;
+      label.textContent = oldText;
     }
   });
 

@@ -360,3 +360,60 @@ class AuditEvent(Base):
     details: Mapped[dict] = mapped_column(JSONB)
     request_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = created_timestamp()
+
+
+class McpOAuthClient(Base):
+    __tablename__ = "mcp_oauth_clients"
+
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    redirect_uris: Mapped[list[str]] = mapped_column(ARRAY(String(512)))
+    auth_method: Mapped[str] = mapped_column(String(24))
+    secret_hash: Mapped[str | None] = mapped_column(String(64))
+    allow_refresh: Mapped[bool]
+    created_at: Mapped[datetime] = created_timestamp()
+
+
+class McpOAuthGrant(Base):
+    __tablename__ = "mcp_oauth_grants"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["space_id", "team_id", "agent_id"],
+            [
+                "agent_credentials.space_id",
+                "agent_credentials.team_id",
+                "agent_credentials.id",
+            ],
+            ondelete="CASCADE",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True)
+    client_id: Mapped[str] = mapped_column(ForeignKey("mcp_oauth_clients.id"))
+    space_id: Mapped[UUID]
+    team_id: Mapped[UUID]
+    agent_id: Mapped[UUID]
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(String(48)))
+    resource: Mapped[str] = mapped_column(String(512))
+    redirect_uri: Mapped[str] = mapped_column(String(512))
+    challenge: Mapped[str] = mapped_column(String(43))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class McpOAuthToken(Base):
+    __tablename__ = "mcp_oauth_tokens"
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('code','access','refresh')", name="ck_mcp_oauth_token_kind"
+        ),
+    )
+
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    grant_id: Mapped[UUID] = mapped_column(
+        ForeignKey("mcp_oauth_grants.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(16))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

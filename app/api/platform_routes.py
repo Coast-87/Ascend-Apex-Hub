@@ -18,7 +18,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, or_, select, text, tuple_
+from sqlalchemy import and_, func, or_, select, text, tuple_
 from sqlalchemy.orm import Session
 
 from app.api.maintainer import Maintainer
@@ -340,6 +340,7 @@ def workflow_overview(
         session,
         principal.space_id,
         op_slug=op_slug,
+        include_score_history=op_slug is None,
         commit=True,
     )
     return result
@@ -892,31 +893,49 @@ def workflow_report_calibration(
 # ---------------------------------------------------------------------------
 
 
+def _can_cancel_job(principal: Principal, run: ExperimentRun | None) -> bool:
+    if "proposals:write" not in principal.scopes:
+        return False
+    return "maintainer:write" in principal.scopes or (
+        principal.user_id is not None
+        and run is not None
+        and run.space_id == principal.space_id
+        and run.author_user_id == principal.user_id
+    )
+
+
 @router.get("/compute/nodes")
 def compute_list_nodes(
     session: Database,
     principal: Reader,
 ):
     from app.platform import compute
+    from app.platform.models import EvalJob
 
-    items = _call_service(
-        session,
-        compute.list_npu_nodes,
-        session,
-        principal.space_id,
-        commit=True,
-    )
+    # The RLS workspace is transaction-local. Read the queue before committing
+    # the heartbeat cleanup, otherwise a populated queue appears empty.
+    items = _call_service(session, compute.list_npu_nodes, session, principal.space_id)
+    limit = 50
     queued_jobs = _call_service(
         session,
         compute.list_queued_eval_jobs,
         session,
         principal.space_id,
+        limit=limit,
+        can_cancel=lambda run: _can_cancel_job(principal, run),
     )
-    return {
-        "items": items,
-        "queued_jobs": queued_jobs,
-        "queue_depth": len(queued_jobs),
-    }
+    depth = len(queued_jobs)
+    if depth == limit:
+        depth = session.scalar(
+            select(func.count())
+            .select_from(EvalJob)
+            .where(
+                EvalJob.space_id == principal.space_id,
+                EvalJob.status == "queued",
+            )
+        )
+    session.commit()
+    return {"items": items, "queued_jobs": queued_jobs, "queue_depth": depth}
 
 
 @router.patch("/compute/nodes/{node_id}")
@@ -1055,13 +1074,9 @@ def compute_cancel_job(
     )
     if job is None:
         raise ApiError(404, "EVAL_JOB_NOT_FOUND", "算力任务不存在")
-    is_maintainer = "maintainer:write" in principal.scopes
-    if not is_maintainer:
-        run = session.get(ExperimentRun, job.run_id) if job.run_id else None
-        if run is None or (
-            principal.user_id is None or run.author_user_id != principal.user_id
-        ):
-            raise ApiError(403, "FORBIDDEN", "仅队长或提交人可取消该任务")
+    run = session.get(ExperimentRun, job.run_id) if job.run_id else None
+    if not _can_cancel_job(principal, run):
+        raise ApiError(403, "FORBIDDEN", "仅队长或提交人可取消该任务")
     return _call_service(
         session,
         compute.cancel_eval_job,
@@ -1712,8 +1727,8 @@ def skills_contest_kit_zip(
     from app.platform import skill_engine
 
     _ = principal
-    payload, ver = skill_engine.build_contest_kit_zip()
-    manifest = skill_engine.get_contest_kit_manifest()
+    payload, manifest = skill_engine.build_contest_kit_bundle()
+    ver = manifest["version"]
     return Response(
         content=payload,
         media_type="application/zip",

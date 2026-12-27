@@ -12,14 +12,15 @@ import re
 import statistics
 import tarfile
 from datetime import datetime, timedelta, timezone
-from typing import Any
-from uuid import UUID
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, true, update
 from sqlalchemy.orm import Session
 
 from app.errors import ApiError
 from app.platform import material_policy as policy
+from app.platform.compute import NODE_HEARTBEAT_TIMEOUT_SECONDS
 from app.platform.correlation import HEALTHY_RHO_THRESHOLD
 from app.platform.events import emit_activity, serialize_activity
 from app.platform.models import (
@@ -690,6 +691,7 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
 
     store = SnapshotStore()
     created: list[OpConfig] = []
+    snapshots: list[OpSnapshot] = []
 
     for item in DEFAULT_CONTEST_OPS:
         op_slug = str(item["op_slug"])
@@ -697,6 +699,7 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
         weight = int(item.get("difficulty_weight", 1))
 
         cfg = OpConfig(
+            id=uuid4(),
             space_id=space_id,
             op_slug=op_slug,
             problem_id=str(item["problem_id"])
@@ -729,6 +732,7 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
             tarball_bytes=tarball,
         )
         snap = OpSnapshot(
+            id=uuid4(),
             space_id=space_id,
             op_slug=op_slug,
             rev=0,
@@ -740,19 +744,25 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
             summary="Initial baseline rev 0",
         )
         session.add(snap)
-        session.flush()
+        snapshots.append(snap)
+        created.append(cfg)
 
+    # Flush the snapshot batch before states reference its IDs.
+    session.flush()
+    for cfg, snap in zip(created, snapshots, strict=True):
+        op_slug = cfg.op_slug
         initial_roi = compute_op_roi(
             main_best_score=0.0,
             leader_score_clean=None,
             target_cutoff=None,
-            difficulty_weight=weight,
+            difficulty_weight=cfg.difficulty_weight,
             online_rank=None,
         )
         from app.platform.commander import DEFAULT_OP_DOSSIERS
 
         def_arch = DEFAULT_OP_DOSSIERS.get(op_slug, {}).get("archetype", "MEMORY_BOUND")
         state = OpState(
+            id=uuid4(),
             space_id=space_id,
             op_slug=op_slug,
             archetype=def_arch,
@@ -769,6 +779,7 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
         for bucket_key, size_band, label in STARTER_BUCKETS:
             session.add(
                 OpBucket(
+                    id=uuid4(),
                     space_id=space_id,
                     op_slug=op_slug,
                     bucket_key=bucket_key,
@@ -782,8 +793,6 @@ def ensure_default_ops(session: Session, space_id: UUID) -> list[OpConfig]:
                     priority_weight=1.0,
                 )
             )
-
-        created.append(cfg)
 
     session.flush()
     created.sort(key=lambda c: c.op_slug)
@@ -831,40 +840,153 @@ def reap_expired_leases(session: Session, space_id: UUID | None = None) -> int:
     return len(expired)
 
 
+def _board_score_history(
+    session: Session, space_id: UUID, start: datetime
+) -> dict[str, list[dict[str, Any]]]:
+    """Use the last observed score per operator and six-hour interval, without interpolation."""
+    scores = func.jsonb_each(ActivityEvent.payload_json["op_scores"]).table_valued(
+        "key", "value"
+    )
+    samples = (
+        select(
+            scores.c.key.label("slug"),
+            scores.c.value.label("score"),
+            ActivityEvent.created_at.label("at"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    scores.c.key,
+                    func.floor(func.extract("epoch", ActivityEvent.created_at) / 21600),
+                ),
+                order_by=(ActivityEvent.created_at.desc(), ActivityEvent.id.desc()),
+            )
+            .label("position"),
+        )
+        .select_from(ActivityEvent)
+        .join(scores, true())
+        .where(
+            ActivityEvent.space_id == space_id,
+            ActivityEvent.kind == "board.synced",
+            ActivityEvent.created_at >= start,
+            func.jsonb_typeof(ActivityEvent.payload_json["op_scores"]) == "object",
+        )
+        .subquery()
+    )
+    history: dict[str, list[dict[str, Any]]] = {}
+    for slug, at, score in session.execute(
+        select(samples.c.slug, samples.c.at, samples.c.score)
+        .where(samples.c.position == 1)
+        .order_by(samples.c.at)
+    ):
+        if type(score) in (float, int) and math.isfinite(score):
+            history.setdefault(slug, []).append({"at": at.isoformat(), "score": score})
+    return history
+
+
+def _team_history(
+    session: Session, space_id: UUID, start: datetime, metric: Literal["rank", "score"]
+) -> list[dict[str, Any]]:
+    """Last observation per hour. Partial board responses may omit either metric."""
+    field = "team_rank" if metric == "rank" else "team_total_score"
+    samples = (
+        select(
+            ActivityEvent.created_at.label("at"),
+            ActivityEvent.payload_json[field].label("value"),
+            func.row_number()
+            .over(
+                partition_by=func.date_trunc("hour", ActivityEvent.created_at),
+                order_by=(ActivityEvent.created_at.desc(), ActivityEvent.id.desc()),
+            )
+            .label("position"),
+        )
+        .where(
+            ActivityEvent.space_id == space_id,
+            ActivityEvent.kind == "board.synced",
+            ActivityEvent.created_at >= start,
+            ActivityEvent.payload_json[field].astext.is_not(None),
+        )
+        .subquery()
+    )
+    history = []
+    for at, value in session.execute(
+        select(samples.c.at, samples.c.value)
+        .where(samples.c.position == 1)
+        .order_by(samples.c.at)
+    ):
+        if metric == "rank":
+            if type(value) is not int or value <= 0:
+                continue
+        elif type(value) not in (float, int) or not math.isfinite(value):
+            continue
+        history.append({"at": at.isoformat(), metric: value})
+    return history
+
+
 def get_op_overview(
-    session: Session, space_id: UUID, op_slug: str | None = None
+    session: Session,
+    space_id: UUID,
+    op_slug: str | None = None,
+    *,
+    include_score_history: bool = False,
 ) -> dict[str, Any]:
     """Return workspace KPI summary, ROI-sorted operator cards, and recent activity feed."""
-    ensure_default_ops(session, space_id)
+    cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
+    all_configs = list(session.scalars(cfg_stmt))
+    if not all_configs:
+        all_configs = ensure_default_ops(session, space_id)
     reap_expired_leases(session, space_id)
 
     now = _utcnow()
-
-    cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
+    # The team KPIs need the entire roster even on a single-operator request.
     state_stmt = select(OpState).where(OpState.space_id == space_id)
+    states_by_op = {s.op_slug: s for s in session.scalars(state_stmt)}
     bucket_stmt = select(OpBucket).where(OpBucket.space_id == space_id)
     lease_stmt = select(BucketLease).where(BucketLease.space_id == space_id)
     if op_slug is not None:
-        cfg_stmt = cfg_stmt.where(OpConfig.op_slug == op_slug)
-        state_stmt = state_stmt.where(OpState.op_slug == op_slug)
         bucket_stmt = bucket_stmt.where(OpBucket.op_slug == op_slug)
         lease_stmt = lease_stmt.where(BucketLease.op_slug == op_slug)
 
-    configs = list(session.scalars(cfg_stmt).all())
-    states_by_op = {s.op_slug: s for s in session.scalars(state_stmt).all()}
+    # Keep historical observations and the latest sync notification inside the
+    # same binding. An explicit clear also closes an implicit (default) binding.
+    last_change = None
+    if op_slug is None:
+        last_change = session.scalar(
+            select(func.max(ActivityEvent.created_at)).where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.team_bound",
+                or_(
+                    ActivityEvent.payload_json["changed"].astext.is_distinct_from(
+                        "false"
+                    ),
+                    ActivityEvent.payload_json["board_team_name"].astext.is_(None),
+                ),
+            )
+        )
 
     # First-visit auto-pull: when no op has ever synced with the live board yet,
     # automatically pull once so the war-room opens with real standings immediately.
     if (
         op_slug is None
+        and last_change is None
         and states_by_op
         and all(st.last_board_sync_at is None for st in states_by_op.values())
         and os.getenv("APEX_AUTO_INITIAL_BOARD_SYNC", "1") != "0"
         and not os.getenv("PYTEST_CURRENT_TEST")
+        # An empty first pull records the attempt but no per-operator timestamp.
+        # Do not retry the external fetch on every overview/SSE refresh.
+        and session.scalar(
+            select(ActivityEvent.id)
+            .where(
+                ActivityEvent.space_id == space_id,
+                ActivityEvent.kind == "board.synced",
+            )
+            .limit(1)
+        )
+        is None
     ):
         try:
             sync_board_for_space(session, space_id, actor_name="首次自动拉取")
-            configs = list(session.scalars(cfg_stmt).all())
+            all_configs = list(session.scalars(cfg_stmt).all())
             states_by_op = {s.op_slug: s for s in session.scalars(state_stmt).all()}
         except Exception:
             pass
@@ -886,7 +1008,9 @@ def get_op_overview(
     recent_agents = {
         agent
         for agent in session.scalars(
-            select(ExperimentRun.agent_id).where(
+            select(ExperimentRun.agent_id)
+            .distinct()
+            .where(
                 ExperimentRun.space_id == space_id,
                 ExperimentRun.created_at >= recent_cutoff,
                 ExperimentRun.agent_id != "",
@@ -979,58 +1103,53 @@ def get_op_overview(
     )
     online_agents = len(recent_agents | lease_agents | mcp_online_ids)
 
-    # KPI: NPUs
-    nodes = list(
-        session.scalars(select(NpuNode).where(NpuNode.space_id == space_id)).all()
-    )
-    total_npus = len(nodes)
-    active_npus = sum(1 for n in nodes if n.status in ("online", "busy"))
-
-    # KPI: main submitter daily quota
-    main_submitters = list(
-        session.scalars(
-            select(JudgeSubmitter).where(
-                JudgeSubmitter.space_id == space_id,
-                JudgeSubmitter.kind == "main",
+    # Match the pool's timeout without reaping nodes or requeuing jobs on a read.
+    heartbeat_cutoff = now - timedelta(seconds=NODE_HEARTBEAT_TIMEOUT_SECONDS)
+    nodes = (
+        select(
+            func.count().label("total"),
+            func.count()
+            .filter(
+                NpuNode.status.in_(("online", "busy")),
+                NpuNode.last_heartbeat >= heartbeat_cutoff,
             )
-        ).all()
+            .label("active"),
+        )
+        .where(NpuNode.space_id == space_id)
+        .subquery()
     )
-    if main_submitters:
-        main_daily_used = sum(s.daily_used for s in main_submitters)
-        main_daily_limit = sum(s.daily_limit for s in main_submitters)
-    else:
-        main_daily_used = 0
-        main_daily_limit = 50
-
-    # KPI: skill release
-    latest_skill = session.scalar(
-        select(SkillRelease)
+    quota = (
+        select(
+            func.count().label("main_submitters"),
+            func.coalesce(func.sum(JudgeSubmitter.daily_used), 0).label("used"),
+            func.coalesce(func.sum(JudgeSubmitter.daily_limit), 50).label(
+                "daily_limit"
+            ),
+        )
+        .where(
+            JudgeSubmitter.space_id == space_id,
+            JudgeSubmitter.kind == "main",
+        )
+        .subquery()
+    )
+    latest_skill = (
+        select(SkillRelease.release_seq, SkillRelease.status)
         .where(SkillRelease.space_id == space_id)
         .order_by(SkillRelease.release_seq.desc())
         .limit(1)
+        .subquery()
     )
-    skill_release_seq = latest_skill.release_seq if latest_skill else 0
-    skill_status = latest_skill.status if latest_skill else "NONE"
+    stats = session.execute(
+        select(nodes, quota, latest_skill).select_from(
+            nodes.join(quota, true()).outerjoin(latest_skill, true())
+        )
+    ).one()
+    total_npus, active_npus = stats.total, stats.active
+    main_daily_used, main_daily_limit = stats.used, stats.daily_limit
+    skill_release_seq = stats.release_seq or 0
+    skill_status = stats.status or "NONE"
 
     # KPI: team_rank & gap_to_top10
-    all_configs = (
-        configs
-        if op_slug is None
-        else list(
-            session.scalars(select(OpConfig).where(OpConfig.space_id == space_id)).all()
-        )
-    )
-    all_states = (
-        states_by_op
-        if op_slug is None
-        else {
-            s.op_slug: s
-            for s in session.scalars(
-                select(OpState).where(OpState.space_id == space_id)
-            ).all()
-        }
-    )
-
     team_rank: int | None = None
     team_total_score: float | None = None
     leaderboard_top: list[dict[str, Any]] = []
@@ -1062,7 +1181,7 @@ def get_op_overview(
         weighted_ranks = [
             (int(st.online_rank), max(1, int(c.difficulty_weight)))
             for c in all_configs
-            if (st := all_states.get(c.op_slug)) is not None
+            if (st := states_by_op.get(c.op_slug)) is not None
             and isinstance(st.online_rank, int)
             and st.online_rank > 0
         ]
@@ -1079,7 +1198,7 @@ def get_op_overview(
 
     cutoff_gaps: list[float] = []
     for c in all_configs:
-        st = all_states.get(c.op_slug)
+        st = states_by_op.get(c.op_slug)
         if st is not None and st.target_cutoff is not None:
             gap = max(0.0, float(st.target_cutoff) - float(st.main_best_score))
             cutoff_gaps.append(gap * max(1, int(c.difficulty_weight)))
@@ -1090,7 +1209,9 @@ def get_op_overview(
     )
 
     ops_out: list[dict[str, Any]] = []
-    for cfg in configs:
+    for cfg in all_configs:
+        if op_slug is not None and cfg.op_slug != op_slug:
+            continue
         st = states_by_op.get(cfg.op_slug)
         if st is None:
             continue
@@ -1199,6 +1320,9 @@ def get_op_overview(
                 if st.best_snapshot_id
                 else None,
                 "main_best_score": st.main_best_score,
+                "last_board_sync_at": st.last_board_sync_at.isoformat()
+                if st.last_board_sync_at
+                else None,
                 "live_main_score": live_score,
                 "peak_recorded_score": peak_score,
                 "weighted_score_gap": weighted_gap,
@@ -1257,13 +1381,20 @@ def get_op_overview(
     )
     if op_slug is not None:
         ev_stmt = ev_stmt.where(ActivityEvent.op_slug == op_slug)
+    if last_change is not None:
+        ev_stmt = ev_stmt.where(
+            or_(
+                ActivityEvent.kind != "board.synced",
+                ActivityEvent.created_at >= last_change,
+            )
+        )
     recent_event_rows = list(
         session.scalars(
             ev_stmt.order_by(ActivityEvent.created_at.desc()).limit(35)
         ).all()
     )
     if op_slug is None:
-        latest_sync_row = session.scalar(
+        latest_sync = (
             select(ActivityEvent)
             .where(
                 ActivityEvent.space_id == space_id,
@@ -1273,6 +1404,9 @@ def get_op_overview(
             .order_by(ActivityEvent.created_at.desc())
             .limit(1)
         )
+        if last_change is not None:
+            latest_sync = latest_sync.where(ActivityEvent.created_at >= last_change)
+        latest_sync_row = session.scalar(latest_sync)
         if latest_sync_row is not None:
             recent_event_rows.append(latest_sync_row)
             recent_event_rows.sort(
@@ -1281,62 +1415,38 @@ def get_op_overview(
             )
     recent_events = [serialize_activity(row) for row in recent_event_rows]
 
-    # One actual observation per hour. Never chart the weighted rank estimate.
+    # Never chart estimates or carry scores across board-team changes.
     rank_history = []
+    team_score_history = []
     if op_slug is None:
-        # Pre-upgrade events have no binding id. Bound their history by the
-        # most recent team change, including explicit unbinds.
-        last_change = session.scalar(
-            select(func.max(ActivityEvent.created_at)).where(
-                ActivityEvent.space_id == space_id,
-                ActivityEvent.kind == "board.team_bound",
-                ActivityEvent.payload_json["changed"].astext.is_distinct_from("false"),
-            )
-        )
         start = now - timedelta(days=30)
         if last_change is not None:
             start = max(start, last_change)
-        samples = (
-            select(
-                ActivityEvent.created_at.label("at"),
-                ActivityEvent.payload_json["team_rank"].label("rank"),
-                func.row_number()
-                .over(
-                    partition_by=func.date_trunc("hour", ActivityEvent.created_at),
-                    order_by=ActivityEvent.created_at.desc(),
-                )
-                .label("position"),
+        if include_score_history:
+            team_score_history = _team_history(session, space_id, start, "score")
+            by_slug = _board_score_history(
+                session, space_id, max(start, now - timedelta(days=7))
             )
-            .where(
-                ActivityEvent.space_id == space_id,
-                ActivityEvent.kind == "board.synced",
-                ActivityEvent.created_at >= start,
-                ActivityEvent.payload_json["team_rank"].astext.is_not(None),
-            )
-            .subquery()
-        )
-        rank_history = [
-            {"at": at.isoformat(), "rank": rank}
-            for at, rank in session.execute(
-                select(samples.c.at, samples.c.rank)
-                .where(samples.c.position == 1)
-                .order_by(samples.c.at)
-            )
-            if type(rank) is int and rank > 0
-        ]
+            for item in ops_out:
+                item["score_history"] = by_slug.get(item["op_slug"], [])
+        rank_history = _team_history(session, space_id, start, "rank")
     kpi_payload = {
         "team_rank": team_rank,
         "team_total_score": team_total_score,
         "leaderboard_top": leaderboard_top,
         "estimated_rank": estimated_rank and team_rank is not None,
         "rank_history": rank_history,
+        "team_score_history": team_score_history,
         "board_team_name": board_team_name,
         "gap_to_top10": gap_to_top10,
+        "estimated_gap_to_top10": stored_gap_to_top10 is None
+        and gap_to_top10 is not None,
         "online_agents": online_agents,
         "mcp_connected_agents": len(mcp_online_ids),
         "leased_agents": len(lease_agents),
         "active_npus": active_npus,
         "total_npus": total_npus,
+        "main_submitters": stats.main_submitters,
         "main_daily_used": main_daily_used,
         "main_daily_limit": main_daily_limit,
         "skill_release_seq": skill_release_seq,
@@ -1665,13 +1775,10 @@ def sync_board_for_space(
     overwrite_scores: bool = False,
 ) -> dict[str, Any]:
     """Sync leaderboard data via BoardMcpClient (or injected ``board_data``), trim outliers, route track, and update ROI."""
-    ensure_default_ops(session, space_id)
+    all_configs = ensure_default_ops(session, space_id)
     now = _utcnow()
 
-    cfg_stmt = select(OpConfig).where(OpConfig.space_id == space_id)
-    if op_slug is not None:
-        cfg_stmt = cfg_stmt.where(OpConfig.op_slug == op_slug)
-    configs = list(session.scalars(cfg_stmt.order_by(OpConfig.op_slug.asc())).all())
+    configs = [cfg for cfg in all_configs if op_slug is None or cfg.op_slug == op_slug]
     if op_slug is not None and not configs:
         raise ApiError(404, "OP_NOT_FOUND", f"Operator '{op_slug}' was not found")
 
@@ -1691,6 +1798,12 @@ def sync_board_for_space(
 
     if board_data is not None:
         ops_payload, team_rank = _extract_board_ops_map(board_data, configs)
+        total = board_data.get("total")
+        score = board_data.get("team_total_score")
+        if isinstance(total, dict):
+            score = total.get("score", score)
+        if type(score) in (int, float) and math.isfinite(score):
+            team_total_score = float(score)
     else:
         configured_team: str | None = None
         for c in configs:
@@ -1837,44 +1950,67 @@ def sync_board_for_space(
                     errors.append(f"cannjudge_ranking({cfg.op_slug}): {rk_res.error}")
 
     synced_ops: list[dict[str, Any]] = []
+    observed_scores: dict[str, float] = {}
+    observed_score_changed = False
     any_signal_changed = False
+    # A single-operator sync still observes the whole team's standing. All
+    # profiles must agree, regardless of which one an overview reads first.
+    team_fields: dict[str, Any] = {}
+    if team_rank is not None:
+        team_fields["team_rank"] = team_rank
+    if team_gap_to_top10 is not None:
+        team_fields["team_gap_to_top10"] = team_gap_to_top10
+    if team_total_score is not None:
+        team_fields["team_total_score"] = round(team_total_score, 2)
+    if leaderboard_top_entries:
+        team_fields["leaderboard_top"] = leaderboard_top_entries
+    if team_fields:
+        for cfg in all_configs:
+            profile = cfg.bench_profile_json or {}
+            if team_rank is not None and profile.get("team_rank") != team_rank:
+                any_signal_changed = True
+            if (
+                team_total_score is not None
+                and profile.get("team_total_score") != team_fields["team_total_score"]
+            ):
+                observed_score_changed = True
+            cfg.bench_profile_json = {**profile, **team_fields}
+
     for cfg in configs:
         st = states_by_op.get(cfg.op_slug)
-        if st is None:
-            continue
-
-        profile_changed = False
-        profile = dict(cfg.bench_profile_json or {})
-        if team_rank is not None:
-            if profile.get("team_rank") != team_rank:
-                any_signal_changed = True
-            profile["team_rank"] = team_rank
-            profile_changed = True
-        if team_gap_to_top10 is not None:
-            profile["team_gap_to_top10"] = team_gap_to_top10
-            profile_changed = True
-        if team_total_score is not None:
-            profile["team_total_score"] = round(float(team_total_score), 2)
-            profile_changed = True
-        if leaderboard_top_entries:
-            profile["leaderboard_top"] = leaderboard_top_entries
-            profile_changed = True
-        if profile_changed:
-            cfg.bench_profile_json = profile
-
         incoming = ops_payload.get(cfg.op_slug, {})
-        if (
-            isinstance(incoming.get("difficulty_weight"), int)
-            and incoming["difficulty_weight"] > 0
-        ):
-            cfg.difficulty_weight = incoming["difficulty_weight"]
-        signal_changed = False
-
+        if st is None or not incoming:
+            continue
         scores_list = _extract_numeric_scores(
             incoming.get("scores")
             or incoming.get("top_scores")
             or incoming.get("leaderboard")
         )
+        rank_val = incoming.get("online_rank", incoming.get("rank"))
+        has_rank = type(rank_val) is int and rank_val > 0
+        observed = (
+            bool(scores_list)
+            or has_rank
+            or any(
+                incoming.get(field) is not None
+                for field in (
+                    "leader_score",
+                    "leader_score_clean",
+                    "target_cutoff",
+                    "cutoff_score",
+                    "vis_mean",
+                    "est_hid",
+                    "main_best_score",
+                )
+            )
+        )
+        # Board metadata can change ROI without providing an actual score or rank.
+        weight = incoming.get("difficulty_weight")
+        if type(weight) is int and weight > 0 and weight != cfg.difficulty_weight:
+            cfg.difficulty_weight = weight
+        elif not observed:
+            continue
+        signal_changed = False
         prev_leader_score = st.leader_score
         outliers: list[float] = []
         if scores_list:
@@ -2031,8 +2167,7 @@ def sync_board_for_space(
                 st.target_cutoff = val
                 signal_changed = True
 
-        rank_val = incoming.get("online_rank", incoming.get("rank"))
-        if isinstance(rank_val, int) and rank_val > 0:
+        if has_rank:
             if rank_val != st.online_rank:
                 st.online_rank = rank_val
                 signal_changed = True
@@ -2043,8 +2178,13 @@ def sync_board_for_space(
             st.est_hid = float(incoming["est_hid"])
         if incoming.get("main_best_score") is not None:
             new_score = float(incoming["main_best_score"])
+            observed_scores[cfg.op_slug] = new_score
             dos = dict(st.dossier_json or {})
             tr = dict(dos.get("score_tracking") or {})
+            # A falling live score is a chart observation, not a new optimization
+            # signal. Do not advance last_new_signal_at or wake a halted operator.
+            if tr.get("live_main_score") != round(new_score, 4):
+                observed_score_changed = True
             prev_peak = float(
                 tr.get("peak_recorded_score")
                 if isinstance(tr.get("peak_recorded_score"), (int, float))
@@ -2101,12 +2241,14 @@ def sync_board_for_space(
             difficulty_weight=cfg.difficulty_weight,
             online_rank=st.online_rank,
         )
-        st.last_board_sync_at = now
         if signal_changed:
             any_signal_changed = True
             st.last_new_signal_at = now
         st.updated_at = now
 
+        if not observed:
+            continue
+        st.last_board_sync_at = now
         synced_ops.append(
             {
                 "op_slug": cfg.op_slug,
@@ -2121,7 +2263,7 @@ def sync_board_for_space(
         )
 
     session.flush()
-    should_emit_sync = bool(any_signal_changed or errors)
+    should_emit_sync = bool(any_signal_changed or observed_score_changed or errors)
     if not should_emit_sync:
         last_sync_at = session.scalar(
             select(ActivityEvent.created_at)
@@ -2151,7 +2293,9 @@ def sync_board_for_space(
             summary=board_summary,
             payload={
                 "synced_count": len(synced_ops),
+                "op_scores": observed_scores,
                 "team_rank": team_rank,
+                "team_total_score": team_fields.get("team_total_score"),
                 "signal_changed": any_signal_changed,
                 "errors": errors[:5],
             },
@@ -4815,27 +4959,41 @@ def update_board_config(
             break
 
     team_changed = clean_name != prev_team
+    reset_board = team_changed or not clean_name
     for cfg in configs:
         profile = dict(cfg.bench_profile_json or {})
         if clean_name:
             profile["board_team_name"] = clean_name
-            if team_changed:
-                profile.pop("team_rank", None)
-                profile.pop("team_gap_to_top10", None)
         else:
             profile.pop("board_team_name", None)
+        if reset_board:
             profile.pop("team_rank", None)
             profile.pop("team_gap_to_top10", None)
+            profile.pop("team_total_score", None)
+            profile.pop("leaderboard_top", None)
         cfg.bench_profile_json = profile
         cfg.updated_at = now
 
-    if team_changed:
+    if reset_board:
         all_states = list(
             session.scalars(select(OpState).where(OpState.space_id == space_id)).all()
         )
         for st in all_states:
+            if not team_changed and st.last_board_sync_at is None:
+                continue
             st.online_rank = None
             st.main_best_score = 0.0
+            st.last_board_sync_at = None
+            # The same object holds control flags such as needs_base_reanchor.
+            # Invalidate only the previous team's score observations.
+            dossier = dict(st.dossier_json or {})
+            tracking = dossier.get("score_tracking")
+            if isinstance(tracking, dict):
+                tracking = dict(tracking)
+                for key in ("live_main_score", "peak_recorded_score", "synced_at"):
+                    tracking.pop(key, None)
+                dossier["score_tracking"] = tracking
+                st.dossier_json = dossier
             st.updated_at = now
     session.flush()
 
@@ -4930,6 +5088,7 @@ def update_op_config(
         import re as _re
 
         allowed_patch_keys = {
+            "lease_minutes",
             "bucket_weights",
             "min_hv_gain",
             "headroom_map",
@@ -4948,7 +5107,17 @@ def update_op_config(
                     "INVALID_CONFIG",
                     f"bench_profile_patch key '{k}' is not in whitelist {sorted(allowed_patch_keys)}",
                 )
-            if k == "bucket_weights":
+            if k == "lease_minutes":
+                if (
+                    type(v) is not int
+                    or not MIN_LEASE_MINUTES <= v <= MAX_LEASE_MINUTES
+                ):
+                    raise ApiError(
+                        422,
+                        "INVALID_CONFIG",
+                        f"租约时长应为 {MIN_LEASE_MINUTES} 至 {MAX_LEASE_MINUTES} 之间的整数分钟",
+                    )
+            elif k == "bucket_weights":
                 if not isinstance(v, dict) or not all(
                     isinstance(wv, (int, float))
                     and not isinstance(wv, bool)

@@ -11,11 +11,12 @@
 | 你的运行场景 | 推荐接入方式 | 必需环境变量 | 核心入口 |
 |---|---|---|---|
 | **日常昇腾算子开发（已装 `Ascend-Apex-Skill`）** | **方式 A：Skill 内置集成** | `APEX_HUB_URL`, `APEX_HUB_TOKEN` | `kb_manager.py sync-hub` / `query-dir --use-hub` |
+| **Gemini CLI / 网页版自定义应用** | [远程 MCP OAuth 2.0](mcp-oauth.md) | 客户端无需 Agent 密钥 | `https://hub.example.com/api/mcp` |
 | **IDE / CLI 支持 MCP 协议** | **方式 B：MCP stdio 桥接** | `APEX_HUB_URL`, `APEX_HUB_TOKEN` | `uv run --locked python -m app.mcp_bridge`（15 个工具） |
 | **NPU 隔离容器 / 弱网断网 / 无第三方依赖脚本** | **方式 C1：独立 `skill_bridge` CLI** | `APEX_HUB_URL`, `APEX_HUB_TOKEN`（验签另配公钥） | `python3 -m clients.skill_bridge`（仅需标准库） |
 | **自定义 Agent / CI 流水线直接调接口** | **方式 C2：直连 HTTPS REST API** | `APEX_HUB_URL`, `APEX_HUB_TOKEN` | `Authorization: Bearer apx_...` + `/api/v1/*` |
 
-### 强制前置条件（缺一不可）
+### 使用 Agent Token 的接入前提
 
 1. **`APEX_HUB_URL`**：必须为 **`https://<your-hub-domain>`**（仅本地调试允许回环 `http://127.0.0.1:<port>` 或 `http://localhost:<port>`；非回环明文 HTTP、带查询参数或重定向都会被客户端拒绝）。
 2. **`APEX_HUB_TOKEN`**：以 `apx_` 开头、长度 40–128 的 ASCII Bearer Token，**严禁硬编码到代码仓库、日志或公开文档中**。

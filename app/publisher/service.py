@@ -153,10 +153,31 @@ def load_snapshot(
 ) -> list[ReleaseEntry]:
     """Read a release with current invalidations applied."""
     get_release(session, space_id, release_seq)
-    result = session.scalars(
-        _active_revisions(space_id, release_seq).order_by(KnowledgeRevision.entry_id)
+    # Fetch just the wire fields. The evidence PK starts with this revision's
+    # three keys, so no ORM link objects or batches of composite INs are needed.
+    revision = KnowledgeRevision
+    evidence = (
+        select(func.array_agg(RevisionEvidence.evidence_id))
+        .where(
+            RevisionEvidence.space_id == revision.space_id,
+            RevisionEvidence.entry_id == revision.entry_id,
+            RevisionEvidence.revision == revision.revision,
+        )
+        .scalar_subquery()
     )
-    return [_entry_data(row) for row in result]
+    stmt = (
+        _active_revisions(space_id, release_seq)
+        .with_only_columns(
+            revision.entry_id,
+            revision.revision,
+            revision.payload,
+            revision.grade,
+            revision.enforcement,
+            func.coalesce(evidence, []).label("evidence_ids"),
+        )
+        .order_by(revision.entry_id)
+    )
+    return [ReleaseEntry(**row) for row in session.execute(stmt).mappings()]
 
 
 def get_entry(

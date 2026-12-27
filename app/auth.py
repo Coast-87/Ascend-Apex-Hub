@@ -199,6 +199,7 @@ def get_principal(
         "app.api.command_center_routes",
         "app.api.commander_routes",
         "app.api.council_routes",
+        "app.api.dashboard_routes",
         "app.api.platform_routes",
     }
     guard = response_guard(
@@ -208,6 +209,18 @@ def get_principal(
         request.scope["state"],
     )
     if private:
+        # The cookie is shared by tabs. A previous tab must not mix workspace
+        # data after another tab changes the active user or team.
+        expected = request.headers.get("X-Apex-Workspace")
+        if (
+            principal.auth_method == "session"
+            and expected
+            and expected
+            != f"{principal.user_id}/{principal.space_id}/{principal.team_id}"
+        ):
+            raise ApiError(
+                403, "SESSION_CHANGED", "登录身份或战队已变化，请重新加载页面"
+            )
         raw = (
             credentials.credentials
             if credentials
@@ -227,7 +240,11 @@ def credential_guard(engine, principal, digest, check_policy):
             return False
         try:
             with Session(engine) as db:
-                if principal.auth_method == "token":
+                if principal.auth_method == "oauth":
+                    from app.mcp_oauth import resolve_access
+
+                    valid = resolve_access(db, digest) == principal
+                elif principal.auth_method == "token":
                     db.execute(
                         text("SELECT set_config('apex.token_hash',:digest,true)"),
                         {"digest": digest},

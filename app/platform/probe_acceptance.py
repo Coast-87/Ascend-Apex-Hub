@@ -57,19 +57,23 @@ def _current_entry(ledger, task, cid, rev, decision):
         entries = {
             name: Entry.model_validate(r.record_json) for name, r in rows.items()
         }
-        cache[k] = (entries, graph(entries, {})[0])
+        cache[k] = entries.keys() - graph(entries, {})[0].keys()
         ledger._state_cache = cache
-    entries, state = cache[k]
-    return decision["entry_id"] in entries and decision["entry_id"] not in state
+    return decision["entry_id"] in cache[k]
 
 
 def progress(ledger, save):
-    latest = {}
-    for r in ledger.db.scalars(
+    rows = ledger.db.scalars(
         ledger.events("claim_record").where(
             Event.task_id == ledger.task, Event.revision == save.revision
         )
-    ):
+    )
+    return progress_for_claims(ledger, save, rows)
+
+
+def progress_for_claims(ledger, save, rows):
+    latest = {}
+    for r in rows:
         c = r.payload
         if c["claim_revision"] > latest.get(c["claim_id"], {}).get("claim_revision", 0):
             latest[c["claim_id"]] = c

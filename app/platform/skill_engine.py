@@ -10,8 +10,10 @@ import re
 import zipfile
 from collections import defaultdict
 from datetime import datetime, timezone
+from functools import lru_cache
 from os import getenv
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 from uuid import UUID
 
@@ -361,68 +363,65 @@ def build_probe_bundle() -> tuple[bytes, dict[str, Any]]:
     return payload, dict(manifest, signature_ed25519=signature, key_id=key_id)
 
 
-_CONTEST_KIT_ZIP_CACHE: dict[str, Any] = {
-    "sig": None,
-    "bytes": None,
-    "content_sha256": None,
-    "zip_sha256": None,
-    "files": [],
-}
+_KitFiles = tuple[tuple[Path, int, int, int, int], ...]
+
+
+def _contest_kit_files(root: Path) -> _KitFiles:
+    """Scan once per request, including edits within nested directories."""
+    files = []
+    for directory, dirs, names in root.walk(follow_symlinks=False):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
+        relative_dir = Path(*directory.parts[len(root.parts) :])
+        for name in names:
+            if name.startswith(".") or name == "__pycache__":
+                continue
+            path = directory / name
+            if path.suffix.lower() in {".pyc", ".pyo"}:
+                continue
+            try:
+                st = path.lstat()
+            except FileNotFoundError:
+                continue
+            if S_ISREG(st.st_mode):
+                files.append(
+                    (
+                        relative_dir / name,
+                        st.st_size,
+                        st.st_mtime_ns,
+                        st.st_ctime_ns,
+                        st.st_ino,
+                    )
+                )
+    # Path component order (also used by apex-edge) differs from string order.
+    return tuple(sorted(files))
+
+
+def _read_contest_kit_file(root: Path, rel: Path) -> bytes:
+    path = root / rel
+    # A file or ancestor may have become a symlink since the directory scan.
+    if path.resolve() != path:
+        raise ApiError(404, "CONTEST_KIT_NOT_FOUND", "主战竞赛技能包路径不合法")
+    return path.read_bytes()
 
 
 def list_contest_kit_files() -> list[str]:
     """Return sorted relative POSIX file paths inside the hosted primary contest skill kit."""
-    if not CONTEST_KIT_DIR.is_dir():
-        return []
-    root_resolved = CONTEST_KIT_DIR.resolve()
-    files: list[str] = []
-    for p in sorted(CONTEST_KIT_DIR.rglob("*")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            resolved = p.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                continue
-            rel = p.relative_to(CONTEST_KIT_DIR)
-        except (OSError, ValueError):
-            continue
-        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
-            continue
-        if p.suffix.lower() in {".pyc", ".pyo"}:
-            continue
-        files.append(rel.as_posix())
-    return files
+    return [p.as_posix() for p, *_ in _contest_kit_files(CONTEST_KIT_DIR.resolve())]
 
 
 def compute_contest_kit_content_sha256(
     root_dir: Path | None = None,
 ) -> tuple[str, list[str]]:
     """Compute a deterministic content SHA256 over sorted relative paths and file bytes."""
-    base = root_dir if root_dir is not None else CONTEST_KIT_DIR
-    if not base.is_dir():
-        return ("", [])
-    root_resolved = base.resolve()
-    rels: list[str] = []
-    for p in sorted(base.rglob("*")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        try:
-            resolved = p.resolve()
-            if not resolved.is_relative_to(root_resolved):
-                continue
-            rel = p.relative_to(base)
-        except (OSError, ValueError):
-            continue
-        if any(part.startswith(".") or part == "__pycache__" for part in rel.parts):
-            continue
-        if p.suffix.lower() in {".pyc", ".pyo"}:
-            continue
-        rels.append(rel.as_posix())
+    root = (root_dir if root_dir is not None else CONTEST_KIT_DIR).resolve()
+    rels = []
     hasher = hashlib.sha256()
-    for rel in rels:
+    for path, *_ in _contest_kit_files(root):
+        rel = path.as_posix()
+        rels.append(rel)
         hasher.update(rel.encode("utf-8"))
         hasher.update(b"\x00")
-        hasher.update((base / rel).read_bytes())
+        hasher.update(_read_contest_kit_file(root, path))
         hasher.update(b"\x00")
     return (hasher.hexdigest() if rels else "", rels)
 
@@ -441,33 +440,17 @@ def read_contest_kit_markdown() -> tuple[str, str]:
     return skill_md.read_text(encoding="utf-8"), CONTEST_KIT_VERSION
 
 
-def build_contest_kit_zip() -> tuple[bytes, str]:
-    """Package the full primary contest skill kit (SKILL.md + scripts + assets + references) as a cached ZIP."""
-    rels = list_contest_kit_files()
-    if not rels:
-        from app.errors import ApiError
-
-        raise ApiError(
-            404,
-            "CONTEST_KIT_NOT_FOUND",
-            "主战竞赛技能包目录为空或不可用",
-        )
-    sig_parts = []
-    for rel in rels:
-        st = (CONTEST_KIT_DIR / rel).stat()
-        sig_parts.append((rel, st.st_size, st.st_mtime_ns))
-    cache_sig = (CONTEST_KIT_VERSION, tuple(sig_parts))
-    if _CONTEST_KIT_ZIP_CACHE.get("sig") == cache_sig and isinstance(
-        _CONTEST_KIT_ZIP_CACHE.get("bytes"), bytes
-    ):
-        return _CONTEST_KIT_ZIP_CACHE["bytes"], CONTEST_KIT_VERSION
-
+@lru_cache(maxsize=1)
+def _contest_kit_archive(
+    root: Path, version: str, files: _KitFiles
+) -> tuple[bytes, str, str]:
+    """Cache one immutable ZIP and both of its digests together."""
     buf = io.BytesIO()
     content_hasher = hashlib.sha256()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for rel in rels:
-            abs_path = CONTEST_KIT_DIR / rel
-            data = abs_path.read_bytes()
+        for path, *_ in files:
+            rel = path.as_posix()
+            data = _read_contest_kit_file(root, path)
             content_hasher.update(rel.encode("utf-8"))
             content_hasher.update(b"\x00")
             content_hasher.update(data)
@@ -481,32 +464,42 @@ def build_contest_kit_zip() -> tuple[bytes, str]:
             info.external_attr = (0o755 if is_exec_script else 0o644) << 16
             zf.writestr(info, data)
     payload = buf.getvalue()
-    _CONTEST_KIT_ZIP_CACHE["sig"] = cache_sig
-    _CONTEST_KIT_ZIP_CACHE["bytes"] = payload
-    _CONTEST_KIT_ZIP_CACHE["content_sha256"] = content_hasher.hexdigest()
-    _CONTEST_KIT_ZIP_CACHE["zip_sha256"] = hashlib.sha256(payload).hexdigest()
-    _CONTEST_KIT_ZIP_CACHE["files"] = list(rels)
-    return payload, CONTEST_KIT_VERSION
+    return payload, content_hasher.hexdigest(), hashlib.sha256(payload).hexdigest()
 
 
-def get_contest_kit_manifest() -> dict[str, Any]:
-    """Return lightweight version + deterministic content/zip SHA256 manifest for auto-install/update."""
-    payload, ver = build_contest_kit_zip()
-    content_sha256 = str(_CONTEST_KIT_ZIP_CACHE.get("content_sha256") or "")
-    zip_sha256 = str(
-        _CONTEST_KIT_ZIP_CACHE.get("zip_sha256") or hashlib.sha256(payload).hexdigest()
-    )
-    files = list(_CONTEST_KIT_ZIP_CACHE.get("files") or list_contest_kit_files())
-    return {
+def build_contest_kit_bundle() -> tuple[bytes, dict[str, Any]]:
+    """Use one inventory for the archive, manifest and download headers."""
+    root = CONTEST_KIT_DIR.resolve()
+    files = _contest_kit_files(root)
+    if not files:
+        raise ApiError(
+            404,
+            "CONTEST_KIT_NOT_FOUND",
+            "主战竞赛技能包目录为空或不可用",
+        )
+    version = CONTEST_KIT_VERSION
+    payload, content_sha256, zip_sha256 = _contest_kit_archive(root, version, files)
+    return payload, {
         "name": CONTEST_KIT_NAME,
-        "version": ver,
+        "version": version,
         "sha256": content_sha256,
         "zip_sha256": zip_sha256,
         "file_count": len(files),
-        "files": files,
+        "files": [p.as_posix() for p, *_ in files],
         "download_path": "/api/v1/skills/contest-kit.zip",
         "manifest_path": "/api/v1/skills/contest-kit/manifest",
     }
+
+
+def build_contest_kit_zip() -> tuple[bytes, str]:
+    """Package the full primary contest skill kit as a cached ZIP."""
+    payload, manifest = build_contest_kit_bundle()
+    return payload, manifest["version"]
+
+
+def get_contest_kit_manifest() -> dict[str, Any]:
+    """Return deterministic content/zip SHA256 manifest for auto-install/update."""
+    return build_contest_kit_bundle()[1]
 
 
 def evaluate_contest_kit_status(
@@ -2637,6 +2630,7 @@ __all__ = [
     "MAX_OVERLAY_RULES",
     "MIN_SUPPORTED_CORE_VER",
     "admit_candidate_rule",
+    "build_contest_kit_bundle",
     "build_contest_kit_zip",
     "check_skill_version",
     "compute_contest_kit_content_sha256",

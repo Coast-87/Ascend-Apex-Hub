@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import os
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import batched
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select, tuple_
+from sqlalchemy.orm import Session, load_only
 
 from app.auth import Principal
 from app.errors import ApiError
@@ -149,6 +151,20 @@ def _active_budget_limits(
     return out
 
 
+@dataclass
+class _OverviewReviews:
+    """Read-only, request-scoped lookup for the same acceptance checks as Ledger."""
+
+    db: Session
+    space: UUID
+    task: UUID
+    by_key: dict[tuple[str, str], ProbeEvent]
+    _state_cache: dict[str, set[str]]
+
+    def find(self, kind, *key):
+        return self.by_key.get((kind, digest(*key)))
+
+
 def probe_overview(
     session: Session,
     principal: Principal,
@@ -161,50 +177,37 @@ def probe_overview(
     space_id = principal.space_id
 
     # 1. Protocol tasks visible to principal
-    save_rows = session.scalars(
-        select(ProbeEvent)
-        .where(
-            ProbeEvent.space_id == space_id,
-            ProbeEvent.kind == "save",
-        )
-        .order_by(ProbeEvent.task_id, ProbeEvent.revision.desc())
-    ).all()
-    latest_by_task: dict[UUID, ProbeEvent] = {}
-    for row in save_rows:
-        if row.task_id not in latest_by_task:
-            latest_by_task[row.task_id] = row
-
-    command_task_ids: list[UUID] = []
-    for row in latest_by_task.values():
-        ctid = (
-            row.payload.get("command_task_id")
-            if isinstance(row.payload, dict)
-            else None
-        )
-        if ctid:
-            try:
-                command_task_ids.append(UUID(str(ctid)))
-            except ValueError:
-                pass
-    cc_tasks = (
-        {
-            t.id: t
-            for t in session.scalars(
-                select(CommandCenterTask).where(
-                    CommandCenterTask.space_id == space_id,
-                    CommandCenterTask.id.in_(command_task_ids),
-                )
-            ).all()
-        }
-        if command_task_ids
-        else {}
+    latest_revisions = (
+        select(ProbeEvent.task_id, func.max(ProbeEvent.revision))
+        .where(ProbeEvent.space_id == space_id, ProbeEvent.kind == "save")
+        .group_by(ProbeEvent.task_id)
     )
+    plan_key = tuple_(ProbeEvent.task_id, ProbeEvent.revision)
+    saves = select(ProbeEvent).where(
+        ProbeEvent.space_id == space_id,
+        ProbeEvent.kind == "save",
+        plan_key.in_(latest_revisions),
+    )
+    if "maintainer:write" not in principal.scopes:
+        # A non-owner needs a permit for this exact revision. Skip unrelated
+        # tasks, then recheck expiry and revocation via authorize_reader below.
+        permitted_plans = select(ProbeEvent.task_id, ProbeEvent.revision).where(
+            ProbeEvent.space_id == space_id,
+            ProbeEvent.kind == "permit",
+            ProbeEvent.payload["actor_id"].astext == str(principal.agent_id),
+        )
+        saves = saves.where(
+            or_(
+                ProbeEvent.actor_id == principal.agent_id, plan_key.in_(permitted_plans)
+            )
+        )
+    save_rows = session.scalars(saves.order_by(ProbeEvent.task_id)).all()
+    latest_by_task = {row.task_id: row for row in save_rows}
 
-    tasks_out: list[dict[str, Any]] = []
+    visible: dict[UUID, probe_protocol.Save] = {}
     for task_id, save_row in latest_by_task.items():
-        ledger = Ledger(session, principal, task_id)
         try:
-            ledger.authorize_reader(save_row)
+            Ledger(session, principal, task_id).authorize_reader(save_row)
         except ApiError:
             continue
         doc_raw = (
@@ -221,53 +224,104 @@ def probe_overview(
         task_op = save_cmd.brief.scope.op_slug
         if op_slug and task_op != op_slug:
             continue
+        visible[task_id] = save_cmd
 
-        rev = save_row.revision
-        review_status = probe_acceptance.progress(ledger, save_cmd)
+    command_task_ids: list[UUID] = []
+    for task_id in visible:
+        row = latest_by_task[task_id]
+        ctid = (
+            row.payload.get("command_task_id")
+            if isinstance(row.payload, dict)
+            else None
+        )
+        if ctid:
+            try:
+                command_task_ids.append(UUID(str(ctid)))
+            except ValueError:
+                pass
+    cc_tasks = {
+        t.id: t
+        for ids in batched(command_task_ids, 1000)
+        for t in session.scalars(
+            select(CommandCenterTask).where(
+                CommandCenterTask.space_id == space_id, CommandCenterTask.id.in_(ids)
+            )
+        )
+    }
 
-        # Check stop request vs actual stopped state for the CURRENT plan revision
-        stop_events = session.scalars(
+    # Load documents only for the authorized revisions already checked above.
+    by_key = {
+        ("save", row.event_key): row for row in save_rows if row.task_id in visible
+    }
+    events = defaultdict(list)
+    for tasks in batched(visible, 1000):
+        revisions = [(task, latest_by_task[task].revision) for task in tasks]
+        for row in session.scalars(
             select(ProbeEvent)
             .where(
                 ProbeEvent.space_id == space_id,
-                ProbeEvent.task_id == task_id,
-                ProbeEvent.revision == rev,
-                ProbeEvent.kind == "stop",
+                plan_key.in_(revisions),
+                ProbeEvent.kind.in_(
+                    ("stop", "permit", "claim_record", "review_claim", "withdraw_claim")
+                ),
             )
-            .order_by(ProbeEvent.created_at.desc())
-        ).all()
-        open_attempts = int(
-            session.scalar(
-                select(func.count(ProbeAttempt.id)).where(
-                    ProbeAttempt.space_id == space_id,
-                    ProbeAttempt.task_id == task_id,
-                    ProbeAttempt.revision == rev,
-                    ProbeAttempt.state.in_(OPEN),
+            .order_by(ProbeEvent.created_at)
+        ):
+            by_key[row.kind, row.event_key] = row
+            events[row.task_id, row.kind].append(row)
+
+        # Claim revisions are task-wide. A successor may be recorded against a
+        # historical plan. current() only needs to know whether it exists.
+        revised = [task for task, revision in revisions if revision > 1]
+        if revised:
+            for row in session.scalars(
+                select(ProbeEvent)
+                .options(load_only(ProbeEvent.event_key, raiseload=True))
+                .where(
+                    ProbeEvent.space_id == space_id,
+                    ProbeEvent.task_id.in_(revised),
+                    ProbeEvent.kind == "claim_record",
                 )
-            )
-            or 0
+            ):
+                by_key["claim_record", row.event_key] = row
+
+    # Open attempts count towards both the per-plan and UTC-day totals.
+    attempts = session.execute(
+        probe_budget.attempts_on(space_id, period).with_only_columns(
+            ProbeAttempt.task_id,
+            ProbeAttempt.revision,
+            ProbeAttempt.op_slug,
+            ProbeAttempt.state,
         )
+    ).all()
+    open_counts = Counter((a.task_id, a.revision) for a in attempts if a.state in OPEN)
+
+    tasks_out: list[dict[str, Any]] = []
+    state_cache: dict[str, set[str]] = {}
+    for task_id, save_cmd in visible.items():
+        save_row = latest_by_task[task_id]
+        task_op = save_cmd.brief.scope.op_slug
+        rev = save_row.revision
+        ledger = _OverviewReviews(session, space_id, task_id, by_key, state_cache)
+        claim_rows = events[task_id, "claim_record"]
+        review_status = probe_acceptance.progress_for_claims(
+            ledger, save_cmd, claim_rows
+        )
+
+        # Check stop request vs actual stopped state for the CURRENT plan revision
+        stop_events = events[task_id, "stop"]
+        open_attempts = open_counts[task_id, rev]
         stop_requested = bool(stop_events)
         stop_reason = (
-            (stop_events[0].payload or {}).get("reason")
-            if stop_events and isinstance(stop_events[0].payload, dict)
+            (stop_events[-1].payload or {}).get("reason")
+            if stop_events and isinstance(stop_events[-1].payload, dict)
             else None
         )
         stopped = stop_requested and open_attempts == 0
 
         # Active permits for the CURRENT plan revision
-        permit_rows = session.scalars(
-            select(ProbeEvent)
-            .where(
-                ProbeEvent.space_id == space_id,
-                ProbeEvent.task_id == task_id,
-                ProbeEvent.revision == rev,
-                ProbeEvent.kind == "permit",
-            )
-            .order_by(ProbeEvent.created_at.desc())
-        ).all()
         permits: list[dict[str, Any]] = []
-        for pr in permit_rows[:10]:
+        for pr in reversed(events[task_id, "permit"][-10:]):
             pp = pr.payload if isinstance(pr.payload, dict) else {}
             exp_raw = pp.get("expires_at")
             is_expired = False
@@ -292,16 +346,6 @@ def probe_overview(
             )
 
         # Latest claim_record details + independent review state from probe_acceptance.current
-        claim_rows = session.scalars(
-            select(ProbeEvent)
-            .where(
-                ProbeEvent.space_id == space_id,
-                ProbeEvent.task_id == task_id,
-                ProbeEvent.revision == rev,
-                ProbeEvent.kind == "claim_record",
-            )
-            .order_by(ProbeEvent.created_at.asc())
-        ).all()
         latest_claims: dict[str, dict[str, Any]] = {}
         for cr in claim_rows:
             cp = cr.payload if isinstance(cr.payload, dict) else {}
@@ -391,11 +435,10 @@ def probe_overview(
     tasks_out.sort(key=lambda t: str(t.get("updated_at") or ""), reverse=True)
 
     # 2. Unit-separated budgets: Unit A = probe_attempts (UTC day), Unit B = judge_submissions
-    active_attempts = session.scalars(probe_budget.attempts_on(space_id, period)).all()
     space_state_counts = Counter()
     state_counts = Counter()
     by_op_counts: dict[str, Counter[str]] = defaultdict(Counter)
-    for a in active_attempts:
+    for a in attempts:
         space_state_counts[a.state] += 1
         if not op_slug or a.op_slug == op_slug:
             state_counts[a.state] += 1

@@ -2,7 +2,7 @@ import { channelText } from '../judge-onboarding.js?v=1';
 
 /* H11/H12: Compute budget ledger (unit-separated) and Settings probe governance / migration panel */
 
-import { apiFetch, clear, el, showToast, state, tagEl } from './api.js?v=10';
+import { apiFetch, clear, el, showToast, state, tagEl } from './api.js?v=13';
 
 /**
  * Render server-computed budget ledger on Compute & Runs page without merging different units.
@@ -11,10 +11,10 @@ export function renderComputeBudgetLedger(container, overviewData, { errorMessag
   if (!container) return;
   clear(container);
 
-  if (errorMessage || !overviewData) {
+  if (errorMessage || !overviewData?.budget?.attempts || !overviewData.budget.judge_submissions) {
     const err = el('div', 'soft-box');
     err.appendChild(el('b', '', '探针预算账本加载失败'));
-    err.appendChild(el('span', 'lbl', errorMessage || '未获取服务端有效额度，未显示假零值。'));
+    err.appendChild(el('span', 'lbl', errorMessage || '暂时无法获取有效额度，请刷新重试。'));
     container.appendChild(err);
     return;
   }
@@ -63,10 +63,10 @@ export function renderComputeBudgetLedger(container, overviewData, { errorMessag
     el(
       'span',
       'lbl mono',
-      `额度由派发时核定 · 待对账提测单：${jdg.pending_reconciliation ?? 0} · 已登记通道：${(jdg.submitters || []).length}`,
+      `额度由派发时核定 · 待对账提测单：${jdg.pending_reconciliation ?? '—'} · 已登记通道：${jdg.submitters?.length ?? '—'}`,
     ),
   );
-  for (const s of (jdg.submitters || []).slice(0, 4)) {
+  for (const s of jdg.submitters || []) {
     u2.appendChild(
       el(
         'span',
@@ -104,7 +104,8 @@ export function renderGovernancePane(
   const modeCard = el('div', 'soft-box');
   const mh = el('div', 'row-between');
   mh.appendChild(el('b', '', '协议模式与灰度状态'));
-  const curMode = statusData.protocol_mode?.space_mode || 'legacy';
+  const curMode = statusData.protocol_mode?.space_mode || '—';
+  const isolated = statusData.protocol_mode?.preserves_h10_isolation;
   mh.appendChild(
     tagEl(
       curMode,
@@ -116,7 +117,7 @@ export function renderGovernancePane(
     el(
       'span',
       'lbl mono',
-      `H10 隔离保持 · V2 外部执行预算 ${statusData.protocol_mode?.external_budget ?? 0}`,
+      `H10 隔离保持：${isolated === undefined ? '—' : isolated ? '是' : '否'} · V2 外部执行预算：${statusData.protocol_mode?.external_budget ?? '—'}`,
     ),
   );
   const opModes = statusData.protocol_mode?.op_modes || {};
@@ -212,6 +213,9 @@ export function renderGovernancePane(
     opt.value = op.op_slug;
     opSel.appendChild(opt);
   }
+  opSel.addEventListener('change', () => {
+    modeSel.value = opModes[opSel.value] || curMode;
+  });
   fOp.appendChild(opSel);
 
   const fReason = el('label', 'field full-span');

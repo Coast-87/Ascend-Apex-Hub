@@ -2744,3 +2744,404 @@ def test_rank_binding_boundary(platform_hub):
     sample()
     bind("")
     assert not ranks()
+
+
+def test_dashboard_tracks_only_observed_scores_in_current_binding(platform_hub):
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    slug = "01-concatd"
+    path = "/api/v1/workflow/overview"
+
+    def history(actor):
+        body = client.get(path, headers=actor).json()
+        assert body["kpi"]["main_submitters"] == 0
+        by_slug = {op["op_slug"]: op for op in body["ops"]}
+        assert not by_slug["02-confusiontransposed"]["score_history"]
+        return [p["score"] for p in by_slug[slug]["score_history"]]
+
+    assert not history(headers)
+    with Session(engine) as db, db.begin():
+        from app.platform.models import ActivityEvent
+
+        for age, value in ((9, 1.0), (4, 0), (2, 76.25)):
+            db.add(
+                ActivityEvent(
+                    space_id=space,
+                    kind="board.synced",
+                    summary="Synthetic scores",
+                    payload_json={"op_scores": {slug: value}},
+                    created_at=datetime.now(UTC) - timedelta(days=age),
+                )
+            )
+
+    response = client.post(
+        f"/api/v1/workflow/ops/{slug}/sync-board",
+        headers=headers,
+        json={"board_data": {"ops": {slug: {"main_best_score": 78.65}}}},
+    )
+    assert response.is_success
+    assert history(headers) == [0, 76.25, 78.65]
+    assert not history(identities[1][2])
+    assert client.put(
+        "/api/v1/workflow/board-config",
+        headers=headers,
+        json={"board_team_name": "new-binding", "sync_now": False},
+    ).is_success
+    assert not history(headers)
+
+
+def test_settings_lease_duration_patch(platform_hub):
+    client, _, identities = platform_hub
+    _, _, headers, _ = identities[0]
+    slug = "01-concatd"
+
+    def patch(minutes):
+        return client.patch(
+            f"/api/v1/workflow/ops/{slug}/config",
+            headers=headers,
+            json={"bench_profile_patch": {"lease_minutes": minutes}},
+        )
+
+    client.get("/api/v1/workflow/overview", headers=headers).raise_for_status()
+    for valid in [30, 90, 180]:
+        assert patch(valid).is_success
+    for invalid in [29, 181, True, 42.5, "75", None]:
+        assert patch(invalid).status_code == 422
+    overview = client.get("/api/v1/workflow/overview", headers=headers).json()
+    op = next(item for item in overview["ops"] if item["op_slug"] == slug)
+    assert op["lease_minutes"] == 180
+
+
+@pytest.mark.parametrize(
+    ("before", "after"), [("alpha", "beta"), ("alpha", ""), (None, "")]
+)
+def test_overview_discards_previous_board_observations(platform_hub, before, after):
+    from app.platform.models import OpConfig
+
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    slug = "01-concatd"
+
+    def bind(name):
+        client.put(
+            "/api/v1/workflow/board-config",
+            headers=headers,
+            json={"board_team_name": name, "sync_now": False},
+        ).raise_for_status()
+
+    def sync(score):
+        client.post(
+            f"/api/v1/workflow/ops/{slug}/sync-board",
+            headers=headers,
+            json={
+                "board_data": {
+                    "team_rank": 8,
+                    "ops": {slug: {"online_rank": 3, "main_best_score": score}},
+                }
+            },
+        ).raise_for_status()
+
+    def overview():
+        body = client.get("/api/v1/workflow/overview", headers=headers).json()
+        return body, next(op for op in body["ops"] if op["op_slug"] == slug)
+
+    if before:
+        bind(before)
+    sync(74.5)
+    state_query = select(OpState).where(
+        OpState.space_id == space, OpState.op_slug == slug
+    )
+    with Session(engine) as db, db.begin():
+        cfg = db.scalars(
+            select(OpConfig).where(OpConfig.space_id == space, OpConfig.op_slug == slug)
+        ).one()
+        cfg.bench_profile_json = {
+            **cfg.bench_profile_json,
+            "team_total_score": 666.0,
+            "leaderboard_top": [{"team": "alpha", "rank": 8, "score": 666.0}],
+        }
+        st = db.scalars(state_query).one()
+        st.dossier_json = {
+            **st.dossier_json,
+            "score_tracking": {
+                **st.dossier_json["score_tracking"],
+                "needs_base_reanchor": True,
+            },
+        }
+
+    if before:
+        bind(before)
+    body, op = overview()
+    assert body["kpi"]["team_total_score"] == 666.0
+    assert op["peak_recorded_score"] == 74.5
+
+    bind(after)
+    body, op = overview()
+    assert body["kpi"]["team_total_score"] is None
+    assert body["kpi"]["leaderboard_top"] == []
+    assert body["kpi"]["rank_history"] == []
+    assert not any(e["kind"] == "board.synced" for e in body["recent_events"])
+    assert op["score_history"] == []
+    assert op["last_board_sync_at"] is None
+    assert op["online_rank"] is None
+    assert op["live_main_score"] == op["peak_recorded_score"] == 0.0
+
+    sync(39.0)
+    _, op = overview()
+    assert op["peak_recorded_score"] == 39.0
+    assert [sample["score"] for sample in op["score_history"]] == [39.0]
+    with Session(engine) as db:
+        st = db.scalars(state_query).one()
+        assert st.dossier_json["score_tracking"]["needs_base_reanchor"] is True
+
+
+def test_overview_records_score_drop_without_advancing_halt_signal(platform_hub):
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    slug = "01-concatd"
+    state_query = select(OpState).where(
+        OpState.space_id == space, OpState.op_slug == slug
+    )
+
+    def sync(score):
+        client.post(
+            f"/api/v1/workflow/ops/{slug}/sync-board",
+            headers=headers,
+            json={"board_data": {"ops": {slug: {"main_best_score": score}}}},
+        ).raise_for_status()
+
+    sync(80.0)
+    with Session(engine) as db:
+        first_signal = db.scalars(state_query).one().last_new_signal_at
+        assert first_signal is not None
+    sync(61.25)
+    sync(61.25)
+    with Session(engine) as db:
+        assert db.scalars(state_query).one().last_new_signal_at == first_signal
+        events = list(
+            db.scalars(
+                select(ActivityEvent)
+                .where(
+                    ActivityEvent.space_id == space,
+                    ActivityEvent.kind == "board.synced",
+                )
+                .order_by(ActivityEvent.created_at)
+            )
+        )
+        assert [e.payload_json["op_scores"][slug] for e in events] == [80.0, 61.25]
+        assert events[-1].payload_json["signal_changed"] is False
+
+    body = client.get("/api/v1/workflow/overview", headers=headers).json()
+    op = next(op for op in body["ops"] if op["op_slug"] == slug)
+    assert op["main_best_score"] == op["peak_recorded_score"] == 80.0
+    assert op["live_main_score"] == op["score_history"][-1]["score"] == 61.25
+
+
+def test_overview_excludes_stale_heartbeats_without_reaping_nodes(platform_hub):
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    now = datetime.now(UTC)
+    stale = now - timedelta(seconds=compute_svc.NODE_HEARTBEAT_TIMEOUT_SECONDS + 10)
+    with Session(engine) as db, db.begin():
+        for status, heartbeat in [
+            ("online", now),
+            ("busy", now),
+            ("offline", now),
+            ("online", stale),
+            ("busy", stale),
+        ]:
+            db.add(
+                NpuNode(
+                    space_id=space,
+                    name=f"{status}-{'stale' if heartbeat == stale else 'fresh'}",
+                    status=status,
+                    last_heartbeat=heartbeat,
+                )
+            )
+
+    kpi = client.get("/api/v1/workflow/overview", headers=headers).json()["kpi"]
+    assert (kpi["active_npus"], kpi["total_npus"]) == (2, 5)
+    with Session(engine) as db:
+        statuses = db.scalars(
+            select(NpuNode.status).where(
+                NpuNode.space_id == space, NpuNode.last_heartbeat == stale
+            )
+        )
+        assert set(statuses) == {"online", "busy"}
+
+
+def test_compute_queue_visibility_and_cancellation_scope(platform_hub):
+    client, engine, identities = platform_hub
+    space, team, captain, _ = identities[0]
+    with Session(engine) as db, db.begin():
+        peer_id, token = issue_token(
+            db, space, team, ["knowledge:read", "proposals:write"], label="peer"
+        )
+        enroll(space, peer_id)
+        job = EvalJob(space_id=space, payload_json={"op_slug": "01-concatd"})
+        db.add(job)
+        db.flush()
+        job_id = str(job.id)
+    peer = {"Authorization": f"Bearer {token}"}
+    url = "/api/v1/compute/nodes"
+    assert client.get(url, headers=identities[1][2]).json()["queue_depth"] == 0
+    for headers, allowed in [(captain, True), (peer, False)]:
+        result = client.get(url, headers=headers).json()
+        assert result["queue_depth"] == 1
+        assert result["queued_jobs"][0]["job_id"] == job_id
+        assert result["queued_jobs"][0]["can_cancel"] is allowed
+    cancel = f"/api/v1/compute/jobs/{job_id}/cancel"
+    assert client.post(cancel, headers=peer).status_code == 403
+    assert client.post(cancel, headers=captain).json()["canceled"]
+    assert client.get(url, headers=captain).json()["queue_depth"] == 0
+
+
+def test_task_board_filters_before_limit(platform_hub):
+    from app.platform import command_center
+
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    with Session(engine) as db, db.begin():
+        for status, priority in [("verified", 100), ("blocked", 30), ("proposed", 20)]:
+            command_center.create_task(
+                db,
+                space,
+                op_slug="01-concatd",
+                focus_op_slug="01-concatd",
+                task_kind="RUN_EXPERIMENT",
+                title="test task",
+                priority=priority,
+                status=status,
+            )
+    url = "/api/v1/command-center/tasks"
+    assert client.get(url, headers=headers).json()["items"][0]["status"] == "verified"
+    board = client.get(f"{url}?board_only=true&limit=2", headers=headers).json()
+    assert board["board_count"] == 2
+    other = client.get(f"{url}?board_only=true&op_slug=02-other", headers=headers)
+    assert other.json() == {"items": [], "board_count": 2}
+    assert [t["status"] for t in board["items"]] == ["blocked", "proposed"]
+    assert not client.get(f"{url}?board_only=true", headers=identities[1][2]).json()[
+        "items"
+    ]
+
+
+def test_single_op_sync_refreshes_team_standings_without_touching_other_ops(
+    platform_hub, monkeypatch
+):
+    from app.platform import workflow
+    from app.platform.models import OpConfig
+    from app.platform.ranking import BoardSyncResult
+
+    client, engine, identities = platform_hub
+    space, _, headers, _ = identities[0]
+    first, second = "01-concatd", "02-confusiontransposed"
+    total = {"rank": 19, "score": 512.5}
+    rankings = {first: {"rank": 17}, second: {"rank": 21}}
+
+    class Board:
+        def __init__(self, team_name):
+            self.team_name = "synthetic"
+
+        def list_boards(self):
+            return BoardSyncResult(ok=True, tool="list_boards", data={})
+
+        def get_team(self):
+            return BoardSyncResult(
+                ok=True,
+                tool="get_team",
+                data={"total": {**total, "problems": rankings}},
+            )
+
+        def analyze_cutoff(self, **kwargs):
+            return BoardSyncResult(
+                ok=True,
+                tool="analyze_cutoff",
+                data={"cutoffs": [{"rank": 10, "score": 540.0}]},
+            )
+
+    monkeypatch.setattr(workflow, "BoardMcpClient", Board)
+    client.post("/api/v1/workflow/sync-board", headers=headers).raise_for_status()
+    url = "/api/v1/workflow/overview"
+    previous = client.get(url, headers=headers).json()
+    assert previous["kpi"]["team_rank"] == 19
+    old_first = next(op for op in previous["ops"] if op["op_slug"] == first)
+
+    total.update(rank=12, score=536.0)
+    rankings[first]["rank"] = 8
+    rankings[second]["rank"] = 9
+    updated = client.post(
+        f"/api/v1/workflow/ops/{second}/sync-board", headers=headers
+    ).json()
+    assert [row["op_slug"] for row in updated["synced_ops"]] == [second]
+    current = client.get(url, headers=headers).json()
+    kpi = current["kpi"]
+    assert kpi["team_rank"] == kpi["rank_history"][-1]["rank"] == 12
+    assert kpi["team_total_score"] == 536.0
+    assert kpi["gap_to_top10"] == 4.0
+    by_slug = {op["op_slug"]: op for op in current["ops"]}
+    assert by_slug[first]["last_board_sync_at"] == old_first["last_board_sync_at"]
+    assert by_slug[first]["online_rank"] == 17
+    assert by_slug[second]["online_rank"] == 9
+    with Session(engine) as db:
+        for cfg in db.scalars(select(OpConfig).where(OpConfig.space_id == space)):
+            profile = cfg.bench_profile_json
+            assert profile["team_rank"] == 12
+            assert profile["team_total_score"] == 536.0
+            assert profile["team_gap_to_top10"] == 4.0
+
+
+def test_board_sync_counts_only_observed_operators(platform_hub):
+    client, _, identities = platform_hub
+    _, _, headers, _ = identities[0]
+    slug = "01-concatd"
+
+    def sync(data):
+        response = client.post(
+            "/api/v1/workflow/sync-board", headers=headers, json={"board_data": data}
+        )
+        response.raise_for_status()
+        return response.json()
+
+    result = sync(
+        {
+            "total": {"rank": 10, "score": 532.1},
+            "ops": {
+                slug: {"main_best_score": 0},
+                "02-confusiontransposed": {"online_rank": None},
+                "03-ctclossv2": {"scores": []},
+            },
+        }
+    )
+    assert [row["op_slug"] for row in result["synced_ops"]] == [slug]
+    assert sync({})["synced_ops"] == []
+    assert sync({"team_rank": 8})["synced_ops"] == []
+    current = client.get("/api/v1/workflow/overview", headers=headers).json()
+    assert current["kpi"]["team_rank"] == 8
+    assert current["kpi"]["team_total_score"] == 532.1
+    stamps = {
+        op["op_slug"]: op["last_board_sync_at"]
+        for op in current["ops"]
+        if op["last_board_sync_at"]
+    }
+    assert stamps == {slug: result["synced_at"]}
+
+
+def test_overview_does_not_repeat_empty_initial_board_pull(platform_hub, monkeypatch):
+    from app.platform import workflow
+
+    client, _, identities = platform_hub
+    _, _, headers, _ = identities[0]
+    original_sync = workflow.sync_board_for_space
+    pulls = []
+
+    def empty_pull(session, space_id, **kwargs):
+        pulls.append(space_id)
+        return original_sync(session, space_id, board_data={}, **kwargs)
+
+    monkeypatch.setattr(workflow, "sync_board_for_space", empty_pull)
+    monkeypatch.setenv("APEX_AUTO_INITIAL_BOARD_SYNC", "1")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    for _ in range(2):
+        current = client.get("/api/v1/workflow/overview", headers=headers).json()
+        assert not any(op["last_board_sync_at"] for op in current["ops"])
+    assert len(pulls) == 1
