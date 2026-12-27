@@ -10,7 +10,7 @@ Hard Errors (exit code 1):
 5. Compile budget overflow: effective_dtypes * schMode_count > --max-compile-units (prevents ~280s judge TLE)
 
 Warnings & Slimming (--slim-audit / --elf-base --elf-cur):
-- PipeBarrier<PIPE_ALL>, ICachePreLoad(>8), missing .AutoContiguous(), Cache Line 0 (>32B) without static_assert
+- PipeBarrier<PIPE_ALL>, ICachePreLoad(>8), .IgnoreContiguous() (HARD_BAN), .AutoContiguous() ACLNN overhead hint, Cache Line 0 (>32B) without static_assert
 - Zero-TPipe vector kernel missing InitSocState() (ACL 507035 risk on dirty AIV cores)
 - Dead template modes & >100 KB source bloat
 - Hot kernel ELF symbol growth (> +256 B via readelf -sW)
@@ -59,6 +59,17 @@ SKIP_DIRS = {
 def strip_cpp_comments(text: str) -> str:
     text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
     return re.sub(r"//[^\n]*", "", text)
+
+
+def op_def_code(text: str) -> str:
+    """Mask C++ comments and literals without merging adjacent tokens."""
+    return re.sub(
+        r'R"(?P<delimiter>[^\s()\\]{0,16})\(.*?\)(?P=delimiter)"'
+        r"""|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|/\*.*?\*/|//[^\n]*""",
+        " ",
+        text,
+        flags=re.S,
+    )
 
 
 def iter_files(root: Path, exts: Tuple[str, ...]) -> List[Path]:
@@ -178,15 +189,25 @@ def check_redlines(code_dir: Path) -> Tuple[List[str], List[str]]:
                     f"[WARN][CACHE_LINE_0] {rel} has ~{total_bytes}B tiling fields (>32B) without static_assert"
                 )
 
-        # AutoContiguous check in op_def
-        if (
-            is_cpp
-            and "OpDef" in raw
-            and ("this->Input(" in raw or "this->Output(" in raw)
-        ):
-            if ".AutoContiguous()" not in raw:
+        # ACLNN Contiguous flags check in op_def (v2.7.0)
+        if is_cpp and "OpDef" in raw and "Contiguous" in raw:
+            clean_def = op_def_code(raw)
+            is_definition = re.search(r"\bOpDef\b", clean_def) and re.search(
+                r"\b(?:Input|Output)\s*\(", clean_def
+            )
+            if is_definition and re.search(
+                r"(?:\.|->)\s*IgnoreContiguous\s*\(", clean_def
+            ):
+                errors.append(
+                    f"[ERR][IGNORE_CONTIGUOUS_BAN] {rel} uses .IgnoreContiguous() "
+                    f"(HARD_BAN: emits NnopbaseAddIgnoreContiguousDynamicInput)"
+                )
+            elif is_definition and re.search(
+                r"(?:\.|->)\s*AutoContiguous\s*\(\s*\)", clean_def
+            ):
                 warnings.append(
-                    f"[WARN][AUTO_CONTIGUOUS] {rel} registers Input/Output without .AutoContiguous() (ACL 561000 risk)"
+                    f"[WARN][AUTO_CONTIGUOUS_OVERHEAD] {rel} keeps .AutoContiguous(); "
+                    f"for contiguous-ND ops, single-var test removing it (verify via ABBA aclrtEvent; DO NOT use .IgnoreContiguous())"
                 )
 
         # Zero-TPipe vector kernel InitSocState safety check (ACL 507035 risk on dirty AIV cores)

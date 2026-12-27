@@ -34,7 +34,7 @@ from app.publisher.models import ReleaseHead
 CORE_SKILL_VERSION = "1.1.0"
 MIN_SUPPORTED_CORE_VER = "1.0.0"
 CONTEST_KIT_NAME = "ascendc-op-contest-kit"
-CONTEST_KIT_VERSION = "2.6.0"
+CONTEST_KIT_VERSION = "2.7.0"
 MAX_OVERLAY_RULES = 25
 MAX_OVERLAY_LINES = 120
 CANARY_TARGET_RUNS = 3
@@ -349,8 +349,8 @@ def build_probe_bundle() -> tuple[bytes, dict[str, Any]]:
         "handoff_protocol": "1",
         "min_python": "3.10",
         "companion_min_versions": {
-            "ascend-apex-thin": "1.1.0",
-            CONTEST_KIT_NAME: "2.6.0",
+            "ascend-apex-thin": CORE_SKILL_VERSION,
+            CONTEST_KIT_NAME: CONTEST_KIT_VERSION,
         },
     }
     signature, key_id = sign_content(

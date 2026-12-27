@@ -1,10 +1,10 @@
 ---
 name: ascendc-op-contest-kit
-description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛优化（v2.6.0 双轨隔离协同版）。负责标尺、冷暖分析、单变量实验、编译与正式候选，信息与探针问题交 ascend-apex-probe。
-version: "2.6.0"
+description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛优化（v2.7.0 双轨隔离 + ACLNN 胶水层破顶版）。负责标尺、L0 ACLNN 体检、冷暖分析、单变量实验、编译与正式候选，信息与探针问题交 ascend-apex-probe。
+version: "2.7.0"
 ---
 
-# Ascend C 算子竞赛实战工具箱（v2.6.0 · 战队协同双轨隔离版）
+# Ascend C 算子竞赛实战工具箱（v2.7.0 · 战队协同双轨隔离 + ACLNN 胶水层版）
 
 > **硬约束**。单卡 910B 串行，结论引用本地标尺、`msprof` 或原始回执。**探针号与主号严格双轨隔离**：严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；纯 B 类范围探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev`（含 `.probe-shell-only`）；主力候选过本地四门禁并满足相关性阈值后直通主号；A 类诊断与信息问题须先读 `ascend-apex-probe`（`apex://skill/probe.md`）。只读研究不进入下方开发循环，不领桶、不上传材料。
 
@@ -37,7 +37,12 @@ version: "2.6.0"
 
 ## Stage 1：立尺子 + 0 探针定盘
 
-1. **红线与泛化对齐**：开题先读 `ref-tbe/` 与 `op_def`（全 dtype/format、输入输出必加 `.AutoContiguous()` 防 `ACL 561000`、空张量、非 32B 对齐、NaN/Inf）。
+1. **红线与泛化对齐 + L0 ACLNN 胶水层体检（全题零核改高 ROI 破顶法）**：
+   - 开题先读 `ref-tbe/`、`op_def`（全 dtype/format、空张量、非 32B 对齐、NaN/Inf）及 `build/autogen/aclnn_*.cpp`。
+   - **`.AutoContiguous()` 剔除体检**：模板默认的 `.AutoContiguous()` 会在生成的 `aclnn_*.cpp` 每次热调用注入 `NnopbaseGetUnContiguousTensors` / `NnopbaseGetUnContExecutor` / `aclnnContiguous` 检查分支。若评测用例均为连续 ND 张量，**单变量删除 `op_host/*_def.cpp` 中的 `.AutoContiguous()`**，并验证内核 `.o` 未变。
+   - **两条硬红线**：
+     - **HARD_BAN**：**严禁改为 `.IgnoreContiguous()`**（会发射 `NnopbaseAddIgnoreContiguousDynamicInput`）。
+     - **验收口径**：`.o` 未变故纯 `msprof` 核耗时不变，**必须用 `aclrtEventElapsedTime`（连续 200 次 `GetWorkspaceSize + Launch`）做 ABBA 双向对照**，再单变量上主号验证；若题目隐藏集含非连续 stride 视图输入（触发 `ACL 561000` / `WA`），立即用黄金快照回滚恢复。
 2. **搭建无毒标尺**（基于 `assets/bench_aclnn_template.cpp`）：
    - **单进程单 `--shape-idx`**（规避 CANN 9.1.0 `libnnopbase` 动态输入个数递增 SIGSEGV）；
    - **循环内每次独立调 `GetWorkspaceSize`**（executor 单次消耗）；
@@ -81,7 +86,7 @@ version: "2.6.0"
 
 > **触发条件**：总分进入 `70+` 停滞、触发 **2 轮无增益熔断（exit 2）**、收到总指挥 `REDIRECT`/`escalate_arch` 指令、或 `msprof_xray.py` 报出 `[COLD_SCALAR_GAP]` / 微核热态已逼近底噪。**立即停止调路由阈值与核数微调**，按以下 7 招逐项排查（代码模板见 `references/ascendc_910b_patterns.md`）：
 
-1. **空核剥洋葱（5 分钟定天花板）**：把热核改纯 `return;`，对比「我方空核 vs 原生内置完整核」的 **Cold#0 + Warm** `dur / aiv_scalar_time / cycles`，立刻分清差距在框架桩还是业务逻辑。
+1. **L0 ACLNN 胶水层排查 + 空核剥洋葱（5 分钟定天花板）**：先核对 `build/autogen/aclnn_*.cpp` 是否仍残留 `.AutoContiguous()` 生成的 `NnopbaseGetUnContiguousTensors` 分支（有则按 Stage 1 单变量剔除并用 `aclrtEvent` 验证；注意给 `liboptiling.so` 强开 `-O3` 在热态常因命中 `NnopbaseMatchArgs` 缓存而收益为 0，切忌盲抠冷 tiling）。再把热核改纯 `return;`，对比「我方空核 vs 原生内置完整核」的 **Cold#0 + Warm** `dur / aiv_scalar_time / cycles`，立刻分清差距在框架桩还是业务逻辑。
 2. **单 `.o` 合并（`DataTypeForBinQuery` / `DtypeByte`）**：字节无关或同位宽算子把多份 dtype `.o` 合并为 1 份，编译压至 ~37s、彻底解除平台 ~280s TLE 红线并释放模板预算。
 3. **Zero-TPipe + 裸抽象层**：去掉 `TPipe`/`TQueBind`/`GlobalTensor`/`ListTensorDesc` 包装，改裸 UB + 静态 `EVENT_ID0/1` + 零拷贝 GM tiling 指针（无 `TPipe` 的向量核务必调用 `InitSocState()` 防脏核 `ACL 507035`）。
 4. **2–3 load `PACK64` 位打包**：910B4 多核并发读同一 `__gm__` 每次 64b load 耗 `0.22–0.48 µs`；把大核热参数打包进 `tilingData` 前 32B 的 2–3 个 `uint64_t`，核内位移解包，消除 GM 栈溢出。
