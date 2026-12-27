@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from test_platform_refactor import platform_hub as platform_hub
 
 from app import mcp_oauth
+from app.api import mcp_oauth as routes
 from app.auth import hash_password, token_digest
 from app.main import app
 from app.models import AgentCredential, McpOAuthGrant, McpOAuthToken, UserMembership
@@ -36,9 +37,15 @@ PROOF = (
 )
 
 
-def test_anonymous_registration_limit(monkeypatch):
-    from app.api import mcp_oauth as routes
+@pytest.fixture(autouse=True)
+def isolated_oauth_limits():
+    # All TestClient instances share the same peer and process.
+    routes._recent_posts.cache_clear()
+    yield
+    routes._recent_posts.cache_clear()
 
+
+def test_anonymous_registration_limit(monkeypatch):
     monkeypatch.setenv("APEX_MCP_OAUTH_ISSUER", ORIGIN)
     monkeypatch.setitem(routes._POST_LIMITS, "/oauth/register", 1)
     now = 1.0
