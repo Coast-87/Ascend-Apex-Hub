@@ -1,56 +1,27 @@
 ---
 name: ascend-apex-thin
-description: Ultra-thin remote-governed Ascend C 910B operator optimization workflow over Ascend Apex Hub MCP.
-version: "1.1.0"
+description: Ascend Apex Hub v3.1 远程 MCP 协作。查询单题事实、领写锁、交接、同步已授权回执和提交知识候选。
+version: "3.1.0"
 ---
 
-# Ascend Apex Thin Skill
+# 战队协作
 
-Ascend Apex Hub is the single source of truth for workflow state, commander directives, probe facts, and blacklists. Never maintain parallel state or bypass remote governance.
+本地使用 `ascendc-op-contest-kit` 开发与校准，信息问题先读 `apex://skill/probe.md` 或本地 `ascend-apex-probe`。严守单变量 A/B、精度、ELF、mssanitizer、msprof 与主号 latest 防护。Hub 的锁、配额、公告和预约都不能替代用户的提测批准。
 
-For questions about attributes, distributions, contributions, feasibility, sensitivity or noise, read `apex://skill/probe.md` or the installed `ascend-apex-probe` before entering the development loop. Use existing evidence first. Read-only work does not claim a lease, upload code or submit. If the guide is unavailable, report gaps and stop. No overlay or prior order grants new permissions.
+## 开工和交接
 
-## 1. Remote MCP Loop (15 Tools)
+先用 `wf_get_op_overview()` 核对战队默认批次和 `batch.read_only`。切换后默认进入第二批 `b2`，初始公开 10 个点，共 50 个点。第一批 `b1` 归档后仅供查询和复盘。查历史时显式传 `batch_id="b1"`，禁止在只读批次领锁、预约、提测或写回。
 
-1. **Inspect**: `wf_get_op_overview(op_slug?)` — read ROI rank, `base_rev`, `working_rev`, `local_frontier`, `bench_mode`, buckets, active leases.
-2. **Claim**: `wf_claim_task(op_slug?, prefer_bucket?, client_skill_version="1.1.0", client_contest_kit_version?, client_contest_kit_sha256?)` — acquire lease, `skill_overlay`, `kb_audit` (source-inspected single-variable queue), `tried_strategies`, `commander_block` (with Top-3 `active_orders`), and `contest_kit` sync status. Pass local version/sha256 from `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json` (or `"none"` if missing).
-3. **Handshake & Auto Skill Sync**:
-   - If `upgrade_action == "SKILL_UPGRADE_REQUIRED"`, stop editing, run `apex-edge sync-skill`, reload thin `SKILL.md`, and re-claim.
-   - If `~/.gemini/config/skills/ascendc-op-contest-kit/SKILL.md` is missing (`INSTALL_REQUIRED`) or `contest_kit.action == "UPGRADE_REQUIRED"` (Hub sha256/version changed), immediately run `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed` (auto-installs on first run, auto-updates only on release change, skips if up-to-date) and reload `ascendc-op-contest-kit/SKILL.md`.
-4. **KB, Orders & Probes**: Query `wf_query_kb` and `wf_query_probes` before coding. Acknowledge active orders with `wf_ack_order(order_id)`. Route evidence questions to `ascend-apex-probe`. Reservation and completion have no bearing on acceptance.
-5. **Heartbeat & Local Frontier Sync**: Call `wf_heartbeat(task_id, progress_note, frontier?)` before long compiles/profiling to renew lease and mirror structured `frontier` (`opt_tag`, `active_direction`, `local_metrics`, `momentum`, `recent_wins`, `recent_dead_ends`, `need_help`). On every verified local milestone (new local best or major kernel change), call `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, active_direction, local_metrics, recent_wins)` only with material-sharing permission so Hub records a non-golden `working_rev` checkpoint and AI Commander follows your live code.
-6. **Submit & Poll**: For authorized formal candidates only, apply one minimal single-variable diff on `base_rev`, call `wf_submit_candidate(task_id, base_rev, diff_patch, hypothesis, strategy_tag?, order_id?, mechanism_tags?)`, then `wf_poll_run(run_id)` until `terminal == true`.
-7. **Distill / Calibrate / Release**: After a promoted win or verified regression, call `wf_propose_kb(...)` linked to `run_id`/`probe_id` so KB Curator structures it. On `CALIBRATE_BENCH`, follow Section 5 and call `wf_report_calibration(...)`. On block, saturation, or `FORCE_HANDOFF`, call `wf_release_task(task_id, reason)`.
+下文所有远程工具显式传 `batch_id`，写入同时传该批次的 `revision`，过期时重新核对。以 `batch.evaluation_round_id` 和 `batch.problem_versions[op_slug]`（省略时为 1）确认阶段与题版。本机 CLI 对应 `--batch`、`--round`、`--problem-version`。每批每题版分开目录与缓存。离线 `pin-round` 默认第二批初版，第二批只用签名通用快照。通用知识按原条件与证据等级复用，跨批次查询的题目经验仅供参考。不同阶段不能直接比成绩。出现 `needs_recalibration` 时，按原审批流程复测或恢复黄金源码，取得本阶段带分 AC 后再显式校准。
 
-## 2. Dynamic Governance & Commander Compliance
+1. 用 `wf_get_op_overview(op_slug)` 核对 latest、golden、previous_golden、在途单和备注。用 `wf_query_kb(op_slug, q)` 及 `wf_query_probes(op_slug)` 查证。只读分析、PMU、探针不领主线锁。
+2. 写主线才用 `wf_claim_task(op_slug, expected_parent_rev, golden_sha256)`。原样传入总览中的父版与摘要，首次为 0 和 null。每次长测前调用 `wf_heartbeat(op_slug, lock_id)`。锁过期或版本有变化就暂停，重新核对基线。
+3. 本地按四组 PMU 核查流水利用率、内存、UB 和标量停顿，检查对齐、同步和双缓冲。每次只验证一个假设。标尺失配时先复核冷暖、shape 和 L2，对照 vis_times、est_hid，校准到相关性至少 0.75。
+4. 经批准后由本机 apex_submit.py 统一提测。默认 dry-run，实提另需 --confirm-submit --note。禁止将主线候选或黄金版发给探针号。平台编号和结果由 CLI 自动记账，掉线先用 --resume 核对。仅在原调用身份补录已获授权的回执时使用 `wf_sync_submission(action="report", body=...)`。验收无退化后，用 `action="promote"` 和当前 op_slug、lock_id、expected_parent_rev、golden_sha256 显式推进黄金版。失败或退化时核对恢复预留并按审批通过 CLI 恢复黄金版。
+5. 结束时用 `wf_release_task(op_slug, lock_id, handoff)` 交接当前版本、下一步和风险，不超过 10 行。
 
-- **`commander_block` & `skill_overlay` Are Law**: Always obey `hard_constraints`, `dead_ends`, `AVOID`/`HARD_BAN` rules, and `human_captain` directives. AI `REDIRECT` directives tagged `advisory: true` when local frontier is ahead are parallel strategist suggestions—evaluate against local evidence rather than blindly reverting a winning direction.
-- **`FORCE_HANDOFF` Discipline**: When `commander_block.force_handoff == true`, stop new code edits immediately, write a <=10-line summary handoff in `wf_release_task`, and end session to clear context bloat.
-- **Rebase & Zero-Cookie Boundary**: Always diff on `base_rev`; never push to main Judge outside Hub jobs (cookies stay local to `apex-edge`).
+## 记录证据
 
-## 3. Upstream Summary Rule (Summarize Before Submitting)
-
-Compress all raw build logs, sanitizer traces, and `msprof` dumps locally **before** calling MCP so upstream commander context stays lean and high-signal (<=120 tokens per field):
-- `hypothesis`: `[PMU bottleneck/evidence] + [single-variable change] + [expected delta]`
-- `progress_note` / `reason`: `[verified facts] | [blocker/root cause] | [next step]`
-- `conclusion` / `facts` (probes): `[metric & noise tag] + [reusable factual takeaway]`
-- **Forbidden**: Pasting raw compiler stderr, full profiler tables, or multi-line JSON dumps into MCP report fields.
-
-## 4. 910B 4-Group PMU & Single-Variable Rule
-
-1. **`PipeUtilization`**: Compare `aic_vec / mte2 / mte3 / scalar / mac` ratios to isolate the dominant pipe.
-2. **`Memory` & `MemoryUB`**: Audit HBM/L2 hit rate, 32B/256B alignment, UB bank conflicts, and double-buffer overlap.
-3. **`Scalar/Instruction`**: Cut scalar stalls, `SetFlag`/`WaitFlag` sync bubbles, and branch divergence.
-4. **Single-Variable**: Exactly one hypothesis per `wf_submit_candidate`; keep host tiling, kernel reader, UB budget, accuracy, and `mssanitizer -t memcheck` intact.
-
-## 5. `CALIBRATE_BENCH` & `next_action` Matrix
-
-When `bench_mode == "CALIBRATE_BENCH"` or `next_action == "calibrate_bench"`, freeze kernel edits, fix `rmit_bench` shape/warmup/cold-L2 alignment against `vis_times`/`est_hid` until `verified_rho >= 0.75`, then call `wf_report_calibration(...)`.
-
-| Signal / `next_action` | Required Action |
-| :--- | :--- |
-| `SKILL_UPGRADE_REQUIRED` | Run `apex-edge sync-skill`, reload `SKILL.md`, re-claim. |
-| `continue` / `escalate_arch` | Iterate new single-variable `strategy_tag` (or deeper L1→L4 arch change). |
-| `needs_rebase` | Fetch latest `base_rev`, rebase diff, resubmit. |
-| `calibrate_bench` | Freeze optimization, repair local bench, report calibration. |
-| `switch_bucket` / `halt` | Release with concise summary (`wf_release_task`) or await captain unlock. |
+- 先查历史。确有缺口时，`wf_reserve_probe(op_slug, hypothesis)` 预约独立壳，重复时查询已有记录。通过 check 参数预检不会直接提测。用 `wf_submit_fact(kind="probe", body=...)` 回填 reservation_id、delta_est_hid、delta_wall、vis_times、buckets 和 conclusion。公开点模式改填 reservation_id、points 和 conclusion。每项包含已公开的 point_id、time_i、best_time_i，已知时可补 shape 和 dtype。只记录实测点，vis_sum 只对这次回填的点求和。
+- 四问蒸馏后用 `wf_submit_fact(kind="knowledge", body=...)` 提交 category、title、conditions、counterexample、evidence、content，按题补 op_slug，默认仅本批次本题版生效。通用知识不填 op_slug。category 取 operator、hardware 或 pitfall。回执为候选，队长审批后才发布。
+- 摘要保留实测与反例，避免原始日志。勿将 Cookie、令牌、主力源码或可还原补丁写入知识、探针、备注与交接卡。

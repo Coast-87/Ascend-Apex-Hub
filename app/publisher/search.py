@@ -1,16 +1,13 @@
-import hashlib
 import json
 import math
-import os
 import re
-import threading
-from collections import Counter, OrderedDict
+from collections import Counter
 from collections.abc import Iterable
-from uuid import UUID
 
-import httpx
 from sqlalchemy.orm import Session
 
+from app.auth import Principal
+from app.publisher.applicability import release_visible
 from app.publisher.schemas import (
     ReleaseEntry,
     ScopeMatch,
@@ -80,10 +77,6 @@ SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
 
 _BM25_K1 = 1.5
 _BM25_B = 0.75
-_EMBED_CACHE_MAX = 256
-_EMBED_CACHE: OrderedDict[str, list[float]] = OrderedDict()
-_EMBED_CACHE_LOCK = threading.Lock()
-
 _SYNONYM_LOOKUP: dict[str, frozenset[str]] = {}
 for _group in SYNONYM_GROUPS:
     for _term in _group:
@@ -267,111 +260,6 @@ def _bm25_tf(tf: float, doc_len: float, avg_dl: float) -> float:
     return (tf * (_BM25_K1 + 1.0)) / (tf + _BM25_K1 * norm)
 
 
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    if not a or len(a) != len(b):
-        return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=False))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(y * y for y in b))
-    if na <= 0.0 or nb <= 0.0:
-        return 0.0
-    return dot / (na * nb)
-
-
-def _optional_embedding_rerank(
-    query: str, docs: list[tuple[UUID, str]]
-) -> dict[UUID, float]:
-    """Optional OpenAI-compatible embedding cosine boost (silent no-op when unconfigured)."""
-    raw_url = os.getenv("APEX_EMBEDDING_URL", "").strip()
-    if not raw_url or not query.strip() or not docs:
-        return {}
-    try:
-        from app.platform.commander import validate_provider_base_url
-
-        safe_base = validate_provider_base_url(raw_url, resolve_dns=True)
-    except Exception:
-        return {}
-    endpoint = (
-        safe_base
-        if safe_base.rstrip("/").endswith("/embeddings")
-        else f"{safe_base.rstrip('/')}/embeddings"
-    )
-    model = os.getenv("APEX_EMBEDDING_MODEL", "text-embedding-3-small").strip()
-    api_key = os.getenv("APEX_EMBEDDING_API_KEY", "").strip()
-
-    texts_needed: list[tuple[str, str]] = []
-    q_text = query.strip()[:512]
-    q_hash = hashlib.sha256(f"{endpoint}|{model}|{q_text}".encode()).hexdigest()
-
-    doc_hashes: list[tuple[UUID, str, str]] = []
-    for eid, text_val in docs[:24]:
-        d_text = text_val.strip()[:512]
-        d_hash = hashlib.sha256(f"{endpoint}|{model}|{d_text}".encode()).hexdigest()
-        doc_hashes.append((eid, d_hash, d_text))
-
-    with _EMBED_CACHE_LOCK:
-        if q_hash not in _EMBED_CACHE:
-            texts_needed.append((q_hash, q_text))
-        for _, d_hash, d_text in doc_hashes:
-            if d_hash not in _EMBED_CACHE and all(h != d_hash for h, _ in texts_needed):
-                texts_needed.append((d_hash, d_text))
-
-    if texts_needed:
-        headers = {"Content-Type": "application/json"}
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
-        try:
-            resp = httpx.post(
-                endpoint,
-                headers=headers,
-                json={"model": model, "input": [t for _, t in texts_needed]},
-                timeout=2.0,
-                trust_env=False,
-                follow_redirects=False,
-            )
-            if resp.status_code != 200:
-                return {}
-            data = resp.json().get("data") or []
-            if len(data) != len(texts_needed):
-                return {}
-            parsed_vecs: list[tuple[str, list[float]]] = []
-            for (h, _), vec_obj in zip(texts_needed, data, strict=False):
-                emb = vec_obj.get("embedding") if isinstance(vec_obj, dict) else None
-                if not isinstance(emb, list) or not emb:
-                    return {}
-                clean_vec: list[float] = []
-                for x in emb:
-                    if not isinstance(x, (int, float)) or isinstance(x, bool):
-                        return {}
-                    fx = float(x)
-                    if not math.isfinite(fx):
-                        return {}
-                    clean_vec.append(fx)
-                parsed_vecs.append((h, clean_vec))
-            with _EMBED_CACHE_LOCK:
-                for h, clean_vec in parsed_vecs:
-                    _EMBED_CACHE[h] = clean_vec
-                    _EMBED_CACHE.move_to_end(h)
-                    while len(_EMBED_CACHE) > _EMBED_CACHE_MAX:
-                        _EMBED_CACHE.popitem(last=False)
-        except Exception:
-            return {}
-
-    with _EMBED_CACHE_LOCK:
-        q_vec = _EMBED_CACHE.get(q_hash)
-        if not q_vec:
-            return {}
-        doc_vecs = [(eid, _EMBED_CACHE.get(d_hash)) for eid, d_hash, _ in doc_hashes]
-
-    boosts: dict[UUID, float] = {}
-    for eid, d_vec in doc_vecs:
-        if d_vec:
-            sim = _cosine_similarity(q_vec, d_vec)
-            if math.isfinite(sim) and sim > 0.0:
-                boosts[eid] = sim * 4.0
-    return boosts
-
-
 def _hybrid_score(
     entry: ReleaseEntry,
     exact: set[str],
@@ -489,29 +377,18 @@ def rank_entries(
         full_match, score = scored
         scored_hits.append((entry, match, full_match, score, searchable))
 
-    boosts: dict[UUID, float] = {}
-
     def priority(item):
         entry, match, full_match, score, _ = item
         return (
             match != "MATCH",
             not full_match,
             ENFORCEMENT_PRIORITY[entry.enforcement],
-            -round(score + boosts.get(entry.entry_id, 0.0), 4),
+            -round(score, 4),
             GRADE_PRIORITY[entry.grade],
             entry.entry_id,
         )
 
     ranked = sorted(scored_hits, key=priority)
-    if query_groups and ranked:
-        boosts = _optional_embedding_rerank(
-            request.query,
-            [(entry.entry_id, text) for entry, _, _, _, text in ranked[:24]],
-        )
-        if boosts:
-            # Start from input order again, preserving stable ties.
-            ranked = sorted(scored_hits, key=priority)
-
     page = []
     remaining = MAX_SEARCH_PAGE_BYTES
     for entry, match, *_ in ranked[request.cursor : request.cursor + request.limit]:
@@ -531,7 +408,12 @@ def rank_entries(
 
 
 def search_entries(
-    session: Session, space_id: UUID, request: SearchRequest
+    session: Session, principal: Principal, request: SearchRequest
 ) -> SearchResult:
-    entries = load_snapshot(session, space_id, release_seq=request.release)
-    return rank_entries(entries, request)
+    entries = load_snapshot(session, principal.space_id, release_seq=request.release)
+    visible = (
+        entry
+        for entry in entries
+        if release_visible(entry, principal, operator=request.context.operator)
+    )
+    return rank_entries(visible, request)

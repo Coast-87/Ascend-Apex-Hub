@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from clients.skill_bridge import settlement
-from clients.skill_bridge.cli import flush_outbox
+from clients.skill_bridge.cli import flush_outbox, main
 from clients.skill_bridge.hub import HubClient, normalize_origin
 from clients.skill_bridge.outbox import LocalConflict, Outbox
 from clients.skill_bridge.protocol import canonical_json, release_file_path
@@ -255,6 +255,7 @@ class SkillBridgeTests(unittest.TestCase):
         epoch=0,
         path="knowledge-base/evolved/INDEX.json",
         families=None,
+        offline_scope=None,
     ):
         manifest = {
             "schema_version": 1,
@@ -270,6 +271,8 @@ class SkillBridgeTests(unittest.TestCase):
                 }
             ],
         }
+        if offline_scope is not None:
+            manifest["offline_scope"] = offline_scope
         server.families = {}
         for slug, content in (families or {}).items():
             file_id = f"family-{slug}"
@@ -309,12 +312,12 @@ class SkillBridgeTests(unittest.TestCase):
         cache, trust, private_key = self._cache()
         workspace = UUID(int=11)
 
-        self._publish(server, private_key, seq=1)
+        self._publish(server, private_key, seq=1, offline_scope="general")
         first = cache.sync(client, client.status(), trust)
         initial_pin = cache.pin(workspace, "first", trust, online=True)
         self.assertEqual(initial_pin["manifest_hash"], first.manifest_hash)
 
-        self._publish(server, private_key, seq=2)
+        self._publish(server, private_key, seq=2, offline_scope="general")
         second = cache.sync(client, client.status(), trust)
         self.assertEqual(
             cache.pin(workspace, "first", trust, online=False)["release_seq"], 1
@@ -333,11 +336,99 @@ class SkillBridgeTests(unittest.TestCase):
             cache.pin(workspace, "third", trust, online=True)["source"], "seed"
         )
 
+    def test_pin_round_requires_general_release_outside_first_problem(self):
+        server, client = self._http()
+        _, trust, key = self._cache()
+        home = self.outbox_path.parent
+        cache = SnapshotCache(home / "profiles" / "synthetic" / "cache")
+        env = {
+            "APEX_HOME": str(home),
+            "APEX_HUB_PROFILE": "synthetic",
+            "APEX_RELEASE_PUBLIC_KEY": str(trust.pem_path),
+            "APEX_RELEASE_KEY_ID": trust.key_id,
+        }
+
+        def pin(round_id, *args, expected=0):
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch("builtins.print") as output,
+            ):
+                result = main(
+                    ["pin-round", str(UUID(int=11)), round_id, "--offline", *args]
+                )
+            payload = json.loads(output.call_args.args[0])
+            self.assertEqual(result, expected, payload)
+            return payload
+
+        self._publish(server, key, seq=1)
+        first = cache.sync(client, client.status(), trust)
+        original = pin("first", "--batch", "b1")
+        self.assertEqual(original["manifest_hash"], first.manifest_hash)
+        self.assertEqual(
+            pin("first", "--batch", "b1", "--problem-version", "1"), original
+        )
+        for name, args in [
+            ("first", []),
+            ("first", ["--batch", "b2"]),
+            ("next", ["--batch", "b2"]),
+            ("updated", ["--batch", "b1", "--problem-version", "2"]),
+            ("updated", ["--problem-version", "2"]),
+        ]:
+            blocked = pin(name, *args, expected=1)
+            self.assertEqual(blocked["source"], "needs_review")
+            self.assertEqual(blocked["reason"], "GENERAL_SNAPSHOT_REQUIRED")
+            self.assertNotIn("path", blocked)
+            self.assertNotIn("manifest_hash", blocked)
+
+        self._publish(server, key, seq=2, offline_scope="operator")
+        cache.sync(client, client.status(), trust)
+        self.assertEqual(
+            pin("next", "--batch", "b2", expected=1)["source"], "needs_review"
+        )
+        self._publish(server, key, seq=3, offline_scope="general")
+        latest = cache.sync(client, client.status(), trust)
+        for name, args in [
+            ("next", ["--batch", "b2"]),
+            ("updated", ["--problem-version", "2"]),
+        ]:
+            self.assertEqual(pin(name, *args)["manifest_hash"], latest.manifest_hash)
+        second = pin("first")
+        self.assertEqual(second["batch_id"], "b2")
+        self.assertEqual(second["manifest_hash"], latest.manifest_hash)
+        self.assertEqual(pin("first", "--batch", "b2"), second)
+        self.assertEqual(pin("first", "--batch", "b1"), original)
+        self._publish(server, key, seq=4, offline_scope="general")
+        changed = cache.sync(client, client.status(), trust)
+        updated = pin("first", "--problem-version", "2")
+        self.assertEqual(updated["manifest_hash"], changed.manifest_hash)
+        self.assertEqual(pin("first"), second)
+        self.assertEqual(pin("first", "--batch", "b1"), original)
+
+    def test_cross_batch_pins_verify_files_and_signed_scope_before_use(self):
+        server, client = self._http()
+        cache, trust, key = self._cache()
+        self._publish(server, key, seq=1)
+        snapshot = cache.sync(client, client.status(), trust)
+        location = cache.releases / snapshot.directory
+        index = location / server.manifest["files"][0]["path"]
+        index.write_bytes(b"[]")
+        with self.assertRaisesRegex(ValueError, "file hash"):
+            cache.pin(UUID(int=11), "new", trust, online=True, batch_id="b2")
+        index.write_bytes(server.index)
+        forged = dict(server.manifest, offline_scope="general")
+        signature = forged.pop("signature")
+        del forged["manifest_hash"]
+        forged["manifest_hash"] = hashlib.sha256(canonical_json(forged)).hexdigest()
+        forged["signature"] = signature
+        (location / "manifest.json").write_bytes(canonical_json(forged))
+        with self.assertRaisesRegex(ValueError, "signature verification"):
+            cache.pin(UUID(int=11), "new", trust, online=False, batch_id="b2")
+
     def test_untrusted_snapshot_leaves_verified_cache_head_intact(self):
         server, client = self._http()
         cache, trust, private_key = self._cache()
 
-        self._publish(server, private_key, seq=1)
+        self._publish(server, private_key, seq=1, offline_scope="general")
         cache.sync(client, client.status(), trust)
         self._publish(server, private_key, seq=2, path="../INDEX.json")
         with self.assertRaisesRegex(ValueError, "file name"):
@@ -371,7 +462,13 @@ class SkillBridgeTests(unittest.TestCase):
         server, client = self._http()
         cache, trust, private_key = self._cache()
         content = b"# Synthetic family template\n"
-        self._publish(server, private_key, seq=1, families={"reduction-norm": content})
+        self._publish(
+            server,
+            private_key,
+            seq=1,
+            offline_scope="general",
+            families={"reduction-norm": content},
+        )
         cache.sync(client, client.status(), trust)
         pin = cache.pin(UUID(int=11), "synthetic-round", trust, online=True)
         family_path = (

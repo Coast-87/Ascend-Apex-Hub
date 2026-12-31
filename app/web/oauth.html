@@ -33,10 +33,10 @@
         <div $available>
           <label class="form-label" for="agent">使用战队中的 Agent</label>
           <select class="form-input" id="agent" name="agent_id">$options</select>
-          <p>允许读取团队知识、工单和实验记录。${lifetime}，Agent 到期或被撤销后访问即失效。</p>
+          <p>允许读取战队算子状态、知识和探针事实。${lifetime}，Agent 到期或被撤销后访问即失效。</p>
           <label id="write" hidden>
             <input type="checkbox" name="write" value="yes">
-            同时允许认领任务、提交候选和写入实验结果。知识候选可能按工作空间策略自动发布。
+            同时允许领取和交接写锁、预约与回填探针、同步提测、更新主线和提交知识候选。
           </label>
         </div>
         <div class="actions">

@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "0034_api_spaces_lock_policy"
-down_revision = "0033_order_binding_and_mechanism_tags"
+down_revision = "0031_self_profile"
 branch_labels = None
 depends_on = None
 

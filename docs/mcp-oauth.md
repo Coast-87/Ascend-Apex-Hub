@@ -30,7 +30,7 @@ APEX_MCP_OAUTH_GOOGLE_REDIRECTS=0
 }
 ```
 
-重启 [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)，运行 `/mcp auth ascend-apex`。核对本机随机端口的回调地址和当前战队，选择 Agent 并授权。使用 `/mcp list` 检查连接。授权页默认仅授予读取。确有需要时勾选写入，可在原有权限内认领任务、提交候选和写入实验结果。知识候选可能按工作空间策略自动发布。维护者权限不会委托给 Gemini。
+重启 [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/)，运行 `/mcp auth ascend-apex`。核对本机随机端口的回调地址和当前战队，选择 Agent 并授权。使用 `/mcp list` 检查连接。授权页默认仅授予读取。确有需要时勾选写入，可在原有权限内领取写锁、回填探针、提交知识候选、补录已授权回执和验收黄金版。知识候选须经人工批准。维护者权限不会委托给 Gemini。
 
 ## Gemini 网页版
 

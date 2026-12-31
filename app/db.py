@@ -20,6 +20,7 @@ def create_database_engine() -> Engine:
         connect_args={"connect_timeout": 3},
         pool_timeout=3,
         pool_pre_ping=True,
+        hide_parameters=True,
     )
 
 

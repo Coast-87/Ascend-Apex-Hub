@@ -110,19 +110,16 @@ class ScopeSearchTests(unittest.TestCase):
         extract.assert_not_called()
         self.assertEqual([hit.entry for hit in result.items], [error, normal])
 
-    def test_rerank_uses_first_24_hits_before_pagination(self):
+    def test_deterministic_pagination_never_calls_external_embeddings(self):
         entries = [sample_entry(UUID(int=i)) for i in range(1, 27)]
         request = SearchRequest(release=1, query="合成", limit=2)
-        with patch(
-            "app.publisher.search._optional_embedding_rerank",
-            return_value={entries[23].entry_id: 4.0},
-        ) as rerank:
+        with (
+            patch.dict("os.environ", APEX_EMBEDDING_URL="https://unused.invalid"),
+            patch("httpx.post") as post,
+        ):
             result = rank_entries(reversed(entries), request)
-        self.assertEqual(
-            [key for key, _ in rerank.call_args.args[1]],
-            [e.entry_id for e in entries[:24]],
-        )
-        self.assertEqual([hit.entry for hit in result.items], [entries[23], entries[0]])
+        post.assert_not_called()
+        self.assertEqual([hit.entry for hit in result.items], entries[:2])
         self.assertEqual(result.next_cursor, 2)
 
     def test_proven_mismatch_wins_over_unknown(self):
@@ -373,6 +370,41 @@ class PostgreSQLPublicationTests(unittest.TestCase):
             with self.assertRaises(PublisherError) as denied:
                 get_entry(session, other_space, entry.entry_id, release_seq=1)
             self.assertEqual(denied.exception.status_code, 404)
+
+    def test_shared_files_omit_legacy_problem_but_preserve_history_and_protected_scope(
+        self,
+    ):
+        space = self.create_space()
+        legacy = sample_entry()
+        legacy.payload["scope"] = {"operator": "synthetic-05"}
+        legacy.payload["claim"]["statement"] = "first batch observation"
+        rule = sample_entry(enforcement="hard_ban")
+        rule.payload["scope"] = {"operator": "synthetic-05"}
+        with Session(self.engine) as session, session.begin():
+            publish_snapshot(
+                session,
+                space,
+                expected_head=0,
+                entries=[legacy, rule],
+                allow_protected_seed=True,
+            )
+            general = sample_entry()
+            manifest = publish_entry(session, space, expected_head=1, entry=general)
+            self.assertEqual(manifest.offline_scope, "general")
+            self.assertEqual(
+                get_entry(session, space, legacy.entry_id, release_seq=2), legacy
+            )
+            self.assertEqual(len(manifest.entries), 3)
+            self.assertEqual(
+                {x.id for x in manifest.files},
+                {"index", "quickref", str(general.entry_id), str(rule.entry_id)},
+            )
+            for file in manifest.files:
+                raw = get_file(session, space, release_seq=2, file_id=file.id).content
+                self.assertNotIn(str(legacy.entry_id).encode(), raw)
+                self.assertNotIn(b"first batch observation", raw)
+            with self.assertRaises(PublisherError):
+                get_file(session, space, release_seq=2, file_id=str(legacy.entry_id))
 
     def test_configured_signer_uses_canonical_unsigned_manifest(self):
         from cryptography.exceptions import InvalidSignature

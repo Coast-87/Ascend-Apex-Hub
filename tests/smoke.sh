@@ -39,7 +39,9 @@ if [[ "$sharing_policy" != private ]]; then
     exit 1
 fi
 
+compose exec -T api sh -ec 'echo synthetic-volume > /var/lib/apex/snapshots/smoke.txt'
 COMPOSE_PROJECT_NAME="$project_name" bash scripts/backup.sh "$backup_dir/hub.dump"
+test "$(tar -xzOf "$backup_dir/hub.dump.snapshots.tar.gz" ./smoke.txt)" = synthetic-volume
 COMPOSE_PROJECT_NAME="$project_name" bash scripts/restore.sh "$backup_dir/hub.dump" smoke_restore
 restored_space=$(compose exec -T postgres psql -X -U apex -d smoke_restore -Atq -v ON_ERROR_STOP=1 \
     -c "SELECT sharing_policy FROM spaces WHERE slug = 'synthetic-smoke-test'")
@@ -47,6 +49,16 @@ if [[ "$restored_space" != private ]]; then
     printf 'The staging restore does not contain the expected private space.\n' >&2
     exit 1
 fi
+
+# Only the disposable restored copy gets the legacy marker. No v3 migration may run on it.
+compose exec -T postgres psql -X -U apex -d smoke_restore -v ON_ERROR_STOP=1 \
+  -c "CREATE TABLE op_states (sentinel int); INSERT INTO op_states VALUES (11);"
+if output=$(compose run --rm --no-deps -e PGDATABASE=smoke_restore migrate alembic upgrade head 2>&1); then
+    echo "Expected legacy database refusal" >&2
+    exit 1
+fi
+grep -q "H11 database detected" <<< "$output"
+test "$(compose exec -T postgres psql -X -U apex -d smoke_restore -Atqc 'SELECT sentinel FROM op_states')" = 11
 
 compose stop postgres
 curl -fsS --max-time 10 "$base_url/health/live"

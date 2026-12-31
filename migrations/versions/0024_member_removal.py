@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "0024_member_removal"
-down_revision = "0023_skill_hot_update"
+down_revision = "0018_team_invites"
 branch_labels = None
 depends_on = None
 

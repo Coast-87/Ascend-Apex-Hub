@@ -1,6 +1,5 @@
 """Server-side material routing. Only private deployment policy can enable Judge channels."""
 
-import hashlib
 import json
 import logging
 import os
@@ -18,11 +17,8 @@ from pydantic import (
     StrictInt,
     model_validator,
 )
-from sqlalchemy import select
 
 from app.errors import ApiError
-from app.platform.models import OpSnapshot
-from app.platform.snapshots import SnapshotStore
 
 log = logging.getLogger("apex.material")
 log.setLevel(logging.INFO)
@@ -114,17 +110,6 @@ def enabled(rules, kind):
     )
 
 
-SUBMITTER_ENDPOINTS = {
-    "judge_channels_status",
-    "judge_register_submitter",
-    "judge_heartbeat_submitter",
-    "judge_poll_submission",
-    "judge_dispatch_artifact",
-    "judge_confirm_dispatch",
-    "judge_report_submission",
-}
-
-
 def audit(
     space, stage, code, *, actor=None, approval=None, category="UNKNOWN", channel=None
 ):
@@ -205,9 +190,6 @@ def binding(principal, rules):
     return match
 
 
-DOWNLOADS = {"workflow_download_snapshot", "platform_download_snapshot_by_id"}
-
-
 _UNSET = object()
 
 
@@ -217,33 +199,14 @@ def authorize(principal, endpoint, *, channel="rest", rules=_UNSET):
     grant = binding(principal, policy(space) if rules is _UNSET else rules)
     if grant is None:
         # No deployment policy: keep unrelated Hub services, close private contexts.
-        if channel in {"mcp", "private"} or endpoint in DOWNLOADS | {
-            "material_public_summary",
-            "workflow_claim_task",
-            "compute_poll_job",
-            "compute_list_runs",
-            "protocol_pickup",
-            "protocol_offers",
-            "command_center_claim_probe",
-            "command_center_probe_work",
-        }:
+        if channel in {"mcp", "private"}:
             deny(
                 space, "identity", "MATERIAL_POLICY_REQUIRED", actor=principal.agent_id
             )
         return principal
     if grant.role == "internal":
         return principal
-    if (
-        grant.submitter
-        and channel == "private"
-        and principal.auth_method == "token"
-        and endpoint in SUBMITTER_ENDPOINTS
-    ):
-        return principal
-    if channel in {"rest", "private"} and (
-        endpoint == "material_public_summary"
-        or (grant.role == "main_review" and endpoint in DOWNLOADS)
-    ):
+    if endpoint == "material_public_summary" and channel == "private":
         return principal
     deny(
         space,
@@ -292,7 +255,6 @@ def response_guard(principal, endpoint, channel, state=None):
                 )
                 return False
             authorize(principal, endpoint, channel=channel, rules=live)
-            grant = binding(principal, live)
             now = datetime.now(UTC)
             if endpoint == "material_public_summary" and (
                 not live.summary or live.summary.expires_at <= now
@@ -303,201 +265,8 @@ def response_guard(principal, endpoint, channel, state=None):
                     "SUMMARY_EXPIRED",
                     actor=principal.agent_id,
                 )
-            if (
-                endpoint in DOWNLOADS
-                and grant.role == "main_review"
-                and not any(
-                    state
-                    and (r.approval_id, r.snapshot_id) == state.get("snapshot_grant")
-                    and r.expires_at > now
-                    for r in grant.reviews
-                )
-            ):
-                deny(
-                    principal.space_id,
-                    "response",
-                    "REVIEW_EXPIRED",
-                    actor=principal.agent_id,
-                )
             return True
         except ApiError:
             return False
 
     return allowed
-
-
-def classify(
-    *, protected=(), unresolved=(), approved_summary=False, independent_source=False
-):
-    # Server observations only. UNKNOWN dependencies cannot downgrade a protected parent.
-    if protected:
-        return "A"
-    if unresolved or not (approved_summary or independent_source):
-        return "UNKNOWN"
-    return "B"
-
-
-# Permit only the existing Judge state transitions. No switch for model traffic,
-# external runner plans, diagnostic submissions or unknown future operations.
-JUDGE_STAGES = {
-    "probe": {"probe_only", "probe_pair", "pickup"},
-    "promote_main": {"fast_lane", "direct_main_promote", "promotion", "pickup"},
-    "rollback_main": {"manual_rollback", "auto_rollback", "pickup"},
-}
-
-
-def external(
-    space,
-    stage,
-    action,
-    *,
-    protected=(),
-    unresolved=(),
-    independent_source=False,
-    actor=None,
-):
-    """This check permits queueing only. Pickup must also validate the material and agent."""
-    category = classify(
-        protected=protected,
-        unresolved=unresolved,
-        independent_source=independent_source,
-    )
-    if (
-        not unresolved
-        and protected
-        and stage in JUDGE_STAGES.get(action, ())
-        and enabled(policy(space), "probe" if action == "probe" else "main")
-    ):
-        audit(
-            space, stage, "CHANNEL_OPEN", category=category, actor=actor, channel=action
-        )
-        return True
-    reason = (
-        "DEPENDENCY_UNRESOLVED"
-        if unresolved or category == "UNKNOWN"
-        else "INFORMATION_ONLY"
-        if action == "probe"
-        else "EXTERNAL_GATE_DISABLED"
-    )
-    audit(space, stage, reason, category=category, actor=actor, channel=action)
-    return False
-
-
-def require_external(space, stage, action, **context):
-    if not external(space, stage, action, **context):
-        raise ApiError(403, "EXTERNAL_GATE_DISABLED", "外发关闭，材料未进入提测队列")
-
-
-def _snapshot_binding(row):
-    return (
-        row.rev,
-        row.parent_rev,
-        row.archive_path,
-        row.archive_sha256,
-        row.track,
-        row.is_golden,
-        row.patch_text,
-    )
-
-
-def lock_verified_snapshots(db, space, op_slug, verified):
-    """Pin the exact database rows verified before locking, without reopening files."""
-    rows = db.scalars(
-        select(OpSnapshot)
-        .where(
-            OpSnapshot.space_id == space,
-            OpSnapshot.op_slug == op_slug,
-            OpSnapshot.id.in_(verified),
-        )
-        .order_by(OpSnapshot.id)
-        .with_for_update(read=True)
-        .execution_options(populate_existing=True)
-    )
-    if not verified or {row.id: _snapshot_binding(row) for row in rows} != verified:
-        deny(space, "dispatch", "DISPATCH_CHANGED")
-
-
-def manifest(db, snap, *, required_track=None, verified=None):
-    """Fingerprint the reconstruction closure, not just the final patch."""
-    space = snap.space_id
-    rows = []
-    seen = set()
-    current = snap
-    while current is not None and len(rows) < 32 and current.rev not in seen:
-        seen.add(current.rev)
-        tar = current.archive_path.endswith(".tar.gz")
-        ext = "tar.gz" if tar else "patch"
-        expected = f"{space}/{snap.op_slug}/rev_{current.rev}.{ext}"
-        if (
-            current.archive_path != expected
-            or (required_track is not None and current.track != required_track)
-            or (required_track == "probe_shell" and current.is_golden)
-            or not current.archive_sha256
-            or current.space_id != space
-            or current.op_slug != snap.op_slug
-        ):
-            break
-        try:
-            data = SnapshotStore().read_snapshot(
-                current.archive_path, expected_sha256=current.archive_sha256
-            )
-        except (ValueError, OSError):
-            break
-        if not tar and current.patch_text.encode() != data:
-            break
-        if verified is not None:
-            # Private in-memory binding only; never add archive paths or patch data
-            # to the manifest returned to callers.
-            verified[current.id] = _snapshot_binding(current)
-        rows.append(
-            [str(current.id), current.rev, current.parent_rev, current.archive_sha256]
-        )
-        if tar:
-            fingerprint = hashlib.sha256(
-                json.dumps(
-                    [str(space), snap.op_slug, rows], separators=(",", ":")
-                ).encode()
-            ).hexdigest()
-            return {
-                "classification": "A",
-                "snapshot_id": str(snap.id),
-                "material_sha256": fingerprint,
-                "dependencies": len(rows) - 1,
-                "external_allowed": False,
-            }
-        if current.parent_rev is None:
-            break
-        current = db.scalar(
-            select(OpSnapshot).where(
-                OpSnapshot.space_id == space,
-                OpSnapshot.op_slug == snap.op_slug,
-                OpSnapshot.rev == current.parent_rev,
-            )
-        )
-    deny(space, "dependencies", "INCOMPLETE_MATERIAL", category="A")
-
-
-def download_grant(principal, snap, material):
-    space = principal.space_id
-    rules = policy(space)
-    grant = binding(principal, rules)
-    if not grant or snap.space_id != space:
-        deny(space, "download", "MATERIAL_POLICY_REQUIRED", actor=principal.agent_id)
-    if grant.role == "internal":
-        return rules.revision, grant.approval_id
-    if grant.role == "main_review" and "maintainer:write" in principal.scopes:
-        for r in grant.reviews:
-            if (
-                r.snapshot_id == snap.id
-                and r.material_sha256 == material["material_sha256"]
-                and r.expires_at > datetime.now(UTC)
-            ):
-                return rules.revision, r.approval_id
-    deny(
-        space,
-        "download",
-        "REVIEW_NOT_APPROVED",
-        actor=principal.agent_id,
-        approval=grant.approval_id,
-        category="A",
-    )

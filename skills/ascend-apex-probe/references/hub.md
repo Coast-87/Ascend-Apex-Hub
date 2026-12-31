@@ -1,8 +1,11 @@
-# 接入与角色
+# 本地推演与 Hub 交接
 
-规划侧确定决策、范围、授权与停止条件。分析侧先查历史和反例。执行程序按自身声明的结构化能力运行，不解析 Markdown。开发和选版归原算子执行侧，外部动作另由获准的提交端承担。未知材料或未授权通道先停，不在报告、提示词或日志放源码、凭据或可还原链接。
+在本地使用本包的 probe_math、check_score 和 attribute_review 脚本。独立保存原始测量、历史报告和交接包，无需向 Hub 导入研究项目。没有 Hub 时只读已授权的本地资料，证据不足就写明缺口。
 
-- 无 Hub 时只读取本地获准材料。需要本包时从 Hub 读取 apex://skill/probe.md 或按部署说明安装完整包。更新失败保留原已验证版本，缺少必要能力时只列缺口。
-- 有只读权限时使用 wf_query_probes 的证据复核或研究查询，核对题目、版本和同源回执。旧查询结果中的 verified 不代表新协议验收。
-- 已获准的旧流程仍使用原有预约与回填接口。DUPLICATE_REUSED 需检验适用性，IN_FLIGHT_WAIT 等待，SOFT_PROBE_CAP_REACHED 暂停，PROCEED 与 RESERVED 只表明预约状态。不要把历史 ID 当成本次回填。故障时先对账，不重复发送。
-- [交接预检](../scripts/handoff.py) 只在本地生成 dry_run 请求体。有相应权限时可按 Hub 已部署能力预演研究导入。导入、发布、验收、改权重和新增测量都是独立动作。旧版本不支持时保留交接包。
+先查 `wf_get_op_overview()`。以下工具均传 batch_id，写入另传该批次 revision。默认查询当前题版和评测阶段。历史探针可显式指定 problem_version_id 和 evaluation_round_id。跨批、跨版或跨阶段结果仅作参考。
+
+1. 使用 `wf_query_probes(op_slug)` 核对题目、假设、测量和桶图。已有充分证据就停止。主线写锁不影响探针查询或预约。
+2. 需要新观测且获准时用 `wf_reserve_probe(op_slug, hypothesis)`。同批、同题版、同评测阶段、同假设已有结论或 24 小时内已预约时禁止重复预约。预约不授予提测权限。
+3. 仅获准的本机执行端可凭预约 ID 走独立壳通道，遵守[双轨门禁](gate_policy.md)。保留观测 ID、对照条件、可比性和未决项。任何断线先对账。
+4. 本机推演后用 `wf_submit_fact(kind="probe", body=...)`，或「知识与探针」回填。隐藏分布模式的 body 包含 reservation_id、delta_est_hid、delta_wall、vis_times 数组、buckets 数值映射及 conclusion。公开点模式改填 reservation_id、points 和 conclusion。每项包含已公开的 point_id、time_i、best_time_i，已知时可补 shape 和 dtype。只记录实测点，vis_sum 只对这次回填的点求和。本人或队长可回填一次，未测项不能用零冒充。
+5. 结论不代表正式候选验收。共享知识要另提候选，禁止在共享文字中写入凭据、源码或可逆差分。

@@ -133,6 +133,7 @@ class FamilyRegistry(BaseModel):
 class ReleaseManifest(BaseModel):
     schema_version: Literal[1] = 1
     renderer_version: Literal[1] = 1
+    offline_scope: Literal["general"] | None = None
     space_id: UUID
     release_seq: int
     parent_seq: int | None

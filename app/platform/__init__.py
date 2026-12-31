@@ -1,1 +1,1 @@
-"""Ascend Apex Platform collaborative workflow control plane."""
+"""Team facts, submission gates and version ledger."""

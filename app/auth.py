@@ -1,7 +1,7 @@
 import hmac
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import scrypt, sha256
 from typing import Annotated
 from uuid import UUID
@@ -90,6 +90,13 @@ class Principal:
     display_name: str | None = None
     is_global_admin: bool = False
     auth_method: str = "token"
+    # Competition selection is request-local. It does not change the credential.
+    batch_id: str = field(default="b1", compare=False)
+    revision: int = field(default=1, compare=False)
+    evaluation_round_id: int = field(default=1, compare=False)
+    problem_versions: dict[str, int] = field(default_factory=dict, compare=False)
+    mode: str = field(default="hidden", compare=False)
+    public_points: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -203,11 +210,13 @@ def get_principal(
 
     principal = _authenticated(request, credentials, session)
     endpoint = request.scope.get("endpoint")
-    private = getattr(endpoint, "__module__", "") in {
-        "app.api.command_center_routes",
-        "app.api.commander_routes",
-        "app.api.council_routes",
+    module = getattr(endpoint, "__module__", "")
+    private = module in {
         "app.api.dashboard_routes",
+        "app.api.batch_routes",
+        "app.api.facts_routes",
+        "app.api.ledger_routes",
+        "app.api.submission_routes",
         "app.api.platform_routes",
     }
     guard = response_guard(
@@ -225,7 +234,73 @@ def get_principal(
         request.state.material_guard = credential_guard(
             request.app.state.database_engine, principal, token_digest(raw), guard
         )
+    if module in {
+        "app.api.facts_routes",
+        "app.api.ledger_routes",
+        "app.api.dashboard_routes",
+        "app.api.submission_routes",
+    } or (
+        module == "app.publisher.routes"
+        and endpoint.__name__ in {"search", "knowledge_entry"}
+    ):
+        from app.platform.batches import from_request
+
+        principal = from_request(session, principal, request, endpoint.__name__)
     return principal
+
+
+def effective_scopes(db, credential):
+    """Personal grants are bounded by the account's current role in this RLS context."""
+    granted = frozenset(credential.scopes)
+    if credential.owner_user_id is None:
+        return granted
+    members = db.scalar(text("SELECT hub_list_team_accounts()")) or []
+    for member in members:
+        if (
+            str(credential.owner_user_id) == member["user_id"]
+            and not member["disabled_at"]
+        ):
+            return granted.intersection(ROLE_SCOPES.get(member["role"], ()))
+    return frozenset()
+
+
+def set_team_context(db, identity):
+    db.execute(
+        text(
+            "SELECT set_config('apex.space_id', :space, true), "
+            "set_config('apex.team_id', :team, true)"
+        ),
+        {"space": str(identity.space_id), "team": str(identity.team_id)},
+    )
+
+
+def resolve_agent(db, digest):
+    """Resolve REST, MCP and response-time token checks through one path."""
+    db.execute(
+        text("SELECT set_config('apex.token_hash', :digest, true)"),
+        {"digest": digest},
+    )
+    credential = db.scalar(
+        select(AgentCredential).where(
+            AgentCredential.token_hash == digest,
+            AgentCredential.revoked_at.is_(None),
+            AgentCredential.expires_at > func.clock_timestamp(),
+        )
+    )
+    if credential is None:
+        return None
+    set_team_context(db, credential)
+    scopes = effective_scopes(db, credential)
+    if not scopes:
+        return None
+    return Principal(
+        credential.id,
+        credential.space_id,
+        credential.team_id,
+        scopes,
+        user_id=credential.owner_user_id,
+        display_name=credential.label,
+    )
 
 
 def credential_guard(engine, principal, digest, check_policy):
@@ -241,25 +316,7 @@ def credential_guard(engine, principal, digest, check_policy):
 
                     valid = resolve_access(db, digest) == principal
                 elif principal.auth_method == "token":
-                    db.execute(
-                        text("SELECT set_config('apex.token_hash',:digest,true)"),
-                        {"digest": digest},
-                    )
-                    cred = db.scalar(
-                        select(AgentCredential).where(
-                            AgentCredential.id == principal.agent_id,
-                            AgentCredential.token_hash == digest,
-                            AgentCredential.revoked_at.is_(None),
-                            AgentCredential.expires_at > func.now(),
-                        )
-                    )
-                    valid = bool(
-                        cred
-                        and cred.owner_user_id == principal.user_id
-                        and cred.space_id == principal.space_id
-                        and cred.team_id == principal.team_id
-                        and frozenset(cred.scopes) == principal.scopes
-                    )
+                    valid = resolve_agent(db, digest) == principal
                 else:
                     data = db.execute(
                         text("SELECT hub_auth_resolve_session(:digest)"),
@@ -304,42 +361,16 @@ def _authenticated(
             or not token.isascii()
         ):
             raise error
-        digest = token_digest(token)
-        session.execute(
-            text("SELECT set_config('apex.token_hash', :digest, true)"),
-            {"digest": digest},
-        )
-        credential = session.scalar(
-            select(AgentCredential).where(
-                AgentCredential.token_hash == digest,
-                AgentCredential.revoked_at.is_(None),
-                AgentCredential.expires_at > func.now(),
-            )
-        )
-        if credential is None:
+        principal = resolve_agent(session, token_digest(token))
+        if principal is None:
             raise error
         _record_touch(
             request,
             "token",
-            credential.id,
+            principal.agent_id,
             f"{request.method.upper()} {request.url.path}",
         )
-        session.execute(
-            text(
-                "SELECT set_config('apex.space_id', :space, true), "
-                "set_config('apex.team_id', :team, true)"
-            ),
-            {"space": str(credential.space_id), "team": str(credential.team_id)},
-        )
-        return Principal(
-            credential.id,
-            credential.space_id,
-            credential.team_id,
-            frozenset(credential.scopes),
-            user_id=credential.owner_user_id,
-            display_name=credential.label,
-            auth_method="token",
-        )
+        return principal
 
     identity = resolve_session_cookie(request, session)
     if identity is None:

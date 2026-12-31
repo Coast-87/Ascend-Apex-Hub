@@ -57,9 +57,7 @@ class ApiRequestMiddleware:
             "PATCH",
         }:
             path = scope["path"]
-            is_large_upload = path.endswith("/snapshots") or path.endswith(
-                "/candidates"
-            )
+            is_large_upload = path.startswith("/api/v1/submissions/")
             max_body_bytes = 16 * 1024 * 1024 if is_large_upload else 256 * 1024
             limit_label = "16 MiB" if is_large_upload else "256 KiB"
             body = bytearray()

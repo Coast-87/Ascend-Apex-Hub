@@ -16,6 +16,7 @@ from .protocol import canonical_json, release_file_path
 SHA256_HEX = re.compile(r"[a-f0-9]{64}")
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_FILES = 2048
+DEFAULT_BATCH = "b2"
 
 
 @dataclass(frozen=True)
@@ -293,9 +294,26 @@ class SnapshotCache:
             )
 
     def pin(
-        self, workspace_id: UUID, round_id: str, trust: TrustKey | None, *, online: bool
+        self,
+        workspace_id: UUID,
+        round_id: str,
+        trust: TrustKey | None,
+        *,
+        online: bool,
+        batch_id: str = DEFAULT_BATCH,
+        problem_version_id: int = 1,
     ) -> dict:
-        identity = (str(workspace_id), round_id)
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", batch_id) or not _integer(
+            problem_version_id, minimum=1
+        ):
+            raise ValueError("Invalid batch or problem version")
+        require_general = (batch_id, problem_version_id) != ("b1", 1)
+        # Legacy cache keys are bare UUIDs. Only an explicit b1/v1 review
+        # can read those pins. Other scopes share verified files, not pins.
+        namespace = str(workspace_id)
+        if require_general:
+            namespace = f"{batch_id}:{problem_version_id}:{workspace_id}"
+        identity = (namespace, round_id)
         with self._database() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             pin = connection.execute(
@@ -310,6 +328,8 @@ class SnapshotCache:
             state = {
                 "workspace_id": str(workspace_id),
                 "round_id": round_id,
+                "batch_id": batch_id,
+                "problem_version_id": problem_version_id,
                 "stale": not online,
             }
             if pin is None or pin[0] is None:
@@ -344,6 +364,18 @@ class SnapshotCache:
                 observed_space,
             ):
                 raise ValueError("Cached manifest does not match the recorded release")
+            # A pre-existing pin must pass the same check as a new cache hit.
+            # Only the signed, fully verified manifest can assert portability.
+            if require_general or snapshot.invalidation_epoch == epoch:
+                for record in manifest["files"]:
+                    _read_verified_file(location, record)
+            if require_general and manifest.get("offline_scope") != "general":
+                return {
+                    **state,
+                    "source": "needs_review",
+                    "reason": "GENERAL_SNAPSHOT_REQUIRED",
+                    "release_seq": seq,
+                }
             if snapshot.invalidation_epoch != epoch:
                 if existing_pin:
                     return {**state, "source": "needs_review", "release_seq": seq}
@@ -355,8 +387,6 @@ class SnapshotCache:
                     "source": "seed",
                     "reason": "INVALIDATION_EPOCH_ADVANCED",
                 }
-            for record in manifest["files"]:
-                _read_verified_file(location, record)
             connection.execute(
                 "INSERT OR IGNORE INTO round_pins VALUES (?, ?, ?, ?)",
                 (*identity, *pin),

@@ -14,7 +14,7 @@ from .hub import HubClient, HubError, normalize_origin, profile_identity
 from .outbox import Outbox
 from .protocol import MAX_BATCH_BYTES
 from .settlement import RoundResult, recover_round, settle_round
-from .snapshot import SnapshotCache, TrustKey
+from .snapshot import DEFAULT_BATCH, SnapshotCache, TrustKey
 
 PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
@@ -51,6 +51,10 @@ def _parser() -> argparse.ArgumentParser:
     pin.add_argument("workspace_id", type=UUID)
     pin.add_argument("round_id")
     pin.add_argument("--offline", action="store_true")
+    pin.add_argument(
+        "--batch", default=DEFAULT_BATCH, help="赛题批次，默认 %(default)s"
+    )
+    pin.add_argument("--problem-version", type=int, default=1, help="题目版本，默认 1")
     settlement = subcommands.add_parser(
         "settle-round", help="本地幂等结算已有最终提测结果"
     )
@@ -215,6 +219,8 @@ def _run(arguments: argparse.Namespace) -> int:
                 arguments.round_id.strip(),
                 _trust_key(),
                 online=online,
+                batch_id=arguments.batch,
+                problem_version_id=arguments.problem_version,
             )
             _print(state)
             return int(state["source"] == "needs_review")

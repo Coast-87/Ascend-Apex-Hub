@@ -1,4 +1,4 @@
-/* Welcome screen and the sixth tab in the shared workspace header. */
+/* Welcome screen and the five tabs in the shared workspace header. */
 .stage[data-page='welcome']::before {
   display: none;
 }
@@ -49,7 +49,7 @@
 }
 @media (max-width: 835px) {
   .navitem {
-    width: calc(100% / 6);
+    width: calc(100% / 5);
   }
 }
 @media (max-width: 500px) {
@@ -1112,10 +1112,7 @@
   border-top: 1px solid var(--line);
   color: var(--blue);
 }
-#rail-orders-list .order-card:focus {
-  outline: 2px solid var(--blue);
-  outline-offset: 1px;
-}
+
 @container aw (max-width:930px) {
   #view-welcome .aw-metric .aw-line {
     width: 23%;
@@ -1197,5 +1194,57 @@
   }
   #view-welcome .aw-metric .aw-value strong:not(.missing) {
     font-size: 21px;
+  }
+}
+
+/* Keep the batch and active round together, including when navigation moves below. */
+#batch-picker {
+  display: inline-grid;
+  gap: 1px;
+  margin-left: clamp(10px, 1.35vw, 22px);
+  min-width: 64px;
+  max-width: clamp(98px, 12vw, 175px);
+}
+#batch-switcher {
+  width: fit-content;
+  min-width: 65px;
+  max-width: 100%;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+}
+#round-label {
+  font-size: 11px;
+  color: var(--blue);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#batch-archive {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 8px 12px;
+  color: var(--amber);
+  background: var(--amberfill);
+  font-size: 13px;
+}
+@media (max-width: 520px) {
+  .identity .logotype {
+    font-size: 0;
+    gap: 0;
+  }
+  #batch-picker {
+    margin-left: 8px;
+    max-width: 120px;
+  }
+  #team-switcher {
+    max-width: 55px;
   }
 }
