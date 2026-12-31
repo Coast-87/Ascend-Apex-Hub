@@ -288,8 +288,8 @@ def maintenance(engine):
                     db.commit()
         except ApiError as e:
             LOG.warning("Status refresh skipped for %s (%s)", space, e.code)
-        except Exception:
-            LOG.exception("Status refresh failed for %s", space)
+        except Exception as exc:
+            LOG.error("Status refresh failed for %s (%s)", space, type(exc).__name__)
 
 
 def dashboard_summary(db, p):

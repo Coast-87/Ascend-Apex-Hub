@@ -20,6 +20,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import mcp_oauth
@@ -64,9 +65,9 @@ def _scoped_session(
         raise ToolError(exc.code) from None
     if required_scope and required_scope not in principal.scopes:
         raise ToolError(f"FORBIDDEN: missing required scope '{required_scope}'")
-    with Session(engine, expire_on_commit=False) as session:
-        set_team_context(session, principal)
-        try:
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            set_team_context(session, principal)
             selected = batches.select_batch(
                 session,
                 principal,
@@ -76,15 +77,12 @@ def _scoped_session(
             )
             yield session, selected
             session.commit()
-        except ApiError as exc:
-            session.rollback()
-            raise ToolError(f"{exc.code}: {exc.message}") from None
-        except ValidationError:
-            session.rollback()
-            raise ToolError("SCHEMA_INVALID: 参数无效") from None
-        except Exception:
-            session.rollback()
-            raise
+    except ApiError as exc:
+        raise ToolError(f"{exc.code}: {exc.message}") from None
+    except ValidationError:
+        raise ToolError("SCHEMA_INVALID: 参数无效") from None
+    except SQLAlchemyError:
+        raise ToolError("DATABASE_ERROR: 数据库操作失败") from None
 
 
 def _extract_header(scope: dict[str, Any], name: bytes) -> str:

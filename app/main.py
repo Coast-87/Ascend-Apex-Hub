@@ -1,8 +1,9 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from sqlalchemy.exc import OperationalError, TimeoutError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError, TimeoutError
 
 from app.api.accounts import router as accounts_router
 from app.api.batch_routes import router as batch_router
@@ -25,6 +26,8 @@ from app.mcp_oauth import issuer as mcp_oauth_issuer
 from app.mcp_remote import create_mcp_asgi_app, mcp_server
 from app.publisher.routes import router as publisher_router
 from app.web import mount_dashboard
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -96,4 +99,14 @@ async def unavailable_handler(request: Request, error: Exception):
             503, "SERVICE_UNAVAILABLE", "Database operation unavailable", retryable=True
         ),
         request_id(request),
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error_handler(request: Request, error: SQLAlchemyError):
+    # Driver diagnostics can include row contents even with hidden bind parameters.
+    identifier = request_id(request)
+    logger.error("Database error %s request_id=%s", type(error).__name__, identifier)
+    return error_response(
+        ApiError(500, "DATABASE_ERROR", "Database operation failed"), identifier
     )

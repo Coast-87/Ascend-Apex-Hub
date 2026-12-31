@@ -232,13 +232,13 @@ def main():
             processed = False
             try:
                 processed = process_one(engine)
-            except Exception:
-                logger.exception("Knowledge checks failed")
+            except Exception as exc:
+                logger.error("Knowledge checks failed (%s)", type(exc).__name__)
             if time.monotonic() >= next_sync:
                 try:
                     maintenance(engine)
-                except Exception:
-                    logger.exception("Team status update failed")
+                except Exception as exc:
+                    logger.error("Team status update failed (%s)", type(exc).__name__)
                 next_sync = time.monotonic() + BOARD_SYNC_INTERVAL_SEC
             if args.once:
                 return
