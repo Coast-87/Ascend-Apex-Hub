@@ -8,7 +8,7 @@ import {
 } from '../app/web/assets/v3/ledger.js';
 import { parseResult, parsePoints } from '../app/web/assets/v3/kb.js';
 import { currentVersion, contextLabel } from '../app/web/assets/v3/batches.js';
-import { query, batchHeaders } from '../app/web/assets/v3/api.js';
+import { apiFetch, batchHeaders, canWrite, query, state } from '../app/web/assets/v3/api.js';
 
 test('restoring the golden source on a new revision resolves the pending item', () => {
   const golden = { rev: 1, sha256: 'a', result: 'AC', score: 90 };
@@ -84,6 +84,7 @@ test('batch request headers and the local bridge pin the displayed context', () 
   assert.equal(currentVersion('constructor', batch), 1);
   assert.match(contextLabel(op), /题版 v4.*阶段 3/);
   assert.deepEqual(submissionContext(op, batch), scope);
+  assert.throws(() => submissionContext(op, { ...batch, read_only: true }), /只读/);
   for (const changed of [
     { batch_id: 'b1' },
     { evaluation_round_id: 2 },
@@ -91,6 +92,21 @@ test('batch request headers and the local bridge pin the displayed context', () 
     { problem_version_id: undefined },
   ])
     assert.throws(() => submissionContext({ ...op, ...changed }, batch), /重新加载/);
+});
+
+test('archived batches block workbench writes for both captains and contributors', async (t) => {
+  const previous = { ...state };
+  t.after(() => Object.assign(state, previous));
+  for (const role of ['maintainer', 'contributor']) {
+    state.activeWorkspace = { role };
+    state.batch = { batch_id: 'b1', read_only: true };
+    assert.equal(canWrite(), false);
+    await assert.rejects(apiFetch('/api/v1/facts/probes', { method: 'POST' }), /只读/);
+    state.batch = { batch_id: 'b2', read_only: false };
+    assert.equal(canWrite(), true);
+  }
+  state.activeWorkspace = { role: 'reader' };
+  assert.equal(canWrite(), false);
 });
 
 test('public results accept a subset of released points with optional details', () => {

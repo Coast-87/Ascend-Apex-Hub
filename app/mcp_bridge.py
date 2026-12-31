@@ -99,9 +99,9 @@ def kb_search(
     context: dict | None = None,
     limit: int = 20,
     cursor: int = 0,
-    batch_id: BatchId = "b1",
+    batch_id: BatchId | None = None,
 ) -> dict[str, Any]:
-    """Search a pinned release for the selected competition batch."""
+    """Search a pinned release. Omit batch_id for the team's default batch."""
     return _request(
         "/search",
         {
@@ -119,10 +119,10 @@ def kb_search(
 def kb_get(
     entry_id: UUID,
     release: int,
-    batch_id: BatchId = "b1",
+    batch_id: BatchId | None = None,
     op_slug: ContextTag | None = None,
 ) -> dict[str, Any]:
-    """Read a pinned entry. Pass op_slug to select one problem in a multi-operator scope."""
+    """Read a pinned entry in the team's default or selected batch. Use op_slug for one problem."""
     params: dict[str, int | str] = {"release": release}
     if op_slug is not None:
         params["op_slug"] = op_slug

@@ -16,7 +16,7 @@ import {
   tabs,
   send,
   canWrite,
-} from './api.js?v=31';
+} from './api.js?v=32';
 import {
   auditPane,
   submissionsPane,
@@ -26,9 +26,9 @@ import {
   reviewLabel,
   resultLabel,
   lockText,
-} from './ledger.js?v=31';
-import { currentVersion, contextLabel, versionChoices } from './batches.js?v=31';
-import { probePane } from './kb.js?v=31';
+} from './ledger.js?v=32';
+import { currentVersion, contextLabel, versionChoices } from './batches.js?v=32';
+import { probePane } from './kb.js?v=32';
 
 const dayMs = 86_400_000;
 const symbols = '/manage/assets/apex-symbols.svg?v=2#';
@@ -150,7 +150,8 @@ function renderRankChart() {
   const points = samples(state.overview?.kpi?.rank_history, 'rank', state.rankDays);
   const chart = trend(points, 'rank-fill', true);
   if (!chart) {
-    wrap.replaceChildren(el('div', 'empty', '该时段的排名记录不足两次，请同步榜单'));
+    const hint = state.batch.read_only ? '' : '，请同步榜单';
+    wrap.replaceChildren(el('div', 'empty', '该时段的排名记录不足两次' + hint));
     return;
   }
   const labels = el('div', 'rank-labels');
@@ -192,7 +193,9 @@ function renderRanking(kpi, ops) {
   gap.previousElementSibling.textContent = kpi.estimated_gap_to_top10 ? '距前十（估算）' : '距前十';
   gap.textContent = fmtNum(kpi.gap_to_top10, 2);
   if (kpi.gap_to_top10 != null) gap.append(el('small', '', '分'));
-  byId('kpi-pending').textContent = ops.filter(requiresReview).length;
+  const pending = byId('kpi-pending');
+  pending.previousElementSibling.textContent = state.batch.read_only ? '归档时待验收' : '待验收';
+  pending.textContent = ops.filter(requiresReview).length;
   byId('home-rank-summary').textContent = [
     kpi.board_team_name || '未绑定队名',
     rank.textContent,
@@ -242,6 +245,13 @@ export async function loadOverview(fresh = () => true) {
     apiFetch('/api/v1/ledger/quota'),
   ]);
   if (!fresh()) return;
+  // Archiving can change access without changing the phase or problem revision.
+  // Discard open editors and let bootBatches select the new default on a fresh page.
+  if (board.batch.read_only !== state.batch.read_only) {
+    document.querySelector('.shell').inert = true;
+    location.reload();
+    return false;
+  }
   const ops = new Map(board.ops.map((op) => [op.op_slug, op]));
   for (const op of ledger.items) ops.set(op.op_slug, { ...ops.get(op.op_slug), ...op });
   // A version change can leave only archived notes and no current ledger or board entry.
@@ -261,6 +271,7 @@ export async function loadOverview(fresh = () => true) {
       team_score_history: board.trend,
     },
   };
+  return true;
 }
 
 function versionText(version, round) {
@@ -305,7 +316,7 @@ function renderBoard() {
     table(
       ['算子', '加权缺口 ↓', '榜首', '黄金版', '末次提交', '写锁', '状态'],
       rows,
-      text ? '没有匹配的算子' : '队长可在「设置与审计」的赛事策略中添加算子。',
+      text || state.batch.read_only ? '没有匹配的算子' : '队长可在「设置与审计」的赛事策略中添加算子。',
     ),
   );
 }
@@ -316,8 +327,9 @@ export function renderHome() {
   byId('home-sync-time').hidden = !board.board_synced_at;
   byId('home-sync-time').textContent = fmtRelativeAge(board.board_synced_at) + '同步';
   byId('announcement').textContent = board.announcement || '暂无公告';
+  byId('home-onboard').hidden = state.batch.read_only;
   for (const id of ['btn-home-sync-board', 'btn-bind-team', 'edit-announcement'])
-    byId(id).hidden = !state.isCaptain;
+    byId(id).hidden = !state.isCaptain || state.batch.read_only;
   renderBoard();
 }
 
@@ -363,7 +375,8 @@ function versionPane(pane, op, reload) {
   const slug = encodeURIComponent(op.op_slug);
   const parent = { expected_parent_rev: op.expected_parent_rev, golden_sha256: op.golden_sha256 };
   const lock = op.lock;
-  const held = lock?.mine && Date.parse(lock.expires_at) > Date.now();
+  const held =
+    canWrite() && !op.historical_version && lock?.mine && Date.parse(lock.expires_at) > Date.now();
   const actions = el('div', 'row-actions');
   const lockBody = { lock_id: lock?.id };
   const version = versionChoices(op.op_slug);
@@ -374,6 +387,7 @@ function versionPane(pane, op, reload) {
       el('strong', '', state.batch.name),
       version,
       tagEl(op.historical_version ? '历史题版，只读' : '阶段 ' + op.evaluation_round_id, 'c-blue'),
+      state.batch.read_only && tagEl('历史批次，只读', 'c-orange'),
     ),
   );
   const title = el('strong', '', lock ? lockText(lock) : '当前无人持锁');
@@ -424,7 +438,8 @@ function versionPane(pane, op, reload) {
   }
   if (!op.historical_version) pane.append(actions);
   if (held) pane.append(el('code', 'mono', '写锁 ID　' + lock.id));
-  if (op.pending) pane.append(el('p', 'c-orange', '有一笔提测待回执，请先在本机同步结果。'));
+  if (op.pending && !state.batch.read_only)
+    pane.append(el('p', 'c-orange', '有一笔提测待回执，请先在本机同步结果。'));
   const versions = [
     ['末次提交', op.latest],
     ['黄金版', op.golden],
@@ -444,7 +459,7 @@ function versionPane(pane, op, reload) {
     pane.append(block);
   }
   const note = [el('h3', '', '单题备注'), el('div', 'lines', op.note || '暂无备注')];
-  if (op.historical_version) return pane.append(...note);
+  if (op.historical_version || state.batch.read_only) return pane.append(...note);
   if (op.needs_recalibration) {
     pane.append(
       el(

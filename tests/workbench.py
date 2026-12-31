@@ -18,19 +18,19 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.admin import create_private_space
-from app.auth import hash_password
+from app.auth import Principal, hash_password
 from app.main import app
 from app.models import UserMembership
-from app.platform import welcome
+from app.platform import batches, facts, welcome
 from app.platform.fact_models import FirstBatchHistory, Workspace
 from app.platform.models import User
 
 
-def setup(root):
+def setup(root, *, switched=False):
     os.environ["APEX_DATABASE_URL"] = os.environ["APEX_TEST_API_DB_URL"]
     os.environ["APEX_MATERIAL_POLICY_FILE"] = str(root / "policy.json")
     os.environ["APEX_SNAPSHOT_DIR"] = str(root / "snapshots")
-    login = root / "account.json"
+    login = root / ("switched.json" if switched else "account.json")
     credentials = dict(
         username="synthetic-" + secrets.token_hex(6), password=secrets.token_hex(20)
     )
@@ -55,7 +55,39 @@ def setup(root):
                 display_name="MultilabelMarginLoss",
                 weight=2,
             )
-            db.add(Workspace(space_id=space, team_id=team, ops=[op]))
+            first = Workspace(space_id=space, team_id=team, ops=[op])
+            db.add(first)
+            if switched:
+                actor = Principal(user.id, space, team, frozenset(), user_id=user.id)
+                slug = op["op_slug"]
+                facts.propose(
+                    db,
+                    actor,
+                    facts.Knowledge(
+                        op_slug=slug,
+                        category="operator",
+                        title="第一批待审结论",
+                        content="小输入复测",
+                        conditions="合成样例",
+                        counterexample="不同边界",
+                        evidence="四组输入",
+                    ),
+                )
+                facts.reserve(
+                    db, actor, facts.Reservation(op_slug=slug, hypothesis="第一批预约")
+                )
+                batches.create(
+                    db,
+                    actor,
+                    batches.Create(
+                        batch_id="b2",
+                        name="第二批",
+                        mode="public",
+                        public_points=10,
+                        total_points=50,
+                    ),
+                )
+                first.read_only = True
             db.add(
                 FirstBatchHistory(
                     space_id=space,
@@ -81,6 +113,7 @@ def setup(root):
 def main():
     with tempfile.TemporaryDirectory() as tempdir, socket.socket() as sock:
         login, slug = setup(Path(tempdir))
+        switched, _ = setup(Path(tempdir), switched=True)
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
         server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
@@ -112,6 +145,7 @@ def main():
                         **os.environ,
                         "APEX_SYNTHETIC_ORIGIN": f"http://127.0.0.1:{port}",
                         "APEX_SYNTHETIC_LOGIN": str(login),
+                        "APEX_SYNTHETIC_SWITCHED_LOGIN": str(switched),
                         "APEX_SYNTHETIC_OP": slug,
                     },
                 )

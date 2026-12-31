@@ -1224,6 +1224,17 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+#batch-archive {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding: 8px 12px;
+  color: var(--amber);
+  background: var(--amberfill);
+  font-size: 13px;
+}
 @media (max-width: 520px) {
   .identity .logotype {
     font-size: 0;

@@ -312,12 +312,12 @@ class SkillBridgeTests(unittest.TestCase):
         cache, trust, private_key = self._cache()
         workspace = UUID(int=11)
 
-        self._publish(server, private_key, seq=1)
+        self._publish(server, private_key, seq=1, offline_scope="general")
         first = cache.sync(client, client.status(), trust)
         initial_pin = cache.pin(workspace, "first", trust, online=True)
         self.assertEqual(initial_pin["manifest_hash"], first.manifest_hash)
 
-        self._publish(server, private_key, seq=2)
+        self._publish(server, private_key, seq=2, offline_scope="general")
         second = cache.sync(client, client.status(), trust)
         self.assertEqual(
             cache.pin(workspace, "first", trust, online=False)["release_seq"], 1
@@ -362,14 +362,16 @@ class SkillBridgeTests(unittest.TestCase):
 
         self._publish(server, key, seq=1)
         first = cache.sync(client, client.status(), trust)
-        original = pin("first")
+        original = pin("first", "--batch", "b1")
         self.assertEqual(original["manifest_hash"], first.manifest_hash)
         self.assertEqual(
             pin("first", "--batch", "b1", "--problem-version", "1"), original
         )
         for name, args in [
+            ("first", []),
             ("first", ["--batch", "b2"]),
             ("next", ["--batch", "b2"]),
+            ("updated", ["--batch", "b1", "--problem-version", "2"]),
             ("updated", ["--problem-version", "2"]),
         ]:
             blocked = pin(name, *args, expected=1)
@@ -390,10 +392,17 @@ class SkillBridgeTests(unittest.TestCase):
             ("updated", ["--problem-version", "2"]),
         ]:
             self.assertEqual(pin(name, *args)["manifest_hash"], latest.manifest_hash)
-        self.assertEqual(pin("first"), original)
-        self.assertEqual(
-            pin("first", "--batch", "b2", expected=1)["source"], "needs_review"
-        )
+        second = pin("first")
+        self.assertEqual(second["batch_id"], "b2")
+        self.assertEqual(second["manifest_hash"], latest.manifest_hash)
+        self.assertEqual(pin("first", "--batch", "b2"), second)
+        self.assertEqual(pin("first", "--batch", "b1"), original)
+        self._publish(server, key, seq=4, offline_scope="general")
+        changed = cache.sync(client, client.status(), trust)
+        updated = pin("first", "--problem-version", "2")
+        self.assertEqual(updated["manifest_hash"], changed.manifest_hash)
+        self.assertEqual(pin("first"), second)
+        self.assertEqual(pin("first", "--batch", "b1"), original)
 
     def test_cross_batch_pins_verify_files_and_signed_scope_before_use(self):
         server, client = self._http()
@@ -419,7 +428,7 @@ class SkillBridgeTests(unittest.TestCase):
         server, client = self._http()
         cache, trust, private_key = self._cache()
 
-        self._publish(server, private_key, seq=1)
+        self._publish(server, private_key, seq=1, offline_scope="general")
         cache.sync(client, client.status(), trust)
         self._publish(server, private_key, seq=2, path="../INDEX.json")
         with self.assertRaisesRegex(ValueError, "file name"):
@@ -453,7 +462,13 @@ class SkillBridgeTests(unittest.TestCase):
         server, client = self._http()
         cache, trust, private_key = self._cache()
         content = b"# Synthetic family template\n"
-        self._publish(server, private_key, seq=1, families={"reduction-norm": content})
+        self._publish(
+            server,
+            private_key,
+            seq=1,
+            offline_scope="general",
+            families={"reduction-norm": content},
+        )
         cache.sync(client, client.status(), trust)
         pin = cache.pin(UUID(int=11), "synthetic-round", trust, online=True)
         family_path = (

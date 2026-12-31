@@ -10,7 +10,9 @@ version: "3.1.0"
 
 ## 开工和交接
 
-Hub v3.1 同一届按批次协作。先用 `wf_get_op_overview()` 确认批次。下文所有远程工具显式传 `batch_id`，写入同时传该批次的 `revision`，过期时重新核对。以 `batch.evaluation_round_id` 和 `batch.problem_versions[op_slug]`（省略时为 1）确认阶段与题版。本机 CLI 对应 `--batch`、`--round`、`--problem-version`。每批每题版分开目录与缓存。通用知识按原条件与证据等级复用，跨批次查询的题目经验仅供参考。不同阶段不能直接比成绩。出现 `needs_recalibration` 时，按原审批流程复测或恢复黄金源码，取得本阶段带分 AC 后再显式校准。
+先用 `wf_get_op_overview()` 核对战队默认批次和 `batch.read_only`。切换后默认进入第二批 `b2`，初始公开 10 个点，共 50 个点。第一批 `b1` 归档后仅供查询和复盘。查历史时显式传 `batch_id="b1"`，禁止在只读批次领锁、预约、提测或写回。
+
+下文所有远程工具显式传 `batch_id`，写入同时传该批次的 `revision`，过期时重新核对。以 `batch.evaluation_round_id` 和 `batch.problem_versions[op_slug]`（省略时为 1）确认阶段与题版。本机 CLI 对应 `--batch`、`--round`、`--problem-version`。每批每题版分开目录与缓存。离线 `pin-round` 默认第二批初版，第二批只用签名通用快照。通用知识按原条件与证据等级复用，跨批次查询的题目经验仅供参考。不同阶段不能直接比成绩。出现 `needs_recalibration` 时，按原审批流程复测或恢复黄金源码，取得本阶段带分 AC 后再显式校准。
 
 1. 用 `wf_get_op_overview(op_slug)` 核对 latest、golden、previous_golden、在途单和备注。用 `wf_query_kb(op_slug, q)` 及 `wf_query_probes(op_slug)` 查证。只读分析、PMU、探针不领主线锁。
 2. 写主线才用 `wf_claim_task(op_slug, expected_parent_rev, golden_sha256)`。原样传入总览中的父版与摘要，首次为 0 和 null。每次长测前调用 `wf_heartbeat(op_slug, lock_id)`。锁过期或版本有变化就暂停，重新核对基线。

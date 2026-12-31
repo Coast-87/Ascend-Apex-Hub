@@ -1,12 +1,12 @@
-import { apiFetch, byId, clear, el, fmtRole, state } from './api.js?v=31';
-import { initHome, renderHome, loadOverview } from './home.js?v=31';
-import { initWelcome, renderWelcome, openFeed } from './welcome.js?v=31';
-import { initWelcomeClock } from './welcome-clock.js?v=31';
-import { initProfile } from './modals.js?v=31';
-import { renderLibrary } from './kb.js?v=31';
-import { renderCompute } from './ledger.js?v=31';
-import { bootBatches, refreshBatches } from './batches.js?v=31';
-import { renderSettings } from './settings.js?v=31';
+import { apiFetch, byId, clear, el, fmtRole, state } from './api.js?v=32';
+import { initHome, renderHome, loadOverview } from './home.js?v=32';
+import { initWelcome, renderWelcome, openFeed } from './welcome.js?v=32';
+import { initWelcomeClock } from './welcome-clock.js?v=32';
+import { initProfile } from './modals.js?v=32';
+import { renderLibrary } from './kb.js?v=32';
+import { renderCompute } from './ledger.js?v=32';
+import { bootBatches, refreshBatches } from './batches.js?v=32';
+import { renderSettings } from './settings.js?v=32';
 
 const THEME_KEY = 'apex-theme';
 const VIEW_TITLES = {
@@ -52,8 +52,9 @@ function rememberView(target) {
   }
   const known = views.includes(lastView) && lastView !== 'welcome';
   const resume = byId('aw-resume');
-  resume.querySelector('span').textContent = known ? '继续上次工作' : '进入战队总览';
-  resume.title = known ? '继续上次工作 · ' + VIEW_TITLES[lastView] : '进入战队总览';
+  const label = state.batch.read_only ? '继续上次复盘' : '继续上次工作';
+  resume.querySelector('span').textContent = known ? label : '进入战队总览';
+  resume.title = known ? label + ' · ' + VIEW_TITLES[lastView] : '进入战队总览';
   resume.onclick = () => activateView(known ? lastView : 'home');
 }
 
@@ -142,10 +143,12 @@ async function activateView(name, opts = {}) {
     {
       kb: '按算子、硬件机制和踩坑禁区检索实测结论。',
       compute: '各批次共用每日配额和 910B 卡池，提测流水按批次查看。',
-      settings: '管理成员权限、赛事策略和源码访问记录。',
+      settings: state.batch.read_only
+        ? '查看成员权限、赛事策略和源码访问记录。'
+        : '管理成员权限、赛事策略和源码访问记录。',
     }[target] || '';
   byId('page-error').hidden = true;
-  byId('btn-open-onboard').hidden = target === 'settings';
+  byId('btn-open-onboard').hidden = target === 'settings' || state.batch.read_only;
   if (target === 'welcome') clock.start(opts.refresh);
   else {
     clock.stop();
@@ -153,8 +156,7 @@ async function activateView(name, opts = {}) {
   }
   const fresh = () => id === request;
   try {
-    await loadOverview(fresh);
-    if (!fresh()) return;
+    if (!(await loadOverview(fresh)) || !fresh()) return;
     byId('sse-dot').className = '';
     byId('sse-label').textContent = '已同步';
     renderHome();

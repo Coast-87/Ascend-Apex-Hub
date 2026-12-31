@@ -1,4 +1,4 @@
-import { apiFetch, byId, el, state } from './api.js?v=31';
+import { apiFetch, byId, el, state } from './api.js?v=32';
 
 const minute = 60_000;
 const defaultCity = 'shenzhen';

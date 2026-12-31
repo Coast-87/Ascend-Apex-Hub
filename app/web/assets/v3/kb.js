@@ -19,15 +19,15 @@ import {
   state,
   tabs,
   tagEl,
-} from './api.js?v=31';
+} from './api.js?v=32';
 import {
   batchName,
   currentVersion,
   contextLabel,
   roundChoices,
   versionChoices,
-} from './batches.js?v=31';
-import { prepareSubmission } from './ledger.js?v=31';
+} from './batches.js?v=32';
+import { prepareSubmission } from './ledger.js?v=32';
 
 const categories = { operator: '算子', hardware: '硬件机制', pitfall: '踩坑禁区' };
 
@@ -125,7 +125,7 @@ function knowledgeItem(item, pending, reload) {
     card.append(el('b', 'c-muted', name), el('p', 'lines', value));
   }
   card.append(el('small', 'c-muted', [item.author, fmtRelativeAge(item.created_at)].join(' · ')));
-  if (pending) {
+  if (pending && canWrite() && state.isCaptain) {
     const review = (approve) =>
       edit(
         approve ? '发布知识' : '驳回候选',
@@ -313,7 +313,7 @@ function probeItem(item, reload) {
   const summary = row(
     el('strong', '', item.op_slug),
     el('small', 'c-muted', contextLabel(item)),
-    !item.is_current && tagEl('历史记录，只读', 'c-orange'),
+    (!item.is_current || state.batch.read_only) && tagEl('历史记录，只读', 'c-orange'),
     tagEl(
       { reserved: '预约中', completed: '已回填', expired: '已过期' }[item.status],
       item.status === 'completed' ? 'c-green' : 'c-muted',
@@ -454,7 +454,7 @@ export function renderLibrary() {
       {
         kb: '知识库',
         probes: state.batch.mode === 'public' ? '逐点实测' : '探针事实',
-        skills: '技能包',
+        ...(!state.batch.read_only && { skills: '技能包' }),
       },
       null,
       (key, pane) => {

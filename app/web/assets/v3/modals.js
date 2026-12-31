@@ -1,4 +1,4 @@
-import { apiFetch, byId, fmtRole, showToast, state } from './api.js?v=31';
+import { apiFetch, byId, fmtRole, showToast, state } from './api.js?v=32';
 
 export function openProfileModal() {
   const user = state.me?.user || {};

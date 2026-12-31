@@ -50,7 +50,7 @@ mcp_server = FastMCP(
 def _scoped_session(
     required_scope: str | None = "knowledge:read",
     *,
-    batch_id: str = "b1",
+    batch_id: str | None = None,
     revision: int | None = None,
 ) -> Iterator[tuple[Session, Principal]]:
     ctx = _mcp_context.get()
@@ -297,10 +297,10 @@ def create_mcp_asgi_app(app_state_getter: Callable[[], Any]) -> AuthenticatedMcp
 @mcp_server.tool()
 def wf_get_op_overview(
     op_slug: facts.Slug | None = None,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     problem_version_id: facts.Version | None = None,
 ) -> dict[str, Any]:
-    """查看批次、评测阶段、题目版本、父版和写锁。省略题号列出所有批次，写入前核对 batch.revision。"""
+    """查看批次、评测阶段、题目版本、父版和写锁。省略批次时进入战队默认批次。省略题号列出所有批次，写入前核对 batch.read_only 和 batch.revision。"""
     with _scoped_session(batch_id=batch_id) as (db, p):
         summary = dashboard.dashboard_summary(db, p)
         if op_slug:
@@ -329,7 +329,7 @@ def wf_query_kb(
     op_slug: Annotated[str, Field(max_length=96)] = "",
     q: Annotated[str, Field(max_length=500)] = "",
     category: facts.Category | None = None,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     applicability: facts.KnowledgeView = "current",
     problem_version_id: facts.Version | None = None,
 ) -> dict[str, Any]:
@@ -349,7 +349,7 @@ def wf_query_kb(
 @mcp_server.tool()
 def wf_query_probes(
     op_slug: str = "",
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     evaluation_round_id: facts.Version | None = None,
     problem_version_id: facts.Version | None = None,
 ) -> dict[str, Any]:
@@ -363,7 +363,7 @@ def wf_claim_task(
     op_slug: facts.Slug,
     expected_parent_rev: int,
     golden_sha256: str | None,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """领取单题唯一写锁。首次父版为 0，黄金 SHA 为 null。"""
@@ -378,7 +378,7 @@ def wf_claim_task(
 def wf_heartbeat(
     op_slug: facts.Slug,
     lock_id: UUID,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """续期本人写锁，查询不会延长租约。"""
@@ -394,7 +394,7 @@ def wf_release_task(
     op_slug: facts.Slug,
     lock_id: UUID,
     handoff: str,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """交接时写明版本、下一步和风险，不超过 10 行。"""
@@ -410,7 +410,7 @@ def wf_reserve_probe(
     op_slug: facts.Slug,
     hypothesis: str = "",
     check: dict | None = None,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """预约独立壳探针。已有预约时通过 check 提供含 reservation_id 的预检参数，只检查合规性。"""
@@ -431,7 +431,7 @@ def wf_reserve_probe(
 def wf_sync_submission(
     action: Literal["report", "promote"],
     body: dict,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """report 补录本 Agent 经统一 CLI 授权的提测回执。promote 需 op_slug、lock_id 和父版校验，显式推进黄金版。"""
@@ -452,7 +452,7 @@ def wf_sync_submission(
 def wf_submit_fact(
     kind: Literal["knowledge", "probe"],
     body: dict,
-    batch_id: batches.BatchId = "b1",
+    batch_id: batches.BatchId | None = None,
     revision: facts.Version = 1,
 ) -> dict[str, Any]:
     """提交通用或批次知识候选。预约回填按模式传 points 与 conclusion，或隐藏分布的观测与桶图。"""

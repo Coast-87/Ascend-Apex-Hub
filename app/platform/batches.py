@@ -67,6 +67,7 @@ def describe(row):
     return dict(
         batch_id=row.batch_id if row else "b1",
         name=row.name if row else "第一批",
+        read_only=row.read_only if row else False,
         revision=row.revision if row else 1,
         mode=row.mode if row else "hidden",
         evaluation_round_id=rounds[-1]["evaluation_round_id"],
@@ -105,7 +106,18 @@ def _changed():
     )
 
 
-def select_batch(db, p, batch_id="b1", *, revision=None, round_id=None, write=False):
+def select_batch(
+    db,
+    p,
+    batch_id=None,
+    *,
+    revision=None,
+    round_id=None,
+    write=False,
+    require_revision=True,
+):
+    if batch_id is None:
+        batch_id = facts.default_batch_id(db, p)
     if not re.fullmatch(BATCH_PATTERN, batch_id):
         raise ApiError(422, "INVALID_BATCH", "批次标识无效")
     selected = replace(p, batch_id=batch_id)
@@ -116,11 +128,13 @@ def select_batch(db, p, batch_id="b1", *, revision=None, round_id=None, write=Fa
     if row is None and batch_id != "b1":
         raise ApiError(404, "BATCH_NOT_FOUND", "该批次不存在")
     info = describe(row)
+    if write and info["read_only"]:
+        raise ApiError(409, "BATCH_READ_ONLY", "该批次已归档，仅供查询和复盘")
     if (revision is not None and str(revision) != str(info["revision"])) or (
         round_id is not None and str(round_id) != str(info["evaluation_round_id"])
     ):
         _changed()
-    if write and revision is None and info["revision"] != 1:
+    if write and require_revision and revision is None and info["revision"] != 1:
         _changed()
     return replace(
         selected,
@@ -139,7 +153,7 @@ def select_batch(db, p, batch_id="b1", *, revision=None, round_id=None, write=Fa
 
 def from_request(db, p, request, endpoint):
     headers = request.headers
-    batch = headers.get("X-Apex-Batch", "b1")
+    batch = headers.get("X-Apex-Batch")
     # Finished receipts can arrive late, including a missing score. These paths
     # use the immutable reservation's batch/agent, never a fresh operator state.
     reconcile = endpoint in {"request_status", "report", "not_received"}
@@ -150,9 +164,11 @@ def from_request(db, p, request, endpoint):
         batch,
         revision=None if reconcile else headers.get("X-Apex-Revision"),
         round_id=None if reconcile else headers.get("X-Apex-Round"),
-        write=write
-        and not reconcile
-        and endpoint not in {"cookie", "device", "save_policy", "search"},
+        # Reference lookup begins a new local submission. Historical source
+        # and evidence downloads are separate, read-only ledger endpoints.
+        write=(write and endpoint != "search") or endpoint == "get_reference",
+        require_revision=not reconcile
+        and endpoint not in {"cookie", "device", "save_policy", "get_reference"},
     )
 
 
@@ -182,7 +198,7 @@ def create(db, p, body):
 
 def change(db, p, batch_id, revision, body, op_slug=None):
     _lock(db, p, batch_id, exclusive=True)
-    actor = select_batch(db, p, batch_id, revision=revision)
+    actor = select_batch(db, p, batch_id, revision=revision, write=True)
     if revision is None:
         _changed()
     row = facts.workspace(db, actor, lock=True)

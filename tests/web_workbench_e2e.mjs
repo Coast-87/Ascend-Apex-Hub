@@ -55,11 +55,19 @@ if (env.APEX_SYNTHETIC_ORIGIN || env.APEX_SYNTHETIC_LOGIN) {
         assert.ok(response.ok(), endpoint);
         await page.locator('#modal-edit').waitFor({ state: 'hidden' });
       };
+      const login = async ({ username, password }) => {
+        await page.locator('#login-username').fill(username);
+        await page.locator('#login-password').fill(password);
+        await page.locator('#login-submit').click();
+        await page.locator('#aw-count').waitFor();
+      };
+      const logout = async () => {
+        await page.locator('#btn-open-profile').click();
+        await click('退出账号');
+        await page.locator('#login-username').waitFor();
+      };
       await page.goto(url.origin + '/login');
-      await page.locator('#login-username').fill(creds.username);
-      await page.locator('#login-password').fill(creds.password);
-      await page.locator('#login-submit').click();
-      await page.locator('#aw-count').waitFor();
+      await login(creds);
       assert.equal((await page.locator('#aw-team').textContent()).trim(), 'synthetic');
       assert.equal(await page.locator('nav [role=tab]').count(), 5);
       await click('赛况速览');
@@ -367,6 +375,131 @@ if (env.APEX_SYNTHETIC_ORIGIN || env.APEX_SYNTHETIC_LOGIN) {
       await nav('kb');
       await click('探针事实');
       await item.locator('progress').first().waitFor();
+      if (env.APEX_SYNTHETIC_SWITCHED_LOGIN) {
+        const switched = JSON.parse(await readFile(env.APEX_SYNTHETIC_SWITCHED_LOGIN, 'utf8'));
+        await logout();
+        await login(switched);
+        assert.equal(await batch.inputValue(), 'b2');
+        assert.match(await page.locator('#round-label').textContent(), /阶段 1.*10\/50/);
+        // Simulate the old entry's implicit b1 preference on a pre-handover tab.
+        await page.evaluate(() => {
+          history.replaceState({ workspace: history.state.workspace, batch: 'b1' }, '');
+        });
+        await page.reload();
+        await page.locator('#aw-count').waitFor();
+        assert.equal(await batch.inputValue(), 'b2');
+        await nav('home');
+        await click('编辑公告');
+        await fill('text', '第二批公告');
+        await save('/dashboard/announcement');
+        await page.locator('#announcement').getByText('第二批公告').waitFor();
+
+        // Only the two initial reads simulate a tab left open before the switch.
+        // Its real write must stay pinned to b1, fail and never replay against b2.
+        const old = await context.newPage();
+        old.setDefaultTimeout(8000);
+        await old.route(
+          '**/api/v1/batches',
+          async (route) => {
+            const response = await route.fetch();
+            const first = (await response.json()).items.find((b) => b.batch_id === 'b1');
+            await route.fulfill({
+              response,
+              json: { items: [{ ...first, read_only: false }], default_batch_id: 'b1' },
+            });
+          },
+          { times: 1 },
+        );
+        await old.route(
+          '**/api/v1/dashboard',
+          async (route) => {
+            const response = await route.fetch();
+            const json = await response.json();
+            json.batch.read_only = false;
+            await route.fulfill({ response, json });
+          },
+          { times: 1 },
+        );
+        await old.goto(url.origin + '/manage#home');
+        await old.locator('#edit-announcement').click();
+        await old.locator('#edit-form [name="text"]').fill('失效的第一批草稿');
+        const [denied] = await Promise.all([
+          old.waitForResponse('**/api/v1/dashboard/announcement'),
+          old.locator('#edit-submit').click(),
+        ]);
+        assert.equal(denied.request().headers()['x-apex-batch'], 'b1');
+        assert.equal(denied.status(), 409);
+        assert.equal((await denied.json()).code, 'BATCH_READ_ONLY');
+        await old.locator('#edit-error').filter({ hasText: '已转为只读' }).waitFor();
+        await old.keyboard.press('Escape');
+        await old.locator('#retry-page').click();
+        await old.locator('#announcement').getByText('第二批公告').waitFor();
+        assert.equal(await old.locator('#batch-switcher').inputValue(), 'b2');
+        await old.close();
+
+        const noActions = async (names) => {
+          for (const name of names)
+            assert.equal(await page.getByRole('button', { name, exact: true }).count(), 0, name);
+        };
+        const archive = page.locator('#batch-archive');
+        await Promise.all([page.waitForEvent('load'), batch.selectOption('b1')]);
+        await archive.getByText(/第一批只读/).waitFor();
+        await page.reload();
+        await archive.waitFor();
+        assert.equal(await batch.inputValue(), 'b1');
+        await page.locator('.op-name').filter({ hasText: slug }).click();
+        await page.locator('#dr-body').getByText('历史批次，只读').waitFor();
+        await noActions(['编辑备注', '领取写锁', '主号提测', '推进黄金版', '回滚至黄金版']);
+        await page.keyboard.press('Escape');
+        await noActions(['编辑公告', '同步榜单', '接入向导']);
+        await nav('kb');
+        await page.locator('#view-kb select[aria-label="审核状态"]').selectOption('pending');
+        await page.locator('#view-kb summary').filter({ hasText: '第一批待审结论' }).click();
+        await noActions(['提交知识', '审核发布', '驳回', '接入向导']);
+        await click('探针事实');
+        await page.locator('#view-kb select[aria-label="算子"]').selectOption(slug);
+        await page.locator('.probe').filter({ hasText: '第一批预约' }).waitFor();
+        await noActions(['预约探针', '回填结果', '探针号提测']);
+        await nav('compute');
+        await page.locator('#view-compute select[aria-label="轨道"]').selectOption('main');
+        await page.locator('#view-compute').getByText('没有匹配的提测记录').waitFor();
+        await nav('settings');
+        await page.locator('#view-settings select[aria-label="源码授权算子"]').selectOption(slug);
+        await page.locator('#view-settings').getByText('未授权', { exact: true }).waitFor();
+        await noActions(['授权读取', '收回授权', '更改角色', '邀请成员', '接入向导']);
+        await click('赛事策略');
+        await page.locator('#batch-management').waitFor();
+        await noActions([
+          '开始下一阶段',
+          '创建题目新版',
+          '新建赛题批次',
+          '修改策略',
+          '绑定队名与题目',
+          '登记可信参考',
+        ]);
+        await click('查看旧平台历史');
+        await page.locator('#edit-body summary').filter({ hasText: slug }).click();
+        await page
+          .locator('#edit-body')
+          .getByText(/synthetic-v2-receipt/)
+          .waitFor();
+        await page.keyboard.press('Escape');
+        await screenshot('archived');
+        await page.setViewportSize({ width: 390, height: 844 });
+        const archivedPicker = await page.locator('#batch-picker').boundingBox();
+        const personal = await page.locator('.personal').boundingBox();
+        assert.ok(archivedPicker.x + archivedPicker.width <= personal.x);
+        await screenshot('archived-mobile');
+        await Promise.all([page.waitForEvent('load'), click('切回第二批')]);
+        await batch.waitFor();
+        assert.equal(await batch.inputValue(), 'b2');
+        await page.getByRole('button', { name: '开始下一阶段' }).waitFor();
+        await Promise.all([page.waitForEvent('load'), batch.selectOption('b1')]);
+        await archive.waitFor();
+        await logout();
+        await login(switched);
+        assert.equal(await batch.inputValue(), 'b2');
+      }
       assert.deepEqual(failures, []);
     } finally {
       await browser.close();

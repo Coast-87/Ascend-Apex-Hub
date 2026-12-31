@@ -121,15 +121,26 @@ def name(p):
     return p.display_name or p.username or str(p.agent_id)
 
 
+def default_batch_id(db, p):
+    # Only the explicit handover closes b1. Merely creating another batch does
+    # not redirect requests for an existing team or affect other workspaces.
+    archived = db.scalar(
+        select(Workspace.read_only).filter_by(**scope(p), batch_id="b1")
+    )
+    return "b2" if archived else "b1"
+
+
 def workspace(db, p, *, lock=False, shared=False):
-    # The existing first-batch row owns the account-wide Cookie warning window.
-    key = {**scope(p), "batch_id": "b1" if shared else p.batch_id}
+    # The writable default owns the single account-wide Cookie warning window.
+    key = {**scope(p), "batch_id": default_batch_id(db, p) if shared else p.batch_id}
     query = select(Workspace).filter_by(**key)
     if lock:
         # The maintenance role can lock existing rows but cannot insert.
         query = query.with_for_update().execution_options(populate_existing=True)
         existing = db.scalar(query)
         if existing is not None:
+            if existing.read_only:
+                raise ApiError(409, "BATCH_READ_ONLY", "该批次已归档，仅供查询和复盘")
             return existing
         db.execute(
             insert(Workspace)

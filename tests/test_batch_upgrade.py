@@ -194,7 +194,7 @@ def test_upgrade_preserves_first_batch_and_enforces_pointer_lineage(
         before = snapshot(db, old)
         assert len(before) == 10 and all(before.values())
 
-    upgrade("0041_competition_batches")
+    upgrade("0042_workspace_read_only")
     with Session(engine) as db, db.begin():
         assert snapshot(db, old) == before
         db.execute(text("SET LOCAL ROLE apex_hub_api"))

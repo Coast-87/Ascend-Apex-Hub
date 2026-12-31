@@ -17,9 +17,9 @@ import {
   state,
   table,
   tagEl,
-} from './api.js?v=31';
+} from './api.js?v=32';
 
-import { contextLabel, currentVersion, roundChoices, versionChoices } from './batches.js?v=31';
+import { contextLabel, currentVersion, roundChoices, versionChoices } from './batches.js?v=32';
 
 const tracks = { main: '主号', probe: '探针号' };
 const kinds = { first: '首提', retest: '复测', retry: '重试' };
@@ -99,6 +99,7 @@ export function evidenceButton(id) {
 }
 
 export function submissionContext(op, batch) {
+  if (batch.read_only) throw Error('历史批次只读，不能提测。');
   const context = {
     batch_id: batch.batch_id,
     evaluation_round_id: batch.evaluation_round_id,

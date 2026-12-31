@@ -150,6 +150,179 @@ def test_shell_requires_every_line_in_place_and_in_order():
             cli.check_shell(candidate, [SRC, extra], profile)
 
 
+@pytest.mark.parametrize(
+    "default,explicit", [("b1", None), ("b2", None), ("b2", "b1"), ("b2", "b2")]
+)
+def test_cli_pins_reference_batch_without_reading_catalog(
+    tmp_path, monkeypatch, default, explicit
+):
+    origin = "https://synthetic.invalid"
+    monkeypatch.setenv("APEX_HUB_URL", origin)
+    monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
+    monkeypatch.setattr(
+        cli,
+        "read_identity",
+        lambda path: (UID, datetime.now(UTC) + timedelta(hours=2), ""),
+    )
+    selected = explicit or default
+    for path, content in FILES.items():
+        file = tmp_path / path
+        file.parent.mkdir()
+        file.write_bytes(content.encode())
+    tests = tmp_path / "tests.json"
+    tests.write_text('{"synthetic":true}')
+    calls = []
+
+    def request(url, headers, data=None):
+        calls.append(url)
+        if url == origin + REF_PATH + "?track=main":
+            assert headers.get("X-Apex-Batch") == explicit
+            assert data is None
+            return {
+                **REFERENCE,
+                "batch_id": selected,
+                "evaluation_round_id": 1,
+                "problem_version_id": 1,
+                "revision": 4,
+                "references": [list(cli.fingerprints({SRC: PUBLIC}, [SRC]))],
+                "windows": [],
+                "reference_sha256": "0" * 64,
+            }
+        assert url == origin + API + "/submissions/check"
+        assert headers["X-Apex-Batch"] == selected
+        assert headers["X-Apex-Revision"] == "4"
+        assert headers["X-Apex-Round"] == "1"
+        assert data["confirm_submit"] is False
+        return {"allowed": True}
+
+    monkeypatch.setattr(cli, "request", request)
+    args = [
+        "--track",
+        "main",
+        "--op",
+        OP,
+        "--project",
+        str(tmp_path),
+        "--tests",
+        str(tests),
+        "--git-parent",
+        "a" * 40,
+    ]
+    if explicit:
+        args += ["--batch", explicit]
+    assert cli.main(args) == 0
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("code", ["BATCH_READ_ONLY", "BATCH_CHANGED"])
+def test_cli_does_not_fallback_or_submit_when_reference_is_unusable(
+    monkeypatch, capsys, code
+):
+    origin = "https://synthetic.invalid"
+    monkeypatch.setenv("APEX_HUB_URL", origin)
+    monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
+    monkeypatch.setenv("APEX_EDGE_JUDGE_KIND", "main")
+    monkeypatch.setattr(
+        cli,
+        "read_identity",
+        lambda path: (UID, datetime.now(UTC) + timedelta(hours=2), ""),
+    )
+    calls = []
+
+    def request(url, headers, data=None):
+        calls.append(url)
+        assert url == origin + REF_PATH + "?track=main"
+        assert headers["X-Apex-Batch"] == "b1"
+        if code == "BATCH_READ_ONLY":
+            raise cli.Rejected(code, "已归档")
+        return dict(
+            batch_id="b2", evaluation_round_id=1, problem_version_id=1, revision=1
+        )
+
+    monkeypatch.setattr(cli, "request", request)
+    args = [
+        "--track",
+        "main",
+        "--op",
+        OP,
+        "--batch",
+        "b1",
+        "--confirm-submit",
+        "--note",
+        "synthetic",
+    ]
+    assert cli.main(args) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == code
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        None,
+        {"batch_id": "b1", "evaluation_round_id": 2, "problem_version_id": 3},
+        {"batch_id": "b2", "evaluation_round_id": 3, "problem_version_id": 2},
+    ],
+)
+def test_resume_uses_only_original_batch_and_scope(tmp_path, monkeypatch, scope):
+    origin = "https://synthetic.invalid"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("APEX_HUB_URL", origin)
+    monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
+    monkeypatch.setattr(
+        cli,
+        "read_identity",
+        lambda path: (UID, datetime.now(UTC) + timedelta(hours=2), ""),
+    )
+    key = str(uuid4())
+    row_id = str(uuid4())
+    record = {
+        "request": key,
+        "body": {"op_slug": OP, "track": "main"},
+        "hub": origin,
+        "account": hashlib.sha256(UID.encode()).hexdigest()[:16],
+        "problem_id": REFERENCE["problem_id"],
+        "id": row_id,
+        "submission_id": "synthetic-pending",
+    }
+    if scope:
+        record["scope"] = scope
+    path = tmp_path / ".apex-submit" / f"{key}.json"
+    cli.backup(path, record)
+    original = scope or {
+        "batch_id": "b1",
+        "evaluation_round_id": 1,
+        "problem_version_id": 1,
+    }
+    calls = []
+
+    def request(url, headers, data=None):
+        calls.append(url)
+        if url == cli.JUDGE + "/api/submissions/synthetic-pending":
+            return {"status": "Pass", "score": 35}
+        assert headers["X-Apex-Batch"] == original["batch_id"]
+        assert headers["X-Apex-Round"] == str(original["evaluation_round_id"])
+        if url == origin + API + "/submissions/requests/" + key:
+            return {"id": row_id, "submission_id": "synthetic-pending"}
+        assert url == origin + API + "/submissions/report"
+        assert data["id"] == row_id
+        return data
+
+    monkeypatch.setattr(cli, "request", request)
+    args = ["--op", OP, "--track", "main", "--resume", key]
+    other = "b2" if original["batch_id"] == "b1" else "b1"
+    for flag, value in [
+        ("--batch", other),
+        ("--round", "4"),
+        ("--problem-version", "4"),
+    ]:
+        assert cli.main([*args, flag, value]) == 1
+        assert not calls
+        assert json.loads(path.read_bytes()) == record
+    assert cli.main(args) == 0
+    assert json.loads(path.read_bytes())["final"]["result"] == "AC"
+
+
 def test_resume_verifies_judge_identity_before_any_write(tmp_path, monkeypatch):
     monkeypatch.setenv("APEX_HUB_URL", "https://synthetic.invalid")
     monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
@@ -259,14 +432,25 @@ def test_sensitive_or_invalid_material_fails_closed(data):
         cli.validate_material(data)
 
 
-def test_web_bridge_accepts_only_bound_origin_and_operator(monkeypatch):
+@pytest.mark.parametrize("batch", [None, "b1", "b2"])
+def test_web_bridge_accepts_only_bound_origin_and_operator(monkeypatch, batch):
     origin = "https://synthetic.invalid"
     monkeypatch.setenv("APEX_HUB_URL", origin)
     monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
-    args = SimpleNamespace(op=OP, track="main")
+    args = SimpleNamespace(op=OP, track="main", batch=batch)
     submitted = []
 
+    def request(url, headers, data=None):
+        assert batch is None and "X-Apex-Batch" not in headers
+        assert url == origin + REF_PATH + "?track=main" and data is None
+        return dict(
+            batch_id="b2", evaluation_round_id=1, problem_version_id=1, revision=1
+        )
+
+    monkeypatch.setattr(cli, "request", request)
+
     def run(args, task, callback):
+        assert args.batch == (batch or "b2")
         submitted.append(task)
         callback({"submission_id": "synthetic-web"})
         return 200, {"status": "final"}
@@ -315,11 +499,15 @@ def test_web_bridge_accepts_only_bound_origin_and_operator(monkeypatch):
             assert post("https://different.invalid") == 403
             assert post(origin, op_slug="other") == 400
             assert post(origin, project="/other") == 400
-            assert post(origin, batch_id="b2") == 400
-            assert post(origin, evaluation_round_id=2) == 400
-            assert post(origin, problem_version_id=2) == 400
+            assert post(origin, batch_id="b2" if batch == "b1" else "b1") == 400
+            assert post(origin, batch_id=args.batch, evaluation_round_id=2) == 400
+            assert post(origin, batch_id=args.batch, problem_version_id=2) == 400
             assert post(origin, confirm_submit=False) == 400
-            assert post(origin) == 200
+            if args.batch == "b2":
+                assert post(origin) == 400
+                assert post(origin, batch_id=args.batch) == 200
+            else:
+                assert post(origin) == 200
             assert len(submitted) == 1
         finally:
             server.shutdown()

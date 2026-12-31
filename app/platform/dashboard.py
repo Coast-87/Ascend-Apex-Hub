@@ -223,6 +223,8 @@ def _status_row(db, p):
 
 def sync_board(db, p):
     row = facts.workspace(db, p)
+    if row and row.read_only:
+        raise ApiError(409, "BATCH_READ_ONLY", "该批次已归档，仅供查询和复盘")
     if not row or not row.team_name:
         raise ApiError(409, "BOARD_UNBOUND", "请先绑定榜单队名")
     team_name = row.team_name
@@ -236,6 +238,7 @@ def sync_board(db, p):
     row = _status_row(db, p)
     if (
         not row
+        or row.read_only
         or row.revision != revision
         or row.team_name != team_name
         or row.ops != ops
@@ -271,17 +274,18 @@ def maintenance(engine):
                 Workspace.team_id,
                 Workspace.team_name,
                 Workspace.batch_id,
-            )
+            ).where(Workspace.read_only.is_(False))
         ).all()
     for space, team, bound, batch_id in teams:
         p = Principal(
             UUID(int=0), space, team, frozenset(), display_name="Hub", batch_id=batch_id
         )
         try:
-            if batch_id == "b1":
-                with Session(engine) as db, db.begin():
+            with Session(engine) as db, db.begin():
+                if batch_id == facts.default_batch_id(db, p):
                     row = _status_row(db, p)
-                    facts.warn_cookie(db, p, row, datetime.now(UTC))
+                    if row and not row.read_only:
+                        facts.warn_cookie(db, p, row, datetime.now(UTC))
             if bound:
                 with Session(engine) as db:
                     sync_board(db, p)
@@ -302,7 +306,7 @@ def dashboard_summary(db, p):
         if row and board
         else []
     )
-    shared = row if p.batch_id == "b1" else facts.workspace(db, p, shared=True)
+    shared = facts.workspace(db, p, shared=True)
     past = next(
         (
             x

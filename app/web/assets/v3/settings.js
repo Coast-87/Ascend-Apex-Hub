@@ -19,9 +19,9 @@ import {
   state,
   table,
   tabs,
-} from './api.js?v=31';
-import { batchManagement, versionChoices } from './batches.js?v=31';
-import { auditPane } from './ledger.js?v=31';
+} from './api.js?v=32';
+import { batchManagement, versionChoices } from './batches.js?v=32';
+import { auditPane } from './ledger.js?v=32';
 
 const roles = { reader: '只读成员', contributor: '队员', maintainer: '队长' };
 
@@ -82,9 +82,10 @@ function invitePanel(invites, reload) {
 
 async function membersPane(pane) {
   const captain = state.isCaptain;
+  const manage = captain && canWrite();
   const [{ items }, invites] = await Promise.all([
     apiFetch('/api/v1/team/members'),
-    captain && apiFetch('/api/v1/invites'),
+    manage && apiFetch('/api/v1/invites'),
   ]);
   const reload = () => renderSettings('members');
   const slug = choices('源码授权算子', opOptions('选择授权算子'));
@@ -113,7 +114,8 @@ async function membersPane(pane) {
   };
   const render = () => {
     const labels = ['成员', '账号', '角色', '上次登录'];
-    if (captain) labels.push('角色管理', '源码权限');
+    if (manage) labels.push('角色管理');
+    if (captain) labels.push('源码权限');
     const rows = items.map((m) => {
       const cells = [
         m.display_name,
@@ -126,6 +128,12 @@ async function membersPane(pane) {
           m.display_name,
           button('复制用户 ID', () => copyText(m.user_id)),
         );
+        const selected = slug.value;
+        const allowed = grants.some((g) => g.op_slug === selected && g.user_id === m.user_id);
+        if (!manage) {
+          cells.push(!selected || m.disabled_at ? '—' : allowed ? '已授权' : '未授权');
+          return cells;
+        }
         const change = button('更改角色', () =>
           edit(
             '更改角色',
@@ -136,8 +144,6 @@ async function membersPane(pane) {
           ),
         );
         cells.push(m.is_current || m.disabled_at ? '—' : change);
-        const selected = slug.value;
-        const allowed = grants.some((g) => g.op_slug === selected && g.user_id === m.user_id);
         const action = allowed ? '收回授权' : '授权读取';
         cells.push(
           !selected || m.disabled_at
@@ -198,12 +204,12 @@ async function membersPane(pane) {
   const directory = panel('战队成员');
   if (captain)
     directory.append(
-      row(slug, version, el('span', 'c-muted', '仅对当前批次所选题版授予源码读取与导出权限。')),
+      row(slug, version, el('span', 'c-muted', '源码读取与导出授权仅适用于当前批次所选题版。')),
     );
   directory.append(members);
   render();
   pane.append(directory);
-  if (captain) pane.append(invitePanel(invites.items, reload));
+  if (manage) pane.append(invitePanel(invites.items, reload));
 }
 
 const boardGuidance =
@@ -362,7 +368,7 @@ async function policyPane(pane) {
         state.overview.ops.filter((o) => o.board_id).length +
         ' 题。',
     ),
-    el('p', 'c-muted', boardGuidance),
+    el('p', 'c-muted', state.batch.read_only ? '历史批次保留归档前的榜单记录。' : boardGuidance),
   );
   const safety = panel(
     '全队安全策略',
@@ -380,7 +386,7 @@ async function policyPane(pane) {
       ],
     ),
   );
-  if (state.isCaptain) {
+  if (state.isCaptain && canWrite()) {
     binding.append(
       row(
         button('绑定队名与题目', () => updateBoard(reload), 'btn-primary'),
@@ -498,7 +504,12 @@ export function renderSettings(selected = active) {
   const root = byId('view-settings');
   root.replaceChildren(
     tabs(
-      { members: '成员与权限', policy: '赛事策略', audit: '合规审计', connect: '接入向导' },
+      {
+        members: '成员与权限',
+        policy: '赛事策略',
+        audit: '合规审计',
+        ...(!state.batch.read_only && { connect: '接入向导' }),
+      },
       selected,
       (key, pane) => {
         active = key;

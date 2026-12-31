@@ -140,7 +140,7 @@ def stage(target: str | URL, *, confirm: str) -> dict[str, int]:
             _archive(conn, confirm)
             cfg = Config(str(ALEMBIC_INI))
             cfg.attributes["connection"] = conn
-            command.upgrade(cfg, "0041_competition_batches")
+            command.upgrade(cfg, "0042_workspace_read_only")
             return _project(conn)
     finally:
         engine.dispose()

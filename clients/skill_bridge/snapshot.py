@@ -16,6 +16,7 @@ from .protocol import canonical_json, release_file_path
 SHA256_HEX = re.compile(r"[a-f0-9]{64}")
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_FILES = 2048
+DEFAULT_BATCH = "b2"
 
 
 @dataclass(frozen=True)
@@ -299,7 +300,7 @@ class SnapshotCache:
         trust: TrustKey | None,
         *,
         online: bool,
-        batch_id: str = "b1",
+        batch_id: str = DEFAULT_BATCH,
         problem_version_id: int = 1,
     ) -> dict:
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", batch_id) or not _integer(
@@ -307,7 +308,12 @@ class SnapshotCache:
         ):
             raise ValueError("Invalid batch or problem version")
         require_general = (batch_id, problem_version_id) != ("b1", 1)
-        identity = (str(workspace_id), round_id)
+        # Legacy cache keys are bare UUIDs. Only an explicit b1/v1 review
+        # can read those pins. Other scopes share verified files, not pins.
+        namespace = str(workspace_id)
+        if require_general:
+            namespace = f"{batch_id}:{problem_version_id}:{workspace_id}"
+        identity = (namespace, round_id)
         with self._database() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             pin = connection.execute(
@@ -322,6 +328,8 @@ class SnapshotCache:
             state = {
                 "workspace_id": str(workspace_id),
                 "round_id": round_id,
+                "batch_id": batch_id,
+                "problem_version_id": problem_version_id,
                 "stale": not online,
             }
             if pin is None or pin[0] is None:

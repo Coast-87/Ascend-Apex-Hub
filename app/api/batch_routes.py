@@ -20,11 +20,15 @@ Reader = Annotated[Principal, Depends(require_scope("knowledge:read"))]
 
 @router.get("")
 def catalog(db: Database, p: Reader):
-    return {"items": batches.list_batches(db, p)}
+    return {
+        "items": batches.list_batches(db, p),
+        "default_batch_id": facts.default_batch_id(db, p),
+    }
 
 
 @router.post("", status_code=201)
-def create(body: batches.Create, db: Database, p: Maintainer):
+def create(body: batches.Create, db: Database, p: Maintainer, request: Request):
+    batches.from_request(db, p, request, "create")
     result = batches.create(db, p, body)
     db.commit()
     return result

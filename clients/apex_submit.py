@@ -26,6 +26,9 @@ JUDGE = "https://cannjudge.cn"
 TRACKS = ("main", "probe")
 KINDS = ("first", "retest", "retry", "restore")
 BIND = ("127.0.0.1", 17861)
+BATCH_ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+OP_SLUG = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}")
+LEGACY_SCOPE = {"batch_id": "b1", "evaluation_round_id": 1, "problem_version_id": 1}
 
 
 class Rejected(ValueError):
@@ -466,11 +469,27 @@ def verify_identity(data, sid, pid, user_hash, *, required):
 
 
 def competition(args):
+    default = None if getattr(args, "resume", None) else 1
     return {
-        "batch_id": getattr(args, "batch", "b1"),
-        "evaluation_round_id": getattr(args, "round", 1),
-        "problem_version_id": getattr(args, "problem_version", 1),
+        "batch_id": getattr(args, "batch", None),
+        "evaluation_round_id": getattr(args, "round", default),
+        "problem_version_id": getattr(args, "problem_version", default),
     }
+
+
+def matches_scope(expected, actual):
+    return (
+        isinstance(actual, dict)
+        and isinstance(actual.get("batch_id"), str)
+        and BATCH_ID.fullmatch(actual["batch_id"])
+        and all(
+            type(actual.get(key)) is int and actual[key] >= 1
+            for key in ("evaluation_round_id", "problem_version_id")
+        )
+        and all(
+            value is None or actual[key] == value for key, value in expected.items()
+        )
+    )
 
 
 class Submitter:
@@ -502,9 +521,10 @@ class Submitter:
     def hub(self, path, data=None, *, confirm=False):
         headers = {
             "Authorization": f"Bearer {self.token}",
-            "X-Apex-Batch": self.scope["batch_id"],
             "X-Apex-Round": str(self.scope["evaluation_round_id"]),
         }
+        if self.scope["batch_id"] is not None:
+            headers["X-Apex-Batch"] = self.scope["batch_id"]
         if self.revision is not None:
             headers["X-Apex-Revision"] = str(self.revision)
         if confirm:
@@ -517,6 +537,22 @@ class Submitter:
     def judge(self, path, data=None):
         return request(JUDGE + "/api/" + path, {"Cookie": self.cookies}, data)
 
+    def reference(self, op, track):
+        # The first read can use the team's default. Pin every subsequent call
+        # to the resolved batch, even if the default changes mid-submission.
+        profile = self.hub(f"/submissions/reference/{op}?track={track}")
+        if (
+            not matches_scope(self.scope, profile)
+            or type(profile.get("revision")) is not int
+            or profile["revision"] < 1
+        ):
+            raise Rejected(
+                "BATCH_CHANGED", "批次、评测阶段或题目版本已变化，请核对总览后重新预检"
+            )
+        self.scope["batch_id"] = profile["batch_id"]
+        self.revision = profile["revision"]
+        return profile
+
     def run(self, task, on_registered=None):
         args = self.args
         op = task["op_slug"]
@@ -524,7 +560,7 @@ class Submitter:
         if (
             track not in TRACKS
             or task["kind"] not in KINDS
-            or not re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", op)
+            or not OP_SLUG.fullmatch(op)
         ):
             raise Rejected("INVALID_TASK", "任务参数无效")
         path = args.session or Path.home() / ".cannjudge" / (
@@ -540,12 +576,7 @@ class Submitter:
             or os.environ.get("APEX_EDGE_JUDGE_KIND") != track
         ):
             raise Rejected("APPROVAL_REQUIRED", "实提需要明确审批说明和匹配的本机通道")
-        profile = self.hub(f"/submissions/reference/{op}?track={track}")
-        if any(profile.get(k) != v for k, v in self.scope.items()):
-            raise Rejected(
-                "BATCH_CHANGED", "批次、评测阶段或题目版本已变化，请核对总览后重新预检"
-            )
-        self.revision = profile["revision"]
+        profile = self.reference(op, track)
         if task["kind"] == "restore":
             if track != "main":
                 raise Rejected("TRACK_MISMATCH", "仅允许主线恢复")
@@ -600,7 +631,10 @@ class Submitter:
                 "code": err.code,
                 "cookie_expires_at": expiry.isoformat(),
             }
-            backup(self.directory / f"blocked-{uuid4()}.json", event)
+            backup(
+                self.directory / f"blocked-{uuid4()}.json",
+                {**event, "scope": self.scope},
+            )
             self.hub("/submissions/blocked", event)
             raise
         if not confirm:
@@ -654,19 +688,18 @@ class Submitter:
     def reconcile(self, key, user_hash, on_registered=None):
         path = self.directory / (str(UUID(str(key))) + ".json")
         record = json.loads(path.read_bytes())
+        original = record.get("scope", LEGACY_SCOPE)
         if (
             record["request"] != str(key)
-            or record.get(
-                "scope",
-                {"batch_id": "b1", "evaluation_round_id": 1, "problem_version_id": 1},
-            )
-            != self.scope
+            or not matches_scope(self.scope, original)
+            or original.keys() != self.scope.keys()
             or record["hub"] != self.origin
             or record["account"] != user_hash
             or record["body"]["track"] != self.args.track
             or record["body"]["op_slug"] != self.args.op
         ):
             raise Rejected("IDENTITY_CHANGED", "账号或工作空间不匹配")
+        self.scope = original.copy()
         if self.args.resume:
             status = self.hub(f"/submissions/requests/{key}")
             if record.get("id") and record["id"] != status["id"]:
@@ -818,7 +851,10 @@ def safe_run(args, task, on_registered=None):
 
 def local_handler(args):
     """A loopback bridge bound to exactly one configured project, lane, and Hub origin."""
-    origin = Submitter(args).origin
+    submitter = Submitter(args)
+    origin = submitter.origin
+    if submitter.scope["batch_id"] is None:
+        args.batch = submitter.reference(args.op, args.track)["batch_id"]
 
     class Bridge(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -879,15 +915,8 @@ def local_handler(args):
                 if not isinstance(task, dict):
                     raise ValueError()
                 # Pin the bridge to the exact batch, stage and version passed by the browser.
-                for key, expected in competition(args).items():
-                    supplied = task.pop(
-                        key,
-                        {
-                            "batch_id": "b1",
-                            "evaluation_round_id": 1,
-                            "problem_version_id": 1,
-                        }[key],
-                    )
+                for key, expected in submitter.scope.items():
+                    supplied = task.pop(key, LEGACY_SCOPE[key])
                     if type(expected) is not type(supplied) or supplied != expected:
                         raise ValueError()
                 if (
@@ -928,9 +957,13 @@ def local_handler(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Ascend Apex 本机提测，默认只预检")
     parser.add_argument("--op", required=True)
-    parser.add_argument("--batch", default="b1", help="批次 ID，默认 b1")
-    parser.add_argument("--round", type=int, default=1, help="评测阶段编号")
-    parser.add_argument("--problem-version", type=int, default=1, help="当前题目版本")
+    parser.add_argument("--batch", help="默认使用战队当前批次，对账时沿用原单批次")
+    parser.add_argument(
+        "--round", type=int, help="评测阶段编号，默认 1，对账时沿用原单"
+    )
+    parser.add_argument(
+        "--problem-version", type=int, help="题目版本，默认 1，对账时沿用原单"
+    )
     parser.add_argument("--track", choices=TRACKS, required=True)
     parser.add_argument("--kind", choices=KINDS, default="first")
     parser.add_argument("--lock-id")
@@ -955,11 +988,17 @@ def main(argv=None):
     )
     parser.add_argument("--note", default="")
     args = parser.parse_args(argv)
+    if not OP_SLUG.fullmatch(args.op):
+        parser.error("题目参数无效")
     if (
-        not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", args.batch)
-        or min(args.round, args.problem_version) < 1
+        (args.batch is not None and not BATCH_ID.fullmatch(args.batch))
+        or (args.round is not None and args.round < 1)
+        or (args.problem_version is not None and args.problem_version < 1)
     ):
         parser.error("批次、评测阶段或题目版本无效")
+    if not args.resume:
+        args.round = args.round or 1
+        args.problem_version = args.problem_version or 1
     if args.submission_id and not args.resume:
         parser.error("平台提交编号仅用于 --resume 对账")
     if args.confirm_not_received and (
@@ -973,8 +1012,10 @@ def main(argv=None):
                     f"本机提测服务已启动 {BIND[0]}:{BIND[1]}，批次 {args.batch}，阶段 {args.round}，题目 {args.op} v{args.problem_version}，通道 {args.track}"
                 )
                 httpd.serve_forever()
-        except (Rejected, OSError) as exc:
-            parser.error(exc.message if isinstance(exc, Rejected) else "端口不可用")
+        except Rejected as exc:
+            parser.error(exc.message)
+        except (OSError, ValueError):
+            parser.error("请核对 Hub 连接、可信模板和本机端口")
         return 0
     task = {
         "op_slug": args.op,

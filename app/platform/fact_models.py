@@ -52,6 +52,7 @@ class Workspace(Batched, TeamRow, Base):
     __tablename__ = "v3_workspaces"
     __table_args__ = (team_fk(), UniqueConstraint("space_id", "team_id", "batch_id"))
     name: Mapped[str] = mapped_column(String(64), server_default="第一批")
+    read_only: Mapped[bool] = mapped_column(server_default=text("false"))
     revision: Mapped[int] = mapped_column(server_default="1")
     mode: Mapped[str] = mapped_column(String(12), server_default="hidden")
     total_points: Mapped[int | None]

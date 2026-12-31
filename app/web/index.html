@@ -13,10 +13,10 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <script src="/manage/assets/summit-theme.js?v=2"></script>
-  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=31">
-  <link rel="stylesheet" href="/manage/assets/summit-home.css?v=31">
-  <link rel="stylesheet" href="/manage/assets/summit-welcome.css?v=31">
-  <script type="module" src="/manage/assets/v3/main.js?v=31"></script>
+  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=32">
+  <link rel="stylesheet" href="/manage/assets/summit-home.css?v=32">
+  <link rel="stylesheet" href="/manage/assets/summit-welcome.css?v=32">
+  <script type="module" src="/manage/assets/v3/main.js?v=32"></script>
 </head>
 <body>
   <div class="shell">
@@ -69,13 +69,14 @@
         </div>
       </div>
     </header>
+    <div id="batch-archive" role="status" hidden></div>
     <main class="stage" data-page="welcome">
         <header class="wrap topbar" hidden>
           <div class="page-heading">
             <h1 id="stage-title"></h1>
             <p id="stage-summary"></p>
           </div>
-          <button type="button" class="btn primary" id="btn-open-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
+          <button type="button" class="btn primary" id="btn-open-onboard" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
         </header>
         <div class="wrap load-error" id="page-error" role="alert" hidden>
           <span></span><button type="button" class="btn-link" id="retry-page">重新加载</button>
@@ -195,8 +196,8 @@
                 <div><span>待验收</span><strong id="kpi-pending">—</strong></div>
               </div>
               <div class="hero-actions">
-                <button type="button" class="btn primary" id="home-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
-                <button type="button" class="btn" id="btn-home-sync-board"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#refresh-cw"></use></svg><span>同步榜单</span></button>
+                <button type="button" class="btn primary" id="home-onboard" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
+                <button type="button" class="btn" id="btn-home-sync-board" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#refresh-cw"></use></svg><span>同步榜单</span></button>
                 <span id="home-sync-time" class="home-live" hidden></span>
               </div>
             </div>
@@ -246,7 +247,7 @@
               <div id="home-rank-summary"></div>
             </div>
             <div class="modal-foot">
-              <button type="button" class="btn-soft" id="btn-bind-team">绑定队名</button>
+              <button type="button" class="btn-soft" id="btn-bind-team" hidden>绑定队名</button>
             </div>
           </div>
         </div>

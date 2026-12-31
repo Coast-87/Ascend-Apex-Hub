@@ -13,10 +13,12 @@ PostgreSQL 是战队事实、源码和回执的权威存储。REST 与远程 MCP
 
 战队的 `v3_workspaces` 每批一行。身份、账号配额、截榜保护、Cookie 告警窗口和设备共用。公告、榜单绑定、题表、备注按批次维护。题目换版时保留原备注，可在旧版详情查看。平台总分直接读取累计值，趋势只比较同一批次修订下的样本。
 
-- `GET /api/v1/batches` 列出当前战队批次。第一批固定为 `b1`，默认隐藏分布、题版 1、阶段 1。队长用 `POST /api/v1/batches` 创建批次，传 `batch_id`、`name`、`mode`。选择 `public` 时还需累计公开点数 `public_points` 和总点数 `total_points`。
+- `GET /api/v1/batches` 返回当前战队的 `items` 和 `default_batch_id`。每项的 `read_only` 表示该批次是否只供查询和复盘。第一批固定为 `b1`，默认隐藏分布、题版 1、阶段 1。队长用 `POST /api/v1/batches` 创建批次，传 `batch_id`、`name`、`mode`。选择 `public` 时还需累计公开点数 `public_points` 和总点数 `total_points`。
 - 队长用 `POST /api/v1/batches/{batch_id}/rounds` 追加阶段，传 `label`。公开点模式须提供递增且不超过总数的 `public_points`。用 `POST /api/v1/batches/{batch_id}/ops/{op_slug}/versions` 为单题换版，传 `reason`。两项都要求 `X-Apex-Revision`。批次读取与一般写入在事务内持共享锁，保证同一次总览或检索使用同一修订。变更采用批次级事务锁，先核对在途提测，换版另核对该题写锁。
-- Dashboard、知识与探针、账本和提测 REST 请求用 `X-Apex-Batch` 选批，省略时始终选择 b1。建议同时传 `X-Apex-Round` 和 `X-Apex-Revision`。阶段和题版变更都会增加批次修订号。修订号超过 1 后，批次内写入必须携带当前修订号。过期请求返回 409，应重新核对总览。共享设备、Cookie 和配额策略可独立更新。回执对账按原批次、预扣和身份定位，允许延迟到达。
-- MCP 每个工具可传 `batch_id`，写入另传 `revision`。这两个参数默认为 b1 和 1。题版取 `batch.problem_versions[op_slug]`，未记录则为 1。评测阶段取 `batch.evaluation_round_id`。两者均独立于源码流水号和批次修订号。
+- Dashboard、知识与探针、账本和提测 REST 请求用 `X-Apex-Batch` 选批，省略时选择战队默认批次。建议同时传 `X-Apex-Round` 和 `X-Apex-Revision`。阶段和题版变更都会增加批次修订号。修订号超过 1 后，批次内写入必须携带当前修订号。过期请求返回 409，应重新核对总览。共享设备、Cookie 和配额策略可独立更新。回执对账按原批次、预扣和身份定位，允许延迟到达。
+- MCP 每个工具可传 `batch_id`，写入另传 `revision`。省略时分别使用战队默认批次和修订号 1。题版取 `batch.problem_versions[op_slug]`，未记录则为 1。评测阶段取 `batch.evaluation_round_id`。两者均独立于源码流水号和批次修订号。
+
+0042 为工作台增加 `read_only`。普通升级和手动创建批次均保留原选择。管理员[显式切换](first-batch.md#切换到第二批)后，第一批只读，默认进入第二批。REST 和 MCP 按请求取战队默认值，用户主动切批只影响当前标签页。旧客户端显式传 `b1` 的写入、启动提测的参考获取、改题版和改阶段返回 `409 BATCH_READ_ONLY`。第一批历史、知识检索、探针、流水和留证仍按原权限读取。审计照常记录。两批共用的 Cookie 告警窗口由默认工作台保存，后台跳过已归档批次的榜单刷新。数据库策略禁止运行账号改写已归档的工作台或变更只读标记。
 
 ## 写锁与版本账本
 

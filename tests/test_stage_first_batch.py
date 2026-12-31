@@ -151,7 +151,7 @@ def test_stage_keeps_history_and_identity(isolated_restore):
         assert load_snapshot(db, space, release_seq=1) == [entry]
         assert (
             db.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0041_competition_batches"
+            == "0042_workspace_read_only"
         )
         assert db.scalar(text("SELECT to_regclass('public.op_states')")) is None
         assert (
@@ -224,7 +224,7 @@ def test_normal_upgrade_blocked_and_failure_is_atomic(isolated_restore, monkeypa
     def fail_after_upgrade(conn):
         assert (
             conn.scalar(text("SELECT version_num FROM alembic_version"))
-            == "0041_competition_batches"
+            == "0042_workspace_read_only"
         )
         raise RuntimeError("projection failed")
 

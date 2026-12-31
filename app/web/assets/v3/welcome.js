@@ -1,7 +1,7 @@
-import { byId, el, fmtNum, fmtRelativeAge, state, svgEl, button } from './api.js?v=31';
-import { contextLabel } from './batches.js?v=31';
-import { openOpDrawer, samples, trend } from './home.js?v=31';
-import { requiresReview, reviewLabel, lockText } from './ledger.js?v=31';
+import { byId, el, fmtNum, fmtRelativeAge, state, svgEl, button } from './api.js?v=32';
+import { contextLabel } from './batches.js?v=32';
+import { openOpDrawer, samples, trend } from './home.js?v=32';
+import { requiresReview, reviewLabel, lockText } from './ledger.js?v=32';
 
 let navigate;
 let done = false;
@@ -151,6 +151,9 @@ export function openFeed() {
 
 function renderWork() {
   const box = byId('aw-tasks');
+  const archived = state.batch.read_only;
+  byId('aw-task-title').textContent = archived ? '交接与验收记录' : '写锁与待处理';
+  byId('aw-tabs').hidden = archived;
   box.replaceChildren();
   function add(title, info, symbol, run) {
     const item = button('', run, 'aw-task');
@@ -162,7 +165,7 @@ function renderWork() {
     item.append(mark, words, el('span', 'aw-do', '查看'));
     box.append(item);
   }
-  if (done) {
+  if (archived || done) {
     for (const e of state.overview.events.filter((e) =>
       ['handoff', 'golden_promoted', 'golden_recalibrated'].includes(e.action),
     )) {
@@ -196,7 +199,11 @@ function renderWork() {
   byId('aw-count').hidden = false;
   byId('aw-count').textContent = box.children.length;
   if (!box.children.length) {
-    const empty = el('div', 'aw-empty', done ? '暂无交接和新黄金版' : '当前没有写锁或待处理项');
+    const empty = el(
+      'div',
+      'aw-empty',
+      archived || done ? '暂无交接和新黄金版' : '当前没有写锁或待处理项',
+    );
     empty.append(button('查看战队总览', () => navigate('home'), ''));
     box.append(empty);
   }
@@ -221,7 +228,8 @@ function dailyBrief() {
     ),
   );
   const pending = state.ops.filter(requiresReview);
-  body.append(el('strong', '', `待处理 ${pending.length} 题`));
+  const label = state.batch.read_only ? '归档时待处理' : '待处理';
+  body.append(el('strong', '', `${label} ${pending.length} 题`));
   for (const op of pending)
     body.append(
       button(op.op_slug, () => {

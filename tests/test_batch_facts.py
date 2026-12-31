@@ -527,7 +527,11 @@ def test_stdio_batch_selection_stays_in_headers(monkeypatch):
     monkeypatch.setenv("APEX_HUB_TOKEN", "synthetic")
     monkeypatch.setenv("APEX_HUB_URL", "https://test.invalid")
     monkeypatch.setattr(mcp_bridge, "build_opener", lambda *args: opener)
-    for kwargs, expected in (({}, "b1"), ({"batch_id": "b2"}, "b2")):
+    for kwargs, expected in (
+        ({}, None),
+        ({"batch_id": "b1"}, "b1"),
+        ({"batch_id": "b2"}, "b2"),
+    ):
         mcp_bridge.kb_search(1, **kwargs)
         mcp_bridge.kb_get(UUID(int=1), 1, **kwargs)
         search, detail = [call.args[0] for call in opener.open.call_args_list[-2:]]

@@ -13,7 +13,7 @@ import {
   send,
   state,
   tagEl,
-} from './api.js?v=31';
+} from './api.js?v=32';
 
 export function batchName(id) {
   return state.batches.find((b) => b.batch_id === id)?.name || id;
@@ -65,8 +65,15 @@ function workspaceKey() {
   return [state.me.user.user_id, space_id, team_id].join('/');
 }
 
-function switchBatch(id, policy = false) {
-  history.replaceState({ workspace: workspaceKey(), batch: id, policy }, '');
+function rememberBatch(id, policy = false) {
+  history.replaceState(
+    { workspace: workspaceKey(), batch: id, defaultBatch: state.defaultBatchId, policy },
+    '',
+  );
+}
+
+function switchBatch(id, policy = !!document.querySelector('#batch-management')) {
+  rememberBatch(id, policy);
   document.querySelector('.shell').inert = true;
   location.reload();
 }
@@ -74,33 +81,61 @@ function switchBatch(id, policy = false) {
 function renderPicker() {
   const picker = byId('batch-switcher');
   const batch = state.batch;
-  picker.replaceChildren(...state.batches.map((item) => new Option(item.name, item.batch_id)));
+  picker.replaceChildren(
+    ...state.batches.map(
+      (item) => new Option(item.name + (item.read_only ? '（只读）' : ''), item.batch_id),
+    ),
+  );
   picker.value = batch.batch_id;
-  picker.onchange = () => switchBatch(picker.value, !!document.querySelector('#batch-management'));
+  picker.onchange = () => switchBatch(picker.value);
   const points =
     batch.mode === 'public' ? '　' + batch.public_points + '/' + batch.total_points + ' 点' : '';
   byId('round-label').textContent = '阶段 ' + batch.evaluation_round_id + points;
   byId('batch-picker').title =
     batch.name + ' (' + batch.batch_id + ')　' + byId('round-label').textContent;
   byId('batch-picker').hidden = false;
+  const archive = byId('batch-archive');
+  archive.hidden = !batch.read_only;
+  if (batch.read_only) {
+    archive.replaceChildren(
+      el('span', '', batch.name + '只读，仅供历史查询和复盘。'),
+      button(
+        '切回' + batchName(state.defaultBatchId),
+        () => switchBatch(state.defaultBatchId),
+        'btn-link',
+      ),
+    );
+  }
 }
 
 export async function bootBatches() {
-  const { items } = await apiFetch('/api/v1/batches');
+  const { items, default_batch_id = 'b1' } = await apiFetch('/api/v1/batches');
   state.batches = items;
-  const previous = history.state?.workspace === workspaceKey() ? history.state : null;
-  state.batch = items.find((b) => b.batch_id === (previous?.batch || 'b1')) || items[0];
-  if (!state.batch) throw Error('当前战队未登记任何赛题批次');
-  history.replaceState({ workspace: workspaceKey(), batch: state.batch.batch_id }, '');
+  state.defaultBatchId = default_batch_id;
+  // Older pages saved b1 even on a first visit. Only resume a selection made
+  // in this workspace under the same default, including an explicit archive view.
+  const previous = history.state;
+  const resume =
+    previous?.workspace === workspaceKey() && (previous.defaultBatch ?? 'b1') === default_batch_id;
+  state.batch =
+    (resume && items.find((b) => b.batch_id === previous.batch)) ||
+    items.find((b) => b.batch_id === default_batch_id);
+  if (!state.batch) throw Error('当前战队的默认赛题批次不可用');
+  rememberBatch(state.batch.batch_id);
   renderPicker();
-  return previous?.policy ? 'policy' : undefined;
+  return resume && previous.policy ? 'policy' : undefined;
 }
 
 export async function refreshBatches() {
-  const { items } = await apiFetch('/api/v1/batches');
+  const { items, default_batch_id = 'b1' } = await apiFetch('/api/v1/batches');
   const current = items.find((b) => b.batch_id === state.batch.batch_id);
-  if (!current || current.revision !== state.batch.revision) {
-    switchBatch(state.batch.batch_id, !!document.querySelector('#batch-management'));
+  if (
+    !current ||
+    current.revision !== state.batch.revision ||
+    current.read_only !== state.batch.read_only ||
+    default_batch_id !== state.defaultBatchId
+  ) {
+    switchBatch(state.batch.batch_id);
     return false;
   }
   state.batches = items;
@@ -341,7 +376,7 @@ export function batchManagement() {
     history.append(item);
   }
   block.append(history);
-  if (state.isCaptain) {
+  if (state.isCaptain && !batch.read_only) {
     const advance = batch.mode === 'hidden' || batch.public_points < batch.total_points;
     block.append(
       row(

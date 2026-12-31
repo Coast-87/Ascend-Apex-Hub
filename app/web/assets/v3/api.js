@@ -2,6 +2,7 @@ export const state = {
   me: null,
   activeWorkspace: null,
   batch: null,
+  defaultBatchId: null,
   batches: [],
   isCaptain: false,
   activeView: 'welcome',
@@ -9,7 +10,10 @@ export const state = {
   ops: [],
   rankDays: 7,
 };
-export const canWrite = () => ['maintainer', 'contributor'].includes(state.activeWorkspace?.role);
+export const canWrite = () =>
+  !!state.batch &&
+  !state.batch.read_only &&
+  ['maintainer', 'contributor'].includes(state.activeWorkspace?.role);
 
 export const byId = (id) => document.getElementById(id);
 
@@ -75,6 +79,8 @@ export async function apiFetch(path, options = {}) {
     headers['X-Apex-Workspace'] = `${user}/${workspace.space_id}/${workspace.team_id}`;
   }
   if (method !== 'GET' && method !== 'HEAD') {
+    if (state.batch?.read_only && !path.startsWith('/api/v1/auth/'))
+      throw Error('此批次只读，仅供历史查询和复盘。');
     headers['X-Apex-Requested-With'] = 'web';
   }
   if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
@@ -98,8 +104,11 @@ export async function apiFetch(path, options = {}) {
     data = await res.json().catch(() => null);
   }
   if (!res.ok) {
-    if (res.status === 409 && data?.code === 'BATCH_CHANGED') {
-      const message = '此批次的题目或评测阶段已更新，请重新加载后核对。';
+    if (res.status === 409 && ['BATCH_CHANGED', 'BATCH_READ_ONLY'].includes(data?.code)) {
+      const message =
+        data.code === 'BATCH_READ_ONLY'
+          ? '此批次已转为只读，操作未执行。请重新加载后核对批次。'
+          : '此批次的题目或评测阶段已更新，请重新加载后核对。';
       const banner = byId('page-error');
       banner.querySelector('span').textContent = message;
       banner.hidden = false;
