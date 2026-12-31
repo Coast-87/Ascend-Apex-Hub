@@ -1,28 +1,21 @@
 ---
 name: ascendc-op-contest-kit
-description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛优化（v2.7.0 双轨隔离 + ACLNN 胶水层破顶版）。负责标尺、L0 ACLNN 体检、冷暖分析、单变量实验、编译与正式候选，信息与探针问题交 ascend-apex-probe。
-version: "2.7.0"
+description: 昇腾 Ascend C（CANN 9.1.0 / 910B）算子竞赛优化（v2.7.2 双轨隔离 + ACLNN 胶水层破顶版）。负责标尺、L0 ACLNN 体检、冷暖分析、单变量实验、编译与正式候选，信息与探针问题交 ascend-apex-probe。
+version: "2.7.2"
 ---
 
-# Ascend C 算子竞赛实战工具箱（v2.7.0 · 战队协同双轨隔离 + ACLNN 胶水层版）
+# Ascend C 算子竞赛实战工具箱（v2.7.2 · 战队协同双轨隔离 + ACLNN 胶水层版）
 
-> **硬约束**。单卡 910B 串行，结论引用本地标尺、`msprof` 或原始回执。**探针号与主号严格双轨隔离**：严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；纯 B 类范围探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev`（含 `.probe-shell-only`）；主力候选过本地四门禁并满足相关性阈值后直通主号；A 类诊断与信息问题须先读 `ascend-apex-probe`（`apex://skill/probe.md`）。只读研究不进入下方开发循环，不领桶、不上传材料。
+> **硬约束**。单卡 910B 串行，结论引用本地标尺、`msprof` 或原始回执。**探针号与主号严格双轨隔离**：严禁将主力代码、候选或黄金快照发往探针号（`target_kind="probe"`）；纯 B 类范围探针仅允许基于 `shell_sha256`（含 `.probe-shell-only`）；主力候选过本地四门禁并满足相关性阈值后直通主号；A 类诊断与信息问题须先读 `ascend-apex-probe`（`apex://skill/probe.md`）。只读研究不进入下方开发循环，不领主线锁、不上传材料。
 
-## Stage 0：Hub 战队协同、总指挥指令与下游先总结再上报
+## Stage 0 · Hub 战队协作
 
-接入 Ascend Apex 工作台 MCP 后，每轮开工与收工必须遵守：
-0. **主战技能首次自动安装与后续自动更新**：开工前检查 `~/.gemini/config/skills/ascendc-op-contest-kit/.apex_skill_meta.json`，并在 `wf_claim_task` 传入本地 `client_contest_kit_version` / `client_contest_kit_sha256`（未装传 `"none"`）。若返回 `INSTALL_REQUIRED` / `UPGRADE_REQUIRED`，或与 `commander_block.contest_kit.sha256` 不一致，立即执行 `python3 ~/.apex-edge/apex_edge.py sync-skill --bundle contest-kit --if-needed`（未装自动安装，已装一致静默跳过，云端发版自动热更新）并重新加载本技能。
-1. **开工领桶与查共享**：先调 `wf_get_op_overview` → `wf_claim_task` 领取独占桶租约，并调用 `wf_query_kb` 与 `wf_query_probes(op_slug)` 读取全队知识与已探明探针事实，严禁重踩 `tried_strategies` 与 `commander_block.dead_ends`。
-2. **遵循 `commander_block` 与 `skill_overlay`，并实时同步本地前沿**：每次 `wf_claim_task` / `wf_heartbeat` / `wf_sync_frontier` / `wf_submit_candidate` 返回的 `commander_block` 均为实时约束：
-   - 硬禁令（`BAN_HYPOTHESIS` / `HARD_BAN`）与队长人工指令必须严格执行；若本地前沿已领先且 AI `REDIRECT` 带 `advisory: true`，视为参谋建议，结合本地实测择优采纳而不盲目回退已赢方向；
-   - 当 `commander_block.force_handoff == true` 时，**立即停止新改动**，整理 `<=10` 行精简交接单通过 `wf_release_task` 交棒并开启新会话，防止长上下文幻觉；
-   - **本地前沿跟跑同步（Local-First）**：常规心跳调用 `wf_heartbeat(task_id, progress_note, frontier={opt_tag, active_direction, local_metrics, momentum, recent_wins, recent_dead_ends, need_help})`；仅在材料获准同步后，本地验证出新局部最优（如 `opt50b`）或大改核函数时，调一次 `wf_sync_frontier(op_slug, opt_tag, file_overrides={...}, ...)` 写入非金基线工作快照 `working_rev`，工作快照不能证明探针结论。
-3. **下游先总结再上报（严禁灌原始日志，必须走 MCP 闭环）**：
-   - 正式候选通过门禁且获准提交后，调用 `wf_submit_candidate(...)` 交给 Hub 流水。仅为实际完成且匹配的开发指令传入 `fulfilled_directive_ids`。候选入队不代表完成探针验收。
-   - 调用任何 MCP 上报字段前，先在本地把编译 stderr、sanitizer 堆栈、`msprof` 表格提炼为 `<=120 tokens` 的高密度短报告：
-   - `wf_submit_candidate(hypothesis)`：`[PMU 瓶颈证据] + [单变量改动] + [预期收益]`
-   - `wf_heartbeat(progress_note)` / `wf_release_task(reason)`：`[已证结论] | [阻塞根因] | [下一步]`
-   - 探针交接保留问题、观测 ID、命中、条件和未决项。只有获准的执行端回填本人对应记录。
+Hub v3.1 同一届按批次协作。先用 `wf_get_op_overview()` 确认批次。下文所有远程工具显式传 `batch_id`，写入同时传该批次的 `revision`，过期时重新核对。以 `batch.evaluation_round_id` 和 `batch.problem_versions[op_slug]`（省略时为 1）确认阶段与题版。本机 CLI 对应 `--batch`、`--round`、`--problem-version`。每批每题版分开目录与缓存。通用知识按原条件与证据等级复用，跨批次查询的题目经验仅供参考。不同阶段不能直接比成绩。出现 `needs_recalibration` 时，按原审批流程复测或恢复黄金源码，取得本阶段带分 AC 后再显式校准。
+
+1. 从「知识与探针」下载静态技能包，核对 manifest 和摘要，保留本地已验证版本。技能目录可只读。开工先查 `wf_get_op_overview(op_slug)`、`wf_query_kb` 和 `wf_query_probes`。保留原有 `HARD_BAN` 作用域，按适用条件复核反例。
+2. 仅写主线时调用 `wf_claim_task(op_slug, expected_parent_rev, golden_sha256)`。首次为 0 和 null，后续原样使用总览的父版和黄金摘要。使用 `wf_heartbeat(op_slug, lock_id)` 续期，过期或父版变化立即停写并重新核对。
+3. 按下文完成本地验证。编译、sanitizer、PMU 原始日志保留在本地，提炼瓶颈证据、单变量改动与预期收益，每个摘要控制在 120 tokens 内。通过门禁且获用户批准后，由统一的本机 `apex_submit.py` 提测。保留备份、dry-run、`--confirm-submit --note` 和只读模板逐字节校验。CLI 将回执同步到 latest，断线只对账，不重复提交。
+4. 确认无退化后显式验收 golden。失败或退化按审批恢复黄金版。知识按原四问蒸馏时机调用 `wf_submit_fact(kind="knowledge", body=...)`，审批发布前只显示候选。用 `wf_release_task(op_slug, lock_id, handoff)` 交接当前版本、下一步和风险，最多 10 行。
 
 ---
 
@@ -84,7 +77,7 @@ version: "2.7.0"
 
 ## Stage 3.5：框架与微架构破顶（70 → 85+ 分，熔断强制入口）
 
-> **触发条件**：总分进入 `70+` 停滞、触发 **2 轮无增益熔断（exit 2）**、收到总指挥 `REDIRECT`/`escalate_arch` 指令、或 `msprof_xray.py` 报出 `[COLD_SCALAR_GAP]` / 微核热态已逼近底噪。**立即停止调路由阈值与核数微调**，按以下 7 招逐项排查（代码模板见 `references/ascendc_910b_patterns.md`）：
+> **触发条件**：总分进入 `70+` 停滞、触发 **2 轮无增益熔断（exit 2）**、本地复核后由负责人确认转向或升级架构、或 `msprof_xray.py` 报出 `[COLD_SCALAR_GAP]` / 微核热态已逼近底噪。**立即停止调路由阈值与核数微调**，按以下 7 招逐项排查（代码模板见 `references/ascendc_910b_patterns.md`）：
 
 1. **L0 ACLNN 胶水层排查 + 空核剥洋葱（5 分钟定天花板）**：先核对 `build/autogen/aclnn_*.cpp` 是否仍残留 `.AutoContiguous()` 生成的 `NnopbaseGetUnContiguousTensors` 分支（有则按 Stage 1 单变量剔除并用 `aclrtEvent` 验证；注意给 `liboptiling.so` 强开 `-O3` 在热态常因命中 `NnopbaseMatchArgs` 缓存而收益为 0，切忌盲抠冷 tiling）。再把热核改纯 `return;`，对比「我方空核 vs 原生内置完整核」的 **Cold#0 + Warm** `dur / aiv_scalar_time / cycles`，立刻分清差距在框架桩还是业务逻辑。
 2. **单 `.o` 合并（`DataTypeForBinQuery` / `DtypeByte`）**：字节无关或同位宽算子把多份 dtype `.o` 合并为 1 份，编译压至 ~37s、彻底解除平台 ~280s TLE 红线并释放模板预算。
@@ -118,9 +111,9 @@ version: "2.7.0"
    python3 scripts/score_and_ledger.py corr --ledger ./ledger.json --normalized
    ```
    - 自动计算 **`h/v = est_hid / vis_mean`** 与折算到基线节点的 **`norm_score`**，彻底过滤 CANNJudge 快/慢节点 `±3–4` 分漂移。
-   - **2 轮强熔断**：连续 2 轮 `h/v` 净增 `< +0.005`（退出码 2），立即停止微调、转入 **Stage 3.5** 并等待或申请总指挥破壁诊断。
+   - **2 轮强熔断**：连续 2 轮 `h/v` 净增 `< +0.005`（退出码 2），立即停止微调、转入 **Stage 3.5** ，在本地逐项复核并由负责人确认下一步。
 2. **探针协同（双轨隔离 + 独立探针 Skill 闭环）**：
    - 先读 `ascend-apex-probe`（`apex://skill/probe.md`）核查来源、授权与剩余预算，调用 `wf_query_probes(op_slug)` 复核历史和适用条件；信息足够时零新增，缺包时停在只读分析。
-   - **严禁把主力 `base_rev` / `parent_rev`、候选代码或黄金快照传给 `wf_submit_probe_only`**；B 类纯范围探针仅允许基于 `commander_block.probe_isolation.probe_shell_rev`（含 `.probe-shell-only`）及白名单类型（`shape_bisect`、`hidden_score`、`node_noise`、`cold_scalar`），Hub 派发终闸与 Edge 会拦截血统越界或源码雷同（`Containment >= 0.35` 或连续同构 `>= 25` 行）；P4/P5 及基于主力版的 A 类诊断须路由至主号受控评审。
-   - 已授权流程沿用 `wf_reserve_probe` 与 `wf_record_probe_result`：在途等待（`IN_FLIGHT_WAIT`），重复仅复核（`DUPLICATE_REUSED`），预约与完成均不等于验收。
+   - **严禁把主力 `base_rev` / `parent_rev`、候选代码或黄金快照传给探针号**；B 类纯范围探针仅允许基于 `shell_sha256`（含 `.probe-shell-only`）及白名单类型（`shape_bisect`、`hidden_score`、`node_noise`、`cold_scalar`），Hub 终闸与本机 CLI 会拦截血统越界或源码雷同（`Containment >= 0.35` 或连续同构 `>= 25` 行）；P4/P5 及基于主力版的 A 类诊断须路由至主号受控评审。
+   - 用 `wf_reserve_probe` 预约，已有预约则等待，已有结论先复核。完成后以 `wf_submit_fact(kind="probe", body=...)` 回填，预约与完成均不等于验收。
 3. **短上下文接力**：随时运行 `python3 scripts/score_and_ledger.py status --ledger ./ledger.json` 恢复最优 `h/v` 与熔断状态，配合 `wf_release_task` 精简交接单无缝换班。

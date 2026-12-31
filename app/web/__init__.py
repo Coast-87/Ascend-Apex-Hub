@@ -55,7 +55,15 @@ def mount_dashboard(app: FastAPI) -> None:
 
     @app.get("/manage", include_in_schema=False)
     def dashboard() -> FileResponse:
-        return FileResponse(WEB_ROOT / "index.html", headers=headers)
+        # Only the authenticated workspace needs the local CLI confirmation endpoint.
+        page_headers = {
+            **headers,
+            "Content-Security-Policy": STRICT_CSP.replace(
+                "connect-src 'self';",
+                "connect-src 'self' http://127.0.0.1:17861/submit;",
+            ),
+        }
+        return FileResponse(WEB_ROOT / "index.html", headers=page_headers)
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> FileResponse:

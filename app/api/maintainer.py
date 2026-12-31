@@ -431,35 +431,6 @@ def requeue_proposal_endpoint(
     return result
 
 
-def _emit_kb_activity_safe(
-    session: Session,
-    *,
-    space_id: UUID,
-    actor_name: str,
-    kind: str,
-    summary: str,
-    severity: str = "info",
-    op_slug: str | None = None,
-    payload: dict | None = None,
-) -> None:
-    try:
-        from app.platform.events import emit_activity
-
-        with session.begin_nested():
-            emit_activity(
-                session,
-                space_id=space_id,
-                op_slug=op_slug,
-                actor_name=actor_name,
-                kind=kind,
-                severity=severity,
-                summary=summary,
-                payload=payload,
-            )
-    except Exception:
-        pass
-
-
 @router.post("/maintainer/proposals/{proposal_id}/approve-family")
 def approve_family_endpoint(
     proposal_id: UUID,
@@ -474,20 +445,39 @@ def approve_family_endpoint(
             body.reason.strip(),
             reviewer_team_id=principal.team_id,
         )
-        _emit_kb_activity_safe(
-            session,
-            space_id=principal.space_id,
-            actor_name=principal.display_name or principal.username or "维护者",
-            kind="kb.family_published",
-            severity="success",
-            summary=f"已发布算子族规则更新（v{result.get('release_seq', '')}）",
-            payload={"proposal_id": str(proposal_id), **result},
-        )
+        from app.platform.ledger import audit
+
+        audit(session, principal, "knowledge_published", None, "人工审批发布")
         session.commit()
     except ValueError as exc:
         session.rollback()
         raise ApiError(409, "FAMILY_APPROVAL_FAILED", str(exc)) from exc
     return result
+
+
+def _lock_review(session: Session, principal: Principal, proposal_id: UUID):
+    # Worker and manual reviews both take the job lock before the proposal.
+    job = session.scalar(
+        select(Job)
+        .filter_by(
+            space_id=principal.space_id,
+            team_id=principal.team_id,
+            proposal_id=proposal_id,
+        )
+        .with_for_update()
+    )
+    if job is not None and job.status == "running":
+        raise ApiError(
+            409, "REVIEW_IN_PROGRESS", "提案正在核验，请稍后重试", retryable=True
+        )
+    proposal = session.get(Proposal, proposal_id, with_for_update=True)
+    if (
+        proposal is None
+        or proposal.space_id != principal.space_id
+        or proposal.team_id != principal.team_id
+    ):
+        raise ApiError(404, "PROPOSAL_NOT_FOUND", "未找到该提案")
+    return job, proposal
 
 
 @router.post("/maintainer/proposals/{proposal_id}/approve")
@@ -504,13 +494,7 @@ def approve_proposal_endpoint(
     from app.worker import PUBLISHABLE, _authorized_evidence, _release_entry
 
     reason = body.reason.strip()
-    proposal = session.get(Proposal, proposal_id, with_for_update=True)
-    if (
-        proposal is None
-        or proposal.space_id != principal.space_id
-        or proposal.team_id != principal.team_id
-    ):
-        raise ApiError(404, "PROPOSAL_NOT_FOUND", "未找到该提案")
+    job, proposal = _lock_review(session, principal, proposal_id)
     if proposal.status == "accepted":
         return {
             "proposal_id": proposal.id,
@@ -526,15 +510,9 @@ def approve_proposal_endpoint(
                 reason,
                 reviewer_team_id=principal.team_id,
             )
-            _emit_kb_activity_safe(
-                session,
-                space_id=principal.space_id,
-                actor_name=principal.display_name or principal.username or "维护者",
-                kind="kb.family_published",
-                severity="success",
-                summary=f"已发布算子族规则更新（v{result.get('release_seq', '')}）",
-                payload={"proposal_id": str(proposal_id), **result},
-            )
+            from app.platform.ledger import audit
+
+            audit(session, principal, "knowledge_published", None, "人工审批发布")
             session.commit()
         except ValueError as exc:
             session.rollback()
@@ -631,9 +609,6 @@ def approve_proposal_endpoint(
         session.rollback()
         raise ApiError(409, "PUBLISH_FAILED", str(exc)) from exc
 
-    job = session.scalar(
-        select(Job).where(Job.proposal_id == proposal.id).with_for_update()
-    )
     if job is not None and job.status != "completed":
         job.status = "completed"
         job.last_error = None
@@ -664,21 +639,9 @@ def approve_proposal_endpoint(
             },
         )
     )
-    _emit_kb_activity_safe(
-        session,
-        space_id=proposal.space_id,
-        op_slug=str((proposal.payload.get("scope") or {}).get("operator") or "")[:80]
-        or None,
-        actor_name=principal.display_name or principal.username or "维护者",
-        kind="kb.published",
-        severity="success",
-        summary=f"维护者已批准发布知识条目（v{actual.release_seq}）",
-        payload={
-            "proposal_id": str(proposal.id),
-            "release_seq": int(actual.release_seq),
-            "manual_override": manual_override,
-        },
-    )
+    from app.platform.ledger import audit
+
+    audit(session, principal, "knowledge_published", None, "人工审批发布")
     session.commit()
     return {
         "proposal_id": proposal.id,
@@ -697,22 +660,13 @@ def reject_proposal_endpoint(
     principal: Maintainer,
 ):
     reason = body.reason.strip()
-    proposal = session.get(Proposal, proposal_id, with_for_update=True)
-    if (
-        proposal is None
-        or proposal.space_id != principal.space_id
-        or proposal.team_id != principal.team_id
-    ):
-        raise ApiError(404, "PROPOSAL_NOT_FOUND", "未找到该提案")
+    job, proposal = _lock_review(session, principal, proposal_id)
     if proposal.status == "accepted":
         raise ApiError(
             409,
             "ALREADY_ACCEPTED",
             "该提案已发布生效，如需下架请前往知识库撤销对应条目",
         )
-    job = session.scalar(
-        select(Job).where(Job.proposal_id == proposal.id).with_for_update()
-    )
     if job is not None and job.status != "completed":
         job.status = "completed"
         job.last_error = None
@@ -735,15 +689,6 @@ def reject_proposal_endpoint(
             details={"reason": reason},
         )
     )
-    _emit_kb_activity_safe(
-        session,
-        space_id=proposal.space_id,
-        actor_name=principal.display_name or principal.username or "维护者",
-        kind="kb.proposal_rejected",
-        severity="info",
-        summary=f"维护者已驳回知识提案 {str(proposal.id)[:8]}",
-        payload={"proposal_id": str(proposal.id), "reason": reason},
-    )
     session.commit()
     return {"proposal_id": proposal.id, "status": "rejected"}
 
@@ -763,19 +708,6 @@ def invalidate_endpoint(
             entry_id=body.entry_id,
             revision=body.revision,
             reason=body.reason.strip(),
-        )
-        _emit_kb_activity_safe(
-            session,
-            space_id=principal.space_id,
-            actor_name=principal.display_name or principal.username or "维护者",
-            kind="kb.invalidated",
-            severity="warn",
-            summary=f"已撤销知识条目 {str(body.entry_id)[:8]} rev {body.revision}",
-            payload={
-                "entry_id": str(body.entry_id),
-                "revision": int(body.revision),
-                "epoch": int(result.epoch),
-            },
         )
         session.commit()
     except ValueError as exc:
@@ -799,18 +731,6 @@ def rollback_endpoint(
             expected_head=head.head_seq,
             target_seq=body.target_seq,
             policy_version=space.policy_version,
-        )
-        _emit_kb_activity_safe(
-            session,
-            space_id=principal.space_id,
-            actor_name=principal.display_name or principal.username or "维护者",
-            kind="kb.rolled_back",
-            severity="warn",
-            summary=f"知识库已回滚至 v{body.target_seq}（新版本 v{result.release_seq}）",
-            payload={
-                "target_seq": int(body.target_seq),
-                "release_seq": int(result.release_seq),
-            },
         )
         session.commit()
     except ValueError as exc:

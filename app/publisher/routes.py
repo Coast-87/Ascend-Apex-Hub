@@ -6,10 +6,12 @@ from sqlalchemy.orm import Session
 
 from app.auth import Principal, require_scope
 from app.db import get_session
+from app.publisher.applicability import release_visible
 from app.publisher.schemas import (
     FAMILY_FILE_PREFIX,
     MAX_FAMILY_SLUG_LENGTH,
     MAX_SEQUENCE,
+    ContextTag,
     FamilyRegistry,
     InvalidationPage,
     ReleaseEntry,
@@ -19,6 +21,7 @@ from app.publisher.schemas import (
 )
 from app.publisher.search import search_entries
 from app.publisher.service import (
+    PublisherError,
     get_entry,
     get_file,
     get_release,
@@ -89,7 +92,7 @@ def search(
     body: SearchRequest, session: Database, principal: Reader, response: Response
 ) -> SearchResult:
     response.headers["Cache-Control"] = "no-store"
-    return search_entries(session, principal.space_id, body)
+    return search_entries(session, principal, body)
 
 
 @router.get("/families")
@@ -110,6 +113,10 @@ def knowledge_entry(
     session: Database,
     principal: Reader,
     response: Response,
+    op_slug: ContextTag | None = None,
 ) -> ReleaseEntry:
     response.headers["Cache-Control"] = "no-store"
-    return get_entry(session, principal.space_id, entry_id, release_seq=release)
+    entry = get_entry(session, principal.space_id, entry_id, release_seq=release)
+    if not release_visible(entry, principal, operator=op_slug):
+        raise PublisherError(404, "NOT_FOUND", "Knowledge entry was not found")
+    return entry

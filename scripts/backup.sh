@@ -8,9 +8,9 @@ fi
 
 umask 077
 destination=$1
-snapshot_dir=${APEX_SNAPSHOT_DIR:-./data/snapshots}
+snapshot_dir=${APEX_SNAPSHOT_DIR:-}
 snapshot_dest="${destination}.snapshots.tar.gz"
-if [[ -d "$snapshot_dir" && -e "$snapshot_dest" ]]; then
+if [[ -e "$snapshot_dest" ]]; then
     printf 'Snapshot backup target already exists: %s\n' "$snapshot_dest" >&2
     exit 2
 fi
@@ -29,9 +29,13 @@ docker compose exec -T postgres pg_dump --username=apex --dbname=apex --format=c
 ln -- "$scratch" "$destination"
 printf 'Database backup written to %s\n' "$destination"
 
-if [[ -d "$snapshot_dir" ]]; then
-    snap_scratch=$(mktemp "${snapshot_dest}.partial.XXXXXXXX")
+snap_scratch=$(mktemp "${snapshot_dest}.partial.XXXXXXXX")
+if [[ -n "$snapshot_dir" ]]; then
     tar -czf "$snap_scratch" -C "$snapshot_dir" .
-    ln -- "$snap_scratch" "$snapshot_dest"
-    printf 'Snapshot archive written to %s\n' "$snapshot_dest"
+else
+    # Compose stores runtime files on a named volume, outside the host checkout.
+    docker compose exec -T api tar -czf - -C /var/lib/apex/snapshots . > "$snap_scratch"
 fi
+tar -tzf "$snap_scratch" >/dev/null
+ln -- "$snap_scratch" "$snapshot_dest"
+printf 'Snapshot archive written to %s\n' "$snapshot_dest"

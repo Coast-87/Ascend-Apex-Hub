@@ -5,7 +5,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import ARRAY
 
 revision = "0039_mcp_oauth"
-down_revision = "0038_worker_probe_protocol_grants"
+down_revision = "0034_api_spaces_lock_policy"
 
 
 def upgrade() -> None:

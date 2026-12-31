@@ -1,6 +1,6 @@
 # C01–C03 · AB 类探针门控与防源码泄露约束
 
-本文件定义探针任务在**任何材料离开受控区之前**必须通过的确定性分类门控与跨端隔离规范，与 Hub 服务端 `probe_isolation.py`（L1–L5 双轨与相似度扫描）、`material_policy.py`（H10 读边界与外发锁零）及 `probe_gate.py`（AB 分类与 C03 审计台账）协同生效。
+本页用于离线复核。v3 由本机 apex_submit.py 和 Hub 的 submission.py 分别核对独立壳摘要、只读模板、有效新增行与相似度。以下分类和主号诊断条件仍是本地红线。Hub 不开放主号诊断或跨轨预演，人工审核不自动产生外发权限。
 
 ## 1. AB 类与 UNKNOWN 三态分类（C01）
 
@@ -8,7 +8,7 @@
 
 | 类别 | 确定性判定条件 | 路由与动作 |
 |---|---|---|
-| **B 类（纯探针范围类）** | **必须同时满足**：<br>1. `problem_type ∈ {P1, P2, P6}` 且 `probe_kind` 属白名单（`shape_bisect / hidden_score / node_noise / cold_scalar`）；<br>2. 血统严格基于 `probe_shell_rev`（非 `main`、非 `is_golden`、非 `best_snapshot_id`）；<br>3. 制品包含非符号链接 `.probe-shell-only` 标记；<br>4. 有效新增行 ≤ 上限（默认 120 行）且通过全量 `main` 快照相似度扫描（Winnowing `k=7` 包含度 < 0.35 且连续同构行 < 25）；<br>5. `paired_with_main_baseline = false`，无主力日志或可还原差分 | `ALLOW_PROBE_B`：仅可进入探针轨；当前 H10 外发关闭期 `external_budget = 0`，未来放开须逐轮授权 |
+| **B 类（纯探针范围类）** | **必须同时满足**：<br>1. `problem_type ∈ {P1, P2, P6}` 且 `probe_kind` 属白名单（`shape_bisect / hidden_score / node_noise / cold_scalar`）；<br>2. 血统严格基于 `probe_shell_rev`（非 `main`、非 `is_golden`、非 `best_snapshot_id`）；<br>3. 制品包含非符号链接 `.probe-shell-only` 标记；<br>4. 有效新增行 ≤ 上限（默认 120 行）且通过全量 `main` 快照相似度扫描（Winnowing `k=7` 包含度 < 0.35 且连续同构行 < 25）；<br>5. `paired_with_main_baseline = false`，无主力日志或可还原差分 | `ALLOW_PROBE_B`：仅可进入探针轨；默认关闭外发，开启后须逐轮授权 |
 | **A 类（含源码/方向泄露风险）** | **命中任意一条即判 A**：<br>1. `problem_type ∈ {P4, P5}` 或 `probe_kind ∈ {ab_verify, custom}`；<br>2. 基于主力版 / 优化父版改写，或携带可还原主力父版的 `parent_rev` / `file_overrides` / patch；<br>3. 缺失 `.probe-shell-only`、补丁超行或命中主力代码相似度阈值；<br>4. 与我方真实优化基线做同批配对、同节点对照或自动重锚 | 目标为探针通道时直接 **`DENY`**（禁止自动切主号）；目标为主号诊断时走受控评审，核齐要件方得 **`ROUTE_MAIN_A`** |
 | **UNKNOWN（依赖不明）** | 缺快照/基线血缘、物化失败、空制品、或主号诊断授权/覆榜/恢复预算缺项 | **`HOLD_UNKNOWN`**（等同 A 类阻断，列出缺项，绝不降级放行） |
 
@@ -29,11 +29,8 @@
 - **Patch 展开校验**：始终对展开后的完整文件集合做相似度扫描与 `artifact_manifest_sha256` 摘要，不以 diff 行数少代替血缘检查。
 - **派生作业继承**：灰区复测、配对基线、榜首跳变重锚与失败重试全部继承上游最高密级，不得降级转入探针号。
 - **读边界协同（H10）**：探针信息号（`information`）在快照下载、REST/MCP、SSE 与模型工具上下文上保持只读公开摘要隔离，绝不与主号共享工作目录、缓存或会话凭据。
-- **Edge 二次防呆**：`apex_edge.py` 派发 `kind="probe"` 前二次核验 `snapshot_track="probe_shell"`、`probe_gate_verified=true` 与非符号链接 `.probe-shell-only`。
+- **本机二次核验**。探针根目录必须含非符号链接的 .probe-shell-only，标记内容是已登记的 shell_sha256。它对应本页所称的 probe_shell_rev。主线不得带此标记。
 
-## 4. 不可变离线审计单（C03）
+## 4. 提测审计
 
-每次门控预检（`POST /api/v1/probe-governance/gate/evaluate`）及 L5 派发终闸均写入不可变 `ProbeEvent(kind="gate_decision")`，仅由维护者通过 `GET /api/v1/probe-governance/gate/audits` 查询。审计单严禁包含密钥、Cookie 或源码正文，固定记录：
-- `gate_decision`（`ALLOW_PROBE_B` / `ROUTE_MAIN_A` / `HOLD_UNKNOWN` / `DENY`）、`material_class`、`rules_triggered`、`missing_items`；
-- `lineage_proof`（`track`、`parent_rev`、`probe_shell_rev`、`has_probe_marker`、`added_lines`、`containment`、`contiguous_shared_lines`、`artifact_manifest_sha256`）；
-- `account_purpose`、`overwrite_impact`、`diagnostic_budget`、`recovery_budget`、`recovery_target_rev`、`authorization_ref`、`expires_at`、`external_budget`。
+使用本机 CLI 做 dry-run，服务端入口为 `POST /api/v1/submissions/check`。跨轨和相似度拦截记为 `isolation_blocked`。按题和提交 ID 在「设置与审计」复核。保留本地交接证据，禁止将 Cookie 或主力源码写入探针报告和审计说明。

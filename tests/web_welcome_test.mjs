@@ -45,30 +45,13 @@ test('weather symbols reflect the scene and preserve precipitation and fog', () 
   assert.equal(weatherIcon('storm', 'light'), 'rain');
 });
 
-test('resource cards distinguish 910B from all nodes, and missing quota from exhausted quota', () => {
-  const kpi = {
-    active_npus: 3,
-    total_npus: 4,
-    main_submitters: 1,
-    main_daily_used: 7,
-    main_daily_limit: 10,
+test('metrics preserve exhausted quotas and count only online 910B devices', () => {
+  const board = {
+    nodes: [{ online: false }, { online: true }, { online: false }],
+    quota: { main: { remaining: 0, limit: 13 }, probe: { remaining: 20, limit: 40 } },
   };
-  assert.deepEqual(resources(kpi, { online: 0, total: 1 }), {
-    hardware: '910B',
-    online: 0,
-    total: 1,
-    remaining: 3,
-    limit: 10,
-  });
-  assert.deepEqual(resources({ ...kpi, main_submitters: 0 }, { online: 0, total: 0 }), {
-    hardware: 'NPU',
-    online: 3,
-    total: 4,
-    remaining: null,
-    limit: null,
-  });
-  assert.equal(resources({ ...kpi, main_daily_used: 12 }).remaining, 0);
-  assert.equal(resources({ ...kpi, main_daily_used: null }).remaining, null);
+  assert.deepEqual(resources(board), { online: 1, total: 3, remaining: 0, limit: 13 });
+  assert.equal(resources({ ...board, nodes: [] }).total, 0);
 });
 
 test('trend samples keep observed zero scores and omit unknown ranks and out-of-range points', () => {

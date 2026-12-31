@@ -1,73 +1,15 @@
-/* Shared state, API helpers, safe DOM utilities, and formatters for Ascend Apex v3 */
-
 export const state = {
   me: null,
   activeWorkspace: null,
-  workspaceEpoch: 0,
+  batch: null,
+  batches: [],
   isCaptain: false,
   activeView: 'welcome',
   overview: null,
   ops: [],
   rankDays: 7,
-  opFilter: 'all',
-  aiMode: 'team',
-  aiOpSlug: '',
-  aiDeepCouncil: false,
-  aiThreadId: null,
-  aiRailTab: 'orders',
-  councilData: null,
-  councilThreadId: null,
-  kbStage: 'active',
-  kbQuery: '',
-  kbProbeOp: '',
-  kbSelectedKey: null,
-  kbCache: { curation: [], skills: null, entries: [], probes: null, probesError: null },
-  researchCache: {
-    scopes: [],
-    scopeIdx: 0,
-    view: 'operator_overview',
-    role: 'planning',
-    entryId: null,
-    offset: 0,
-    limit: 20,
-    data: null,
-    error: null,
-  },
-  probeOverview: null,
-  governanceCache: { status: null, detail: null },
-  computeCache: { nodes: null, judge: null, runs: [], runsError: null },
-  settingsTab: 'members',
-  llmSubTab: 'providers',
-  confirmHandler: null,
 };
-
-export function resetWorkspaceState() {
-  state.workspaceEpoch += 1;
-  state.overview = null;
-  state.ops = [];
-  state.aiOpSlug = '';
-  state.aiThreadId = null;
-  state.councilData = null;
-  state.councilThreadId = null;
-  state.kbProbeOp = '';
-  state.kbSelectedKey = null;
-  state.kbCache = { curation: [], skills: null, entries: [], probes: null, probesError: null };
-  state.researchCache = {
-    scopes: [],
-    scopeIdx: 0,
-    view: 'operator_overview',
-    role: 'planning',
-    entryId: null,
-    offset: 0,
-    limit: 20,
-    data: null,
-    error: null,
-  };
-  state.probeOverview = null;
-  state.governanceCache = { status: null, detail: null };
-  state.computeCache = { nodes: null, judge: null, runs: [], runsError: null };
-  return state.workspaceEpoch;
-}
+export const canWrite = () => ['maintainer', 'contributor'].includes(state.activeWorkspace?.role);
 
 export const byId = (id) => document.getElementById(id);
 
@@ -89,14 +31,6 @@ export function svgEl(tag, attrs = {}) {
     node.setAttribute(k, String(v));
   }
   return node;
-}
-
-export function updateTaskBadge(result) {
-  const count = result?.board_count;
-  const badge = byId('nav-order-count');
-  badge.textContent = count > 99 ? '99+' : String(count ?? '');
-  badge.title = count ? `${count} 份工单` : '';
-  badge.hidden = !count;
 }
 
 export function tagEl(text, colorClass = 'c-muted') {
@@ -122,12 +56,22 @@ export async function copyText(text, label = '已复制') {
   }
 }
 
+export function batchHeaders(batch) {
+  return {
+    'X-Apex-Batch': batch.batch_id,
+    'X-Apex-Revision': String(batch.revision),
+    'X-Apex-Round': String(batch.evaluation_round_id),
+  };
+}
+
 export async function apiFetch(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
   const user = state.me?.user?.user_id;
   const workspace = state.activeWorkspace;
   if (user && workspace && path.startsWith('/api/v1/')) {
+    if (state.batch && !(method === 'GET' && path === '/api/v1/batches'))
+      Object.assign(headers, batchHeaders(state.batch));
     headers['X-Apex-Workspace'] = `${user}/${workspace.space_id}/${workspace.team_id}`;
   }
   if (method !== 'GET' && method !== 'HEAD') {
@@ -154,6 +98,13 @@ export async function apiFetch(path, options = {}) {
     data = await res.json().catch(() => null);
   }
   if (!res.ok) {
+    if (res.status === 409 && data?.code === 'BATCH_CHANGED') {
+      const message = '此批次的题目或评测阶段已更新，请重新加载后核对。';
+      const banner = byId('page-error');
+      banner.querySelector('span').textContent = message;
+      banner.hidden = false;
+      data.message = message;
+    }
     if (res.status === 403 && data?.code === 'SESSION_CHANGED') {
       window.location.reload();
     }
@@ -166,39 +117,32 @@ export async function apiFetch(path, options = {}) {
     } else if (typeof data?.detail === 'string') {
       detailMsg = data.detail;
     }
-    const msg =
-      data?.message || detailMsg || data?.error?.message || `请求失败 (${res.status})`;
+    const msg = data?.message || detailMsg || data?.error?.message || `请求失败 (${res.status})`;
     const err = new Error(String(msg));
     err.status = res.status;
     err.data = data;
     throw err;
   }
-  return data;
+  return options.binary ? res.blob() : data;
 }
 
-export async function apiGetOptional(path) {
-  try {
-    return await apiFetch(path);
-  } catch {
-    return null;
-  }
+export function download(label, url) {
+  return button(label, () => downloadFile(url, url.split('/').at(-1)), 'btn-primary');
 }
 
-export function councilFetch(path, method = 'GET', body) {
-  const uid = state.me?.user?.user_id || '';
-  const sid = state.activeWorkspace?.space_id || '';
-  const tid = state.activeWorkspace?.team_id || '';
-  return apiFetch(`/api/v1/council${path}`, {
-    method,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    headers: { 'X-Apex-Council': `${uid}/${sid}/${tid}` },
-  });
+export async function downloadFile(path, filename) {
+  const blob = await apiFetch(path, { binary: true });
+  const link = el('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 }
 
 export function fmtRole(role) {
   if (role === 'maintainer') return '队长';
   if (role === 'contributor') return '队员';
-  if (role === 'reader') return '成员';
+  if (role === 'reader') return '只读成员';
   return role || '成员';
 }
 
@@ -218,52 +162,150 @@ export function fmtRelativeAge(iso) {
   return `${Math.floor(sec / 86400)} 天前`;
 }
 
-export function greetingText(name) {
-  const h = new Date().getHours();
-  const prefix = h < 12 ? '早上好' : h < 18 ? '下午好' : '晚上好';
-  return `${prefix}，${name || '成员'}`;
+export function send(path, method, body) {
+  return apiFetch(path, { method, body: JSON.stringify(body) });
 }
 
-export function opOrder(slug) {
-  const m = String(slug || '').match(/^(\d+)/);
-  return m ? Number(m[1]) : 999;
+export function button(label, run, css = 'btn-soft') {
+  const b = el('button', css, label);
+  b.type = 'button';
+  b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await run();
+    } catch (error) {
+      showToast(error.message);
+    } finally {
+      b.disabled = false;
+    }
+  };
+  return b;
 }
 
-export function decisionMeta(decision) {
-  const d = String(decision || '').toLowerCase();
-  if (d === 'promoted') return { label: '已晋升', cls: 'c-green' };
-  if (d === 'queued_main') return { label: '冲榜中', cls: 'c-blue' };
-  if (d === 'queued_probe' || d === 'pending') return { label: '探针中', cls: 'c-blue' };
-  if (d === 'gate_failed' || d === 'eval_failed') return { label: '门禁失败', cls: 'c-red' };
-  if (d === 'probe_rejected' || d === 'rolled_back') return { label: '已回退', cls: 'c-red' };
-  if (d === 'no_gain') return { label: '无增益', cls: 'c-orange' };
-  if (d === 'needs_rebase') return { label: '需重基线', cls: 'c-orange' };
-  if (d === 'calibrate_bench') return { label: '需校准', cls: 'c-orange' };
-  return { label: d || '处理中', cls: 'c-muted' };
+export function panel(title, ...children) {
+  const p = el('section', 'paper block');
+  if (title) p.append(el('h2', '', title));
+  p.append(...children);
+  return p;
 }
 
-export function bucketStatusMeta(status) {
-  const s = String(status || '').toUpperCase();
-  if (s === 'SUFFICIENT' || s === 'SEALED') return { label: '已封口', cls: 'c-green' };
-  if (s === 'SATURATED') return { label: '已饱和', cls: 'c-purple' };
-  if (s === 'BLOCKED') return { label: '阻塞', cls: 'c-red' };
-  return { label: 'OPEN', cls: 'c-blue' };
+export function row(...children) {
+  const r = el('div', 'row-actions');
+  r.append(...children.filter(Boolean));
+  return r;
 }
 
-export function taskStatusMeta(status) {
-  const s = String(status || '').toLowerCase();
-  if (s === 'verified') return { label: '已闭环', cls: 'c-green' };
-  if (s === 'waiting_evidence') return { label: '待核验', cls: 'c-blue' };
-  if (s === 'running' || s === 'acknowledged') return { label: '执行中', cls: 'c-green' };
-  if (s === 'queued') return { label: '已入池', cls: 'c-blue' };
-  if (s === 'proposed') return { label: '待审批', cls: 'c-orange' };
-  if (s === 'failed' || s === 'blocked') return { label: '阻塞', cls: 'c-red' };
-  return { label: s || '—', cls: 'c-muted' };
+export function table(labels, data, empty = '暂无记录') {
+  if (!data.length) return el('div', 'empty', empty);
+  const wrap = el('div', 'table-scroll');
+  const grid = el('table', 'ledger');
+  const head = grid.createTHead().insertRow();
+  for (const name of labels) head.append(el('th', '', name));
+  const body = grid.createTBody();
+  for (const values of data) {
+    const tr = body.insertRow();
+    for (const value of values) tr.insertCell().append(value ?? '—');
+  }
+  wrap.append(grid);
+  return wrap;
 }
 
-export function askConfirm(title, message, onConfirm) {
-  byId('confirm-title').textContent = title || '确认操作';
-  byId('confirm-msg').textContent = message || '';
-  state.confirmHandler = onConfirm;
-  byId('modal-confirm').hidden = false;
+export function field(label, name, value = '', config = {}) {
+  const { options, type = 'text', ...attrs } = config;
+  const box = el('label', 'field');
+  const input = el(options ? 'select' : type === 'textarea' ? 'textarea' : 'input', 'inp');
+  if (options) {
+    for (const [key, title] of Object.entries(options)) input.append(new Option(title, key));
+  } else if (type === 'textarea') input.rows = 3;
+  else input.type = type;
+  Object.assign(input, { name, required: true, value: value ?? '' }, attrs);
+  box.append(el('span', '', label), input);
+  return box;
+}
+
+export function choices(label, options, value = '') {
+  const select = el('select', 'inp');
+  select.setAttribute('aria-label', label);
+  for (const [key, title] of Object.entries(options)) select.append(new Option(title, key));
+  select.value = value;
+  return select;
+}
+
+export function opOptions(all = '全部算子') {
+  return Object.fromEntries([['', all], ...state.ops.map((o) => [o.op_slug, o.op_slug])]);
+}
+
+// Never share a content container across asynchronous tab loads.
+export function tabs(titles, active, render) {
+  const group = el('div', 'tab-group');
+  const strip = el('div', 'switch');
+  const body = el('div');
+  const select = (key) => {
+    for (const item of strip.children)
+      item.setAttribute('aria-pressed', String(item.dataset.key === key));
+    const pane = el('div', 'pane');
+    body.replaceChildren(pane);
+    Promise.resolve()
+      .then(() => render(key, pane))
+      .catch((error) => pane.replaceChildren(el('p', 'c-red', error.message)));
+  };
+  for (const [key, label] of Object.entries(titles)) {
+    const item = button(label, () => select(key), '');
+    item.dataset.key = key;
+    strip.append(item);
+  }
+  group.append(strip, body);
+  select(Object.hasOwn(titles, active) ? active : Object.keys(titles)[0]);
+  return group;
+}
+
+export function edit(title, fields, label, save, onSaved) {
+  const modal = byId('modal-edit');
+  const body = byId('edit-body');
+  const submit = byId('edit-submit');
+  const cancel = byId('btn-close-edit');
+  const error = byId('edit-error');
+  const form = byId('edit-form');
+  byId('edit-title').textContent = title;
+  error.textContent = '';
+  body.replaceChildren(...fields);
+  submit.hidden = !save;
+  submit.textContent = label;
+  cancel.textContent = save ? '取消' : '关闭';
+  cancel.onclick = () => {
+    modal.hidden = true;
+    form.onsubmit = null;
+    body.replaceChildren();
+  };
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled || !save) return;
+    const values = Object.fromEntries(new FormData(form));
+    for (const input of form.elements) {
+      if (input.type === 'number') values[input.name] = input.valueAsNumber;
+      if (input.type === 'checkbox') values[input.name] = input.checked;
+    }
+    submit.disabled = cancel.disabled = true;
+    let result;
+    try {
+      result = await save(values);
+    } catch (err) {
+      error.textContent = err.message;
+      return;
+    } finally {
+      submit.disabled = cancel.disabled = false;
+    }
+    cancel.click();
+    try {
+      await onSaved?.(result);
+    } catch (err) {
+      showToast('操作已完成，刷新失败。' + err.message);
+    }
+  };
+  modal.hidden = false;
+  body.scrollTop = 0;
+}
+
+export function query(params) {
+  return new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v != null));
 }

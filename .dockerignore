@@ -11,3 +11,7 @@
 !clients/
 !clients/**
 **/__pycache__/
+!tools/
+!tools/cannjudge-cookie-ext/
+!tools/cannjudge-cookie-ext/**
+**/__pycache__/

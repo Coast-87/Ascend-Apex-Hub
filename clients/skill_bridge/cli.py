@@ -51,6 +51,8 @@ def _parser() -> argparse.ArgumentParser:
     pin.add_argument("workspace_id", type=UUID)
     pin.add_argument("round_id")
     pin.add_argument("--offline", action="store_true")
+    pin.add_argument("--batch", default="b1", help="赛题批次，默认 b1")
+    pin.add_argument("--problem-version", type=int, default=1, help="题目版本，默认 1")
     settlement = subcommands.add_parser(
         "settle-round", help="本地幂等结算已有最终提测结果"
     )
@@ -215,6 +217,8 @@ def _run(arguments: argparse.Namespace) -> int:
                 arguments.round_id.strip(),
                 _trust_key(),
                 online=online,
+                batch_id=arguments.batch,
+                problem_version_id=arguments.problem_version,
             )
             _print(state)
             return int(state["source"] == "needs_review")

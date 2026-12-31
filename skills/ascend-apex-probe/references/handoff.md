@@ -9,4 +9,4 @@
 7. 必交 report.md、summary.json、conclusions.csv。有观测、关系、费用或复算时分别附 observations.csv、relations.csv、costs.csv、reproduce.md。使用 [合成包](example/report.md) 字段。无观测时说明缺项。关联 ID 以分号分隔，非公开材料只给获准的脱敏引用。
 8. 核对题目、身份、条件一致性、命中、可识别性和证据充分性。复算后再对照报告和摘要。每条结果都可退回或撤回。批次完成不触发后续任务。
 
-运行 `python -B scripts/handoff.py references/example`，输出 Hub 研究导入的预演体。脚本只检查结构、引用及基本条件，不代表平台核验。
+运行 `python -B scripts/handoff.py references/example`，生成本地交接预演记录，v3 仅回填最终结论。脚本只检查结构、引用及基本条件，不代表平台核验。

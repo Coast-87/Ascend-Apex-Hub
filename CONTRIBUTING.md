@@ -38,7 +38,7 @@ flowchart LR
 <type>(<scope>): <简明描述>
 ```
 
-示例：`fix(command-center): expire stale agents`、`feat(platform): add task retry limit`、`chore(ci): add Bark notification workflow`。
+示例：`fix(ledger): expire stale write locks`、`feat(platform): export evidence`、`chore(ci): add Bark notification workflow`。
 
 ## 4. 本地开发与提交前检查
 
@@ -54,15 +54,14 @@ uv run --locked ruff format --check
 uv run --locked alembic upgrade head --sql
 
 # 修改 Web 前端静态资源时（必跑）
-node --check app/web/assets/commander.js
-node --check app/web/assets/platform.js
+node --test tests/web*.mjs
 
 # 涉及后端 / 迁移 / 容器 / 数据库连接时（必跑）
 bash tests/integration.sh
 bash tests/smoke.sh
 ```
 
-> 改动 `app/web/assets/*` 时，必须同步递增 `app/web/index.html` 与 `app/web/assets/platform.js` 中对应的 `?v=` 查询版本号，避免浏览器缓存旧文件。
+> 改动 `app/web/assets/*` 时，必须同步递增 `app/web/index.html` 与 `app/web/assets/v3/main.js` 中对应的 `?v=` 查询版本号，避免浏览器缓存旧文件。
 
 ## 5. 自动化机器人与 PR 门禁
 

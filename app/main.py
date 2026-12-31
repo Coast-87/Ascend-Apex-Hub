@@ -5,17 +5,18 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import OperationalError, TimeoutError
 
 from app.api.accounts import router as accounts_router
-from app.api.command_center_routes import router as command_center_router
-from app.api.commander_routes import router as commander_router
-from app.api.council_routes import router as council_router
+from app.api.batch_routes import router as batch_router
 from app.api.dashboard_routes import router as dashboard_router
+from app.api.facts_routes import router as facts_router
 from app.api.flow import router as flow_router
 from app.api.health import router as health_router
 from app.api.intake import router as intake_router
 from app.api.invites import router as invites_router
+from app.api.ledger_routes import router as ledger_router
 from app.api.maintainer import router as maintainer_router
 from app.api.mcp_oauth import router as mcp_oauth_router
 from app.api.platform_routes import router as platform_router
+from app.api.submission_routes import router as submission_router
 from app.api.welcome_routes import router as welcome_router
 from app.db import create_database_engine
 from app.errors import ApiError, ApiRequestMiddleware, error_response, request_id
@@ -51,14 +52,15 @@ app = FastAPI(title="Ascend Apex Platform", lifespan=lifespan)
 app.add_middleware(ApiRequestMiddleware)
 app.include_router(health_router)
 app.include_router(accounts_router)
+app.include_router(batch_router)
 app.include_router(mcp_oauth_router)
 app.include_router(welcome_router)
 app.include_router(dashboard_router)
 app.include_router(invites_router)
 app.include_router(platform_router)
-app.include_router(commander_router)
-app.include_router(command_center_router)
-app.include_router(council_router)
+app.include_router(ledger_router)
+app.include_router(submission_router)
+app.include_router(facts_router)
 app.include_router(intake_router)
 app.include_router(flow_router)
 app.include_router(maintainer_router)

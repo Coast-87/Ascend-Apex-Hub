@@ -1,4 +1,5 @@
 import argparse
+import getpass
 import json
 import os
 import re
@@ -320,7 +321,7 @@ def _parser() -> argparse.ArgumentParser:
     cu = commands.add_parser("create-user")
     cu.add_argument("username")
     cu.add_argument("--display-name", required=True)
-    cu.add_argument("--password", required=True)
+    cu.add_argument("--password", help="Omit to read interactively without echo")
     cu.add_argument("--admin", action="store_true")
     cu.add_argument("--space", type=UUID)
     cu.add_argument("--team", type=UUID)
@@ -397,6 +398,8 @@ def _run(session: Session, args) -> dict:
                 raise ValueError(
                     "Username/email must be 2–80 chars of lowercase letters, digits, or . _ @ -"
                 )
+            if args.password is None:
+                args.password = getpass.getpass("新账号密码（至少 8 位） ")
             if len(args.password) < 8:
                 raise ValueError("Password must be at least 8 characters")
             pw_hash = hash_password(args.password)

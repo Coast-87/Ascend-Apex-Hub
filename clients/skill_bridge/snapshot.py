@@ -293,8 +293,20 @@ class SnapshotCache:
             )
 
     def pin(
-        self, workspace_id: UUID, round_id: str, trust: TrustKey | None, *, online: bool
+        self,
+        workspace_id: UUID,
+        round_id: str,
+        trust: TrustKey | None,
+        *,
+        online: bool,
+        batch_id: str = "b1",
+        problem_version_id: int = 1,
     ) -> dict:
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", batch_id) or not _integer(
+            problem_version_id, minimum=1
+        ):
+            raise ValueError("Invalid batch or problem version")
+        require_general = (batch_id, problem_version_id) != ("b1", 1)
         identity = (str(workspace_id), round_id)
         with self._database() as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -344,6 +356,18 @@ class SnapshotCache:
                 observed_space,
             ):
                 raise ValueError("Cached manifest does not match the recorded release")
+            # A pre-existing pin must pass the same check as a new cache hit.
+            # Only the signed, fully verified manifest can assert portability.
+            if require_general or snapshot.invalidation_epoch == epoch:
+                for record in manifest["files"]:
+                    _read_verified_file(location, record)
+            if require_general and manifest.get("offline_scope") != "general":
+                return {
+                    **state,
+                    "source": "needs_review",
+                    "reason": "GENERAL_SNAPSHOT_REQUIRED",
+                    "release_seq": seq,
+                }
             if snapshot.invalidation_epoch != epoch:
                 if existing_pin:
                     return {**state, "source": "needs_review", "release_seq": seq}
@@ -355,8 +379,6 @@ class SnapshotCache:
                     "source": "seed",
                     "reason": "INVALIDATION_EPOCH_ADVANCED",
                 }
-            for record in manifest["files"]:
-                _read_verified_file(location, record)
             connection.execute(
                 "INSERT OR IGNORE INTO round_pins VALUES (?, ?, ?, ?)",
                 (*identity, *pin),

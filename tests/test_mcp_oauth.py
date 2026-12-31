@@ -15,7 +15,6 @@ from fastapi.testclient import TestClient
 from material_fixtures import enroll
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from test_platform_refactor import platform_hub as platform_hub
 
 from app import mcp_oauth
 from app.api import mcp_oauth as routes
@@ -253,15 +252,13 @@ def test_consent_and_mcp(flow, monkeypatch):
     def unexpected_maintenance(*args, **kwargs):
         pytest.fail("Read-only OAuth overview performed workflow maintenance")
 
-    for name in ("ensure_default_ops", "reap_expired_leases", "sync_board_for_space"):
-        monkeypatch.setattr(f"app.platform.workflow.{name}", unexpected_maintenance)
-
+    monkeypatch.setattr("app.platform.dashboard.sync_board", unexpected_maintenance)
     f = flow
     c = f.c
     page = c.get("/oauth/authorize", params=f.params)
     assert "test &lt;Agent&gt;" in page.text and str(f.aid) in page.text
     assert str(f.other) not in page.text and f.raw not in page.text
-    assert "30 天内续期" in page.text and "自动发布" in page.text
+    assert "30 天内续期" in page.text and "提交知识候选" in page.text
     assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
     consent(f, decision="deny")
     for headers, agent in [
@@ -291,7 +288,7 @@ def test_consent_and_mcp(flow, monkeypatch):
     assert rpc(c, pair["refresh_token"]).status_code == 401
     assert (
         c.get(
-            "/api/v1/workflow/overview", headers={"Authorization": "Bearer " + access}
+            "/api/v1/dashboard", headers={"Authorization": "Bearer " + access}
         ).status_code
         == 401
     )
@@ -311,9 +308,13 @@ def test_consent_and_mcp(flow, monkeypatch):
         ]["isError"]
         is False
     )
-    denied = rpc(c, access, "tools/call", name="wf_claim_task", arguments={}).json()[
-        "result"
-    ]
+    denied = rpc(
+        c,
+        access,
+        "tools/call",
+        name="wf_claim_task",
+        arguments={"op_slug": "demo", "expected_parent_rev": 0, "golden_sha256": None},
+    ).json()["result"]
     assert denied["isError"] and "proposals:write" in str(denied)
     with Session(f.admin) as db:
         stored = db.get(McpOAuthToken, token_digest(access))
@@ -475,7 +476,7 @@ def test_oauth_workspace_and_read_only_lease(flow, monkeypatch):
     assert meta == {"resource": RESOURCE, "google_redirects": False}
     touches = []
     monkeypatch.setattr(
-        "app.mcp_remote.workflow.touch_agent_leases",
+        "app.mcp_remote.ledger.heartbeat",
         lambda *args, **kwargs: touches.append(kwargs["agent_id"]),
     )
     for write in (False, True):
@@ -497,7 +498,7 @@ def test_oauth_workspace_and_read_only_lease(flow, monkeypatch):
             arguments={"op_slug": "demo"},
         )
         assert not result.json()["result"]["isError"]
-        assert touches == ([str(f.aid)] if write else [])
+        assert touches == []
 
 
 def test_access_expiry_and_response_guard(flow):

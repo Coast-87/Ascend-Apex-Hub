@@ -357,7 +357,7 @@ def make_handler(state: ReceiverState):
             warning = (
                 None
                 if has_auth_cookie
-                else "未包含 cannjudge_auth Cookie，当前 apex_edge.py 仅使用 Cookie 头请求，请确认是否能正常提测"
+                else "未包含 cannjudge_auth Cookie，本机提测 CLI 需要有效的 Cookie，请确认是否能正常提测"
             )
             warn_suffix = f" [WARN: {warning}]" if warning else ""
             print(

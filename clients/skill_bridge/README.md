@@ -16,6 +16,10 @@
 
 `pin-round <workspace_uuid> <round_id>` 为该轮首次选择版本，之后重复运行返回相同版本。`--offline` 用于断网时显式读取缓存，结果标记为 `stale`。尚无可用快照时返回 `seed`，供原有 Skill 流程选择包内基座。观察到撤销 epoch 推进后，已固定的旧快照返回 `needs_review`，新轮次在同步到匹配版本前使用 `seed`。
 
+省略批次和题目版本时按第一批初版（`--batch b1 --problem-version 1`）读取，仍可使用原有签名快照。切换批次或题目版本时，每次固定轮次都要显式指定，例如 `pin-round <workspace_uuid> <round_id> --batch b2 --problem-version 1 --offline`。其他批次与第一批后续题版只接受签名清单中 `offline_scope` 为 `general` 的快照，离线文件限通用知识与保护规则。
+
+遇到旧清单时返回 `needs_review` 和原因 `GENERAL_SNAPSHOT_REQUIRED`，退出码为 1。客户端保留原缓存与原轮次记录，不返回快照路径。待服务端发布通用快照后运行 `sync` 再固定新轮次。轮次仍按 `workspace_id` 和 `round_id` 固定，建议为每个批次和题版分别使用独立的工作区 UUID 与 profile，避免复用已固定的历史轮次。
+
 ## 基线核验
 
 `legacy-preview <archive.zip>` 按原始 v1.1.0 校验值核对 ZIP，并输出 Layer 0 文件计数、旧条目等级、算子族、案例和 INDEX 引用核验结果。可用 `--include-file-hashes` 生成逐文件校验清单。命令只读扫描归档，迁移与原 Skill 接入可基于它的输出继续开展。

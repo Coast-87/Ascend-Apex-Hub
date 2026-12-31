@@ -15,13 +15,3 @@ def enroll(space, *subjects):
             approval_id=str(uuid4()), role="internal", expires_at="2099-01-01T00:00:00Z"
         )
     path.write_text(json.dumps(data))
-
-
-def simulated_judge(monkeypatch):
-    """Only the legacy state machine runs; simulated peers live in TestClient."""
-    from app.platform import judge_channels, material_policy
-
-    # Legacy fixtures have no enrolled Edge or stored material. They never download or send.
-    monkeypatch.setattr(judge_channels, "dispatch_key", lambda *a, **kw: None)
-
-    monkeypatch.setattr(material_policy, "external", lambda *args, **kwargs: True)

@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.errors import ApiError
 from app.models import AuditEvent, Evidence, Membership, Space
+from app.publisher.applicability import PROTECTED_ENFORCEMENT, legacy_operators
 from app.publisher.families import (
     describe_family,
     family_revisions,
@@ -49,7 +50,6 @@ from app.publisher.schemas import (
     family_keyword_key,
 )
 
-PROTECTED_ENFORCEMENT = {"hard_ban", "protected_rule"}
 MAX_RELEASE_ENTRIES = 1000
 MAX_ENTRY_BYTES = 64 * 1024
 MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
@@ -480,11 +480,17 @@ def _write_release(
     seq = (head.head_seq or 0) + 1
     ordered_families = [families[slug] for slug in sorted(families)]
     manifest_families = [describe_family(family) for family in ordered_families]
+    # The immutable registry includes prior b1/v1 evidence for historic reads
+    # and rollback. Offline consumers share a single bundle across batches.
+    shared = {
+        key: entry for key, entry in entries.items() if not legacy_operators(entry)
+    }
+    offline = [record for record in manifest_entries if record.entry_id in shared]
     entry_files = [
-        render_index(manifest_entries, seq, manifest_families),
-        render_quickref(list(entries.values()), seq),
+        render_index(offline, seq, manifest_families),
+        render_quickref(list(shared.values()), seq),
     ]
-    entry_files.extend(render_entry(entry) for entry in entries.values())
+    entry_files.extend(render_entry(entry) for entry in shared.values())
     family_files = [
         render_family_template(row.slug, row.template) for row in ordered_families
     ]
@@ -498,6 +504,7 @@ def _write_release(
     manifest_body = {
         "schema_version": 1,
         "renderer_version": 1,
+        "offline_scope": "general",
         "space_id": str(head.space_id),
         "release_seq": seq,
         "parent_seq": head.head_seq,

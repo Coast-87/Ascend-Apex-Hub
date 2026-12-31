@@ -17,6 +17,7 @@ COPY app ./app
 COPY migrations ./migrations
 COPY skills ./skills
 COPY clients ./clients
+COPY tools/cannjudge-cookie-ext ./tools/cannjudge-cookie-ext
 COPY alembic.ini ./
 RUN mkdir -p /var/lib/apex/snapshots && chown -R 10001:10001 /var/lib/apex/snapshots
 USER 10001:10001

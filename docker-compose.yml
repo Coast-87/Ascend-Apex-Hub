@@ -1,6 +1,6 @@
 x-hub: &hub
   build: .
-  image: ascend-apex-hub:dev
+  image: ascend-apex-hub:v3-dev
   environment:
     PGHOST: postgres
     PGDATABASE: apex
@@ -15,7 +15,7 @@ services:
       POSTGRES_USER: apex
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - postgres-v3-data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "apex", "-d", "apex"]
       interval: 3s
@@ -48,14 +48,10 @@ services:
       APEX_MCP_OAUTH_ISSUER: ${APEX_MCP_OAUTH_ISSUER:-}
       APEX_MCP_OAUTH_GOOGLE_REDIRECTS: ${APEX_MCP_OAUTH_GOOGLE_REDIRECTS:-0}
       APEX_GLOBAL_ADMIN_TOKEN: ${APEX_GLOBAL_ADMIN_TOKEN:-}
-      APEX_RESEARCH_PLATFORM: ${APEX_RESEARCH_PLATFORM:-}
-      APEX_RESEARCH_COMPETITION_ID: ${APEX_RESEARCH_COMPETITION_ID:-}
       APEX_SNAPSHOT_DIR: /var/lib/apex/snapshots
       APEX_BOARD_MCP_URL: ${APEX_BOARD_MCP_URL:-}
-      APEX_CREDENTIAL_KEY: ${APEX_CREDENTIAL_KEY:-}
-      APEX_ALLOW_LOCAL_LLM: ${APEX_ALLOW_LOCAL_LLM:-}
     volumes:
-      - snapshots-data:/var/lib/apex/snapshots
+      - snapshots-v3-data:/var/lib/apex/snapshots
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -69,7 +65,7 @@ services:
 
   governor:
     <<: *hub
-    command: ["python", "-m", "app.worker", "--publish", "--auto-verify-evidence"]
+    command: ["python", "-m", "app.worker"]
     environment:
       PGHOST: postgres
       PGDATABASE: apex
@@ -77,14 +73,12 @@ services:
       PGPASSWORD: ${APEX_WORKER_PASSWORD:-${APEX_API_PASSWORD:-${POSTGRES_PASSWORD}}}
       APEX_SNAPSHOT_DIR: /var/lib/apex/snapshots
       APEX_BOARD_MCP_URL: ${APEX_BOARD_MCP_URL:-}
-      APEX_CREDENTIAL_KEY: ${APEX_CREDENTIAL_KEY:-}
-      APEX_ALLOW_LOCAL_LLM: ${APEX_ALLOW_LOCAL_LLM:-}
     volumes:
-      - snapshots-data:/var/lib/apex/snapshots
+      - snapshots-v3-data:/var/lib/apex/snapshots
     depends_on:
       migrate:
         condition: service_completed_successfully
 
 volumes:
-  postgres-data:
-  snapshots-data:
+  postgres-v3-data:
+  snapshots-v3-data:

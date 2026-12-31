@@ -13,14 +13,10 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/manage/assets/favicon-32.png?v=3">
   <link rel="apple-touch-icon" sizes="180x180" href="/manage/assets/apple-touch-icon.png?v=3">
   <script src="/manage/assets/summit-theme.js?v=2"></script>
-  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=13">
-  <link rel="stylesheet" href="/manage/assets/summit-home.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/summit-command.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/summit-library.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/summit-compute.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/summit-settings.css?v=1">
-  <link rel="stylesheet" href="/manage/assets/summit-welcome.css?v=1">
-  <script type="module" src="/manage/assets/v3/main.js?v=13&amp;rev=welcome"></script>
+  <link rel="stylesheet" href="/manage/assets/apex-v3.css?v=31">
+  <link rel="stylesheet" href="/manage/assets/summit-home.css?v=31">
+  <link rel="stylesheet" href="/manage/assets/summit-welcome.css?v=31">
+  <script type="module" src="/manage/assets/v3/main.js?v=31"></script>
 </head>
 <body>
   <div class="shell">
@@ -33,6 +29,10 @@
           <span class="divider" aria-hidden="true"></span>
           <span id="team-name-static">加载中…</span>
           <select id="team-switcher" aria-label="切换战队" hidden></select>
+          <label id="batch-picker" hidden>
+            <select id="batch-switcher" aria-label="切换赛题批次"></select>
+            <small class="num" id="round-label"></small>
+          </label>
         </div>
         <nav class="nav" role="tablist" aria-label="工作台">
           <button class="navitem active" type="button" role="tab" aria-selected="true" aria-controls="view-welcome" data-view="welcome" id="nav-welcome">
@@ -41,17 +41,14 @@
           <button class="navitem" type="button" role="tab" aria-selected="false" aria-controls="view-home" data-view="home" id="nav-home">
             <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#grid"></use></svg><span class="nav-long">战队总览</span><span class="nav-short">总览</span>
           </button>
-          <button class="navitem" type="button" role="tab" aria-selected="false" aria-controls="view-ai" data-view="ai" id="nav-ai">
-            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#ai"></use></svg><span class="nav-long">AI 指挥台</span><span class="nav-short">指挥台</span><span class="count" id="nav-order-count" hidden></span>
-          </button>
           <button class="navitem" type="button" role="tab" aria-selected="false" aria-controls="view-kb" data-view="kb" id="nav-kb">
-            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#book-open"></use></svg><span>知识库</span><span class="count" id="nav-kb-count" hidden></span>
+            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#book-open"></use></svg><span class="nav-long">知识与探针</span><span class="nav-short">知识</span>
           </button>
           <button class="navitem" type="button" role="tab" aria-selected="false" aria-controls="view-compute" data-view="compute" id="nav-compute">
-            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#cpu"></use></svg><span class="nav-long">算力与流水</span><span class="nav-short">算力</span>
+            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#cpu"></use></svg><span class="nav-long">提测与配额</span><span class="nav-short">提测</span>
           </button>
           <button class="navitem" type="button" role="tab" aria-selected="false" aria-controls="view-settings" data-view="settings" id="nav-settings">
-            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#settings"></use></svg><span class="nav-long">设置与成员</span><span class="nav-short">设置</span>
+            <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#settings"></use></svg><span class="nav-long">设置与审计</span><span class="nav-short">设置</span>
           </button>
         </nav>
         <div class="personal">
@@ -78,7 +75,7 @@
             <h1 id="stage-title"></h1>
             <p id="stage-summary"></p>
           </div>
-          <button type="button" class="btn primary" id="btn-open-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入节点</button>
+          <button type="button" class="btn primary" id="btn-open-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
         </header>
         <div class="wrap load-error" id="page-error" role="alert" hidden>
           <span></span><button type="button" class="btn-link" id="retry-page">重新加载</button>
@@ -129,7 +126,7 @@
                 <select id="aw-city" aria-label="切换天气城市" disabled></select>
               </label>
               <div class="aw-cta">
-                <button class="aw-action" type="button" id="aw-brief" aria-haspopup="dialog"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#ai"/></svg>今日简报<svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#arrow-right"/></svg></button>
+                <button class="aw-action" type="button" id="aw-brief" aria-haspopup="dialog"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#activity"/></svg>赛况速览<svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#arrow-right"/></svg></button>
                 <button class="aw-back" type="button" id="aw-resume"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#circle-play"/></svg><span>继续上次工作</span></button>
               </div>
             </div>
@@ -145,12 +142,12 @@
                 <span class="aw-value"><strong>—</strong></span>
               </button>
               <button type="button" id="aw-npu" class="aw-metric aw-m3">
-                <span class="aw-caption"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#cpu"/></svg><span>NPU 在线</span></span>
+                <span class="aw-caption"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#cpu"/></svg><span>910B 在线</span></span>
                 <span class="aw-value"><strong>—</strong></span>
                 <span class="aw-blocks" aria-hidden="true"></span>
               </button>
               <button type="button" id="aw-quota" class="aw-metric aw-m4">
-                <span class="aw-caption"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#target"/></svg><span>今日剩余提测</span></span>
+                <span class="aw-caption"><svg class="aw-ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#target"/></svg><span>今日主号剩余</span></span>
                 <span class="aw-value"><strong>—</strong></span>
                 <svg class="aw-ring" viewBox="0 0 58 58" aria-hidden="true" hidden><circle cx="29" cy="29" r="23"/><circle cx="29" cy="29" r="23" pathLength="100" transform="rotate(-90 29 29)"/></svg>
               </button>
@@ -158,10 +155,10 @@
             <div class="aw-work">
               <section class="aw-paper" aria-labelledby="aw-task-title">
                 <div class="aw-sectionhead">
-                  <h2><span id="aw-task-title">战队工单</span><span class="aw-count" id="aw-count" hidden></span></h2>
-                  <div id="aw-tabs" role="group" aria-label="按进度筛选">
-                    <button type="button" data-done="0" aria-pressed="true">待处理</button>
-                    <button type="button" data-done="1" aria-pressed="false">已完成</button>
+                  <h2><span id="aw-task-title">写锁与待处理</span><span class="aw-count" id="aw-count" hidden></span></h2>
+                  <div id="aw-tabs" role="group" aria-label="切换当前事项和交接记录">
+                    <button type="button" data-done="0" aria-pressed="true">当前</button>
+                    <button type="button" data-done="1" aria-pressed="false">交接</button>
                   </div>
                 </div>
                 <div id="aw-tasks" aria-live="polite"></div>
@@ -183,7 +180,7 @@
             <div class="landscape" aria-hidden="true"></div>
             <div class="wrap hero-in">
               <h1>
-                <button type="button" data-ranks aria-haspopup="dialog" title="查看赛事榜单与排名走势">
+                <button type="button" data-ranks aria-haspopup="dialog" title="查看战队排名与排名走势">
                   <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#trophy"></use></svg>战队总排名<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg>
                 </button>
               </h1>
@@ -195,780 +192,68 @@
               <div class="numbers">
                 <div><span>战队总分</span><strong id="kpi-total">—</strong></div>
                 <div><span>距前十</span><strong id="kpi-gap">—</strong></div>
-                <div><span>前五算子</span><strong id="kpi-top-five">—</strong></div>
+                <div><span>待验收</span><strong id="kpi-pending">—</strong></div>
               </div>
               <div class="hero-actions">
-                <button type="button" class="btn primary" id="home-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入节点</button>
+                <button type="button" class="btn primary" id="home-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>接入向导</button>
                 <button type="button" class="btn" id="btn-home-sync-board"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#refresh-cw"></use></svg><span>同步榜单</span></button>
                 <span id="home-sync-time" class="home-live" hidden></span>
               </div>
             </div>
           </section>
-
-          <div class="wrap home-notice" id="home-notice" role="status" hidden>
-            <span id="home-notice-text"></span>
-            <button type="button" class="btn-link" id="btn-home-reload">重试</button>
-          </div>
-
-          <div class="wrap home-layout">
-            <section class="paper home-ops" aria-labelledby="ops-heading">
-              <header class="boxhead">
-                <h2 id="ops-heading">算子战局<span class="op-count" id="home-op-count">—</span></h2>
-                <div class="filters">
-                  <div class="switch" id="op-filter-seg" role="group" aria-label="筛选算子">
-                    <button type="button" data-filter="all" class="active" aria-pressed="true">全部</button>
-                    <button type="button" data-filter="focus" aria-pressed="false">优先攻坚</button>
-                    <button type="button" data-filter="sealed" aria-pressed="false">前五 / 封口</button>
-                  </div>
-                  <button type="button" id="btn-op-search" class="tool" aria-label="搜索算子" aria-controls="home-search" aria-expanded="false" title="搜索算子"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#search"></use></svg></button>
-                </div>
-              </header>
-              <div class="op-search" id="home-search" hidden>
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#search"></use></svg>
-                <input type="search" id="op-query" placeholder="输入算子名称或编号" aria-label="搜索算子" autocomplete="off">
-                <button type="button" id="btn-close-search" aria-label="关闭搜索"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#x"></use></svg></button>
-              </div>
-              <table aria-label="算子战局，默认按加权分差从高到低排序">
-                <thead>
-                  <tr>
-                    <th><button type="button" data-sort="name">算子名称<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevrons-up-down"></use></svg></button></th>
-                    <th><button type="button" data-sort="rank">排名<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevrons-up-down"></use></svg></button></th>
-                    <th><button type="button" data-sort="score">最高分<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevrons-up-down"></use></svg></button></th>
-                    <th><button type="button" data-sort="gap">距榜首<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevrons-up-down"></use></svg></button></th>
-                    <th>7 天得分趋势</th>
-                    <th>当前状态</th>
-                    <th aria-label="查看详情"></th>
-                  </tr>
-                </thead>
-                <tbody id="home-op-table"></tbody>
-              </table>
-              <div class="empty" id="home-ops-empty">
-                <span id="home-ops-message">正在加载算子…</span>
-                <button type="button" class="btn-link" id="btn-reset-ops" hidden>重置筛选</button>
-              </div>
+          <div class="wrap board-body">
+            <section class="paper notice" aria-label="队长置顶公告">
+              <strong>队长置顶公告</strong>
+              <div id="announcement"></div>
+              <button class="btn-link" id="edit-announcement" type="button" hidden>编辑公告</button>
             </section>
-            <aside class="home-rail" aria-label="资源与动态">
-              <section class="paper resources">
-                <header class="boxhead">
-                  <h2>资源概况</h2>
-                  <button type="button" id="btn-home-go-compute" class="home-more">查看详情<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg></button>
-                </header>
-                <button type="button" class="meterinfo" id="btn-home-resources">
-                  <svg viewBox="0 0 152 152" class="home-meter" id="resource-rings" aria-hidden="true">
-                    <defs>
-                      <linearGradient id="blueArc" x1=".26" y1="1" x2=".55" y2="0">
-                        <stop stop-color="#1b56ff"/><stop offset="1" stop-color="#49a6ff"/>
-                      </linearGradient>
-                      <linearGradient id="purpleArc" x1=".28" y1=".97" x2=".8" y2="0">
-                        <stop stop-color="#7a55fd"/><stop offset="1" stop-color="#b093ff"/>
-                      </linearGradient>
-                    </defs>
-                    <g fill="none" transform="rotate(-90 76 76)">
-                      <circle cx="76" cy="76" r="71" stroke-width="4" pathLength="480" stroke-dasharray="1.15 4.85" class="ticks"/>
-                      <g stroke-width="11">
-                        <circle cx="76" cy="76" r="57" stroke="#4380ff" opacity=".13"/>
-                        <circle cx="76" cy="76" r="57" pathLength="100" stroke="url(#blueArc)" stroke-dasharray="0 100" id="npu-ring"/>
-                        <circle cx="76" cy="76" r="41" stroke="#9c79ff" opacity=".14"/>
-                        <circle cx="76" cy="76" r="41" pathLength="100" stroke="url(#purpleArc)" stroke-dasharray="0 100" id="quota-ring"/>
-                      </g>
-                    </g>
-                    <use href="/manage/assets/apex-symbols.svg?v=2#cpu" x="61" y="61" width="30" height="30" stroke="currentColor" stroke-width="1.55" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
-                  </svg>
-                  <span class="legend" id="resource-legend">
-                    <span><i></i>910B 在线<strong id="kpi-npu">—</strong></span>
-                    <span><i></i>主号剩余<strong id="kpi-quota">—</strong></span>
-                    <span><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#bot"></use></svg>在线 Agent<strong id="kpi-agents">—</strong></span>
-                  </span>
-                </button>
-              </section>
-              <section class="paper home-feed">
-                <header class="boxhead">
-                  <h2>团队动态</h2>
-                  <button type="button" id="btn-home-go-runs" class="home-more">查看流水<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg></button>
-                </header>
-                <div class="events" id="home-activity-feed"><div class="empty">正在加载动态…</div></div>
-                <button type="button" class="home-more" id="btn-home-events" aria-expanded="false" aria-controls="home-activity-feed" hidden>全部动态</button>
-              </section>
-            </aside>
+            <section class="paper">
+              <header class="boxhead">
+                <h2>算子战局</h2>
+                <input id="op-query" type="search" class="inp" aria-label="搜索算子" placeholder="算子名称或编号">
+              </header>
+              <div id="ops-table"></div>
+            </section>
           </div>
-
-          <footer class="wrap home-foot">
-            <button type="button" id="btn-home-skill-ver"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#package-check"></use></svg><span>主战技能包</span></button>
-            <button type="button" id="btn-home-kb-pending">知识库</button>
-            <button type="button" id="btn-home-go-ai"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#messages-square"></use></svg>进入 AI 指挥台<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg></button>
-          </footer>
-
         </div>
-
+        <div class="view wrap" id="view-kb" role="tabpanel" aria-labelledby="nav-kb" hidden></div>
+        <div class="view wrap" id="view-compute" role="tabpanel" aria-labelledby="nav-compute" hidden></div>
+        <div class="view wrap" id="view-settings" role="tabpanel" aria-labelledby="nav-settings" hidden></div>
+        <div class="overlay right" id="op-drawer" role="dialog" aria-modal="true" aria-labelledby="dr-title" hidden>
+          <section class="drawer">
+            <div class="card-head bordered">
+              <h2 id="dr-title"></h2>
+              <button class="btn-soft" type="button" id="btn-close-drawer">关闭</button>
+            </div>
+            <div class="drawer-body scroll" id="dr-body"></div>
+          </section>
+        </div>
         <div class="overlay" id="modal-ranks" role="dialog" aria-modal="true" aria-labelledby="ranks-title" hidden>
           <div class="modal">
             <div class="card-head bordered">
-              <h2 id="ranks-title">赛事榜单</h2>
-              <button type="button" class="tool" id="btn-close-ranks" aria-label="关闭赛事榜单"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#x"></use></svg></button>
+              <h2 id="ranks-title">战队排名</h2>
+              <button type="button" class="tool" id="btn-close-ranks" aria-label="关闭战队排名"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#x"></use></svg></button>
             </div>
             <div class="modal-body">
               <div class="rank-tools">
                 <h3>排名走势</h3>
                 <div class="switch" id="rank-range" role="group" aria-label="排名走势时间范围">
                   <button type="button" data-days="1" aria-pressed="false">24 小时</button>
-                  <button type="button" data-days="7" aria-pressed="true" class="active">7 天</button>
-                  <button type="button" data-days="30" aria-pressed="false">30 天</button>
+                  <button type="button" data-days="7" aria-pressed="true" class="active">全部记录</button>
                 </div>
               </div>
               <div id="rank-chart"></div>
               <div id="home-rank-summary"></div>
-              <div id="home-leaderboard" class="lb-list"></div>
             </div>
             <div class="modal-foot">
               <button type="button" class="btn-soft" id="btn-bind-team">绑定队名</button>
             </div>
           </div>
         </div>
-
-        <!-- VIEW 2: AI COMMAND CONSOLE -->
-        <div class="view wrap" id="view-ai" role="tabpanel" aria-labelledby="nav-ai" hidden>
-          <div class="command-toolbar">
-            <div id="ai-rail-seg" role="group" aria-label="指挥台分区">
-              <button type="button" data-rail="orders" aria-controls="rail-pane-orders" aria-pressed="true"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#panels-top-left"></use></svg>工单看板</button>
-              <button type="button" data-rail="chat" aria-controls="rail-pane-chat" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#messages-square"></use></svg>AI 会话</button>
-              <button type="button" data-rail="probes" aria-controls="rail-pane-probes" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#microscope"></use></svg>探针实验</button>
-              <button type="button" data-rail="memory" aria-controls="rail-pane-memory" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#notebook-tabs"></use></svg>上下文记忆</button>
-            </div>
-            <label class="command-filter">
-              <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#funnel"></use></svg>
-              <select id="ai-op-select" aria-label="按算子筛选"></select>
-            </label>
-          </div>
-          <div class="command-board" id="rail-pane-orders">
-            <div class="rail-subhead">
-              <span id="rail-order-meta">加载中...</span>
-              <div class="toolbar-group">
-                <button class="btn-link" type="button" id="btn-ai-manual-ticket" hidden>单题督察</button>
-                <button class="btn-link" type="button" id="btn-ai-scan-tickets" hidden>巡检异常</button>
-                <button class="btn-primary" type="button" id="btn-open-new-task" hidden>＋ 新建工单</button>
-              </div>
-            </div>
-            <div id="rail-orders-list" aria-label="工单进度"></div>
-            <div id="rail-pending-directives-box" hidden></div>
-            <div id="rail-active-directives-box" hidden></div>
-            <form class="inline-form" id="directive-create-form" hidden>
-              <select class="inp mono" id="dir-create-op" aria-label="指令算子"></select>
-              <div class="two-col">
-                <select class="inp" id="dir-create-kind" aria-label="指令类型">
-                  <option value="REDIRECT">REDIRECT 转向</option>
-                  <option value="REQUEST_PROBE">REQUEST_PROBE 探针</option>
-                  <option value="BAN_HYPOTHESIS">BAN_HYPOTHESIS 禁区</option>
-                  <option value="FORCE_HANDOFF">FORCE_HANDOFF 换班</option>
-                </select>
-                <input class="inp mono" id="dir-create-priority" type="number" min="1" max="200" value="100" placeholder="优先级">
-              </div>
-              <input class="inp" id="dir-create-title" type="text" maxlength="160" placeholder="指令标题（队长下发立即生效）" required>
-              <textarea class="inp" id="dir-create-body" rows="2" maxlength="3000" placeholder="详细要求或边界条件（可选）"></textarea>
-              <div class="form-end">
-                <button class="btn-soft" type="button" id="btn-cancel-dir-form">取消</button>
-                <button class="btn-primary" type="submit">立即下发</button>
-              </div>
-            </form>
-            <div id="rail-tickets-box" hidden></div>
-          </div>
-
-          <div class="paper command-records" id="rail-pane-probes" hidden>
-            <div class="rail-subhead">
-              <span id="rail-probe-meta">按题隔离 · 协议与回填分离</span>
-              <div class="toolbar-group">
-                <button class="btn-link" type="button" id="btn-toggle-handoff-form">+ 导入交接</button>
-                <button class="btn-link" type="button" id="btn-toggle-fact-form" hidden>+ 事实</button>
-                <button class="btn-link" type="button" id="btn-toggle-probe-form">+ 回填</button>
-              </div>
-            </div>
-            <div class="soft-box probe-banner" id="probe-reserve-banner" hidden></div>
-            <form class="inline-form" id="probe-handoff-form" hidden>
-              <textarea class="inp mono" id="probe-handoff-json" rows="4" placeholder="粘贴 A13 交接 JSON（包含题目范围、摘要、可用时间与数据表）"></textarea>
-              <div class="form-end">
-                <button class="btn-soft" type="button" id="btn-cancel-handoff-form">取消</button>
-                <button class="btn-soft" type="button" id="btn-handoff-dryrun">预演 (dry_run)</button>
-                <button class="btn-primary" type="submit">确认导入</button>
-              </div>
-            </form>
-            <form class="inline-form" id="probe-fact-form" hidden>
-              <select class="inp mono" id="fact-rec-op" aria-label="事实算子"></select>
-              <div class="two-col">
-                <input class="inp mono" id="fact-rec-sig" type="text" maxlength="160" placeholder="关联签名(可选)">
-                <select class="inp" id="fact-rec-conf" aria-label="置信度">
-                  <option value="high">高置信</option>
-                  <option value="medium">中置信</option>
-                  <option value="low">低置信</option>
-                </select>
-              </div>
-              <textarea class="inp" id="fact-rec-text" rows="2" maxlength="600" placeholder="沉淀可复用的客观探针事实（必填）" required></textarea>
-              <div class="form-end">
-                <button class="btn-soft" type="button" id="btn-cancel-fact-form">取消</button>
-                <button class="btn-primary" type="submit">写入事实</button>
-              </div>
-            </form>
-            <form class="inline-form" id="probe-record-form" hidden>
-              <select class="inp mono" id="probe-rec-op" aria-label="探针题目"></select>
-              <select class="inp" id="probe-rec-kind" aria-label="探针类型">
-                <option value="hidden_score">隐藏分摸底</option>
-                <option value="shape_bisect">二分探形状</option>
-                <option value="cold_scalar">冷热标量差</option>
-                <option value="node_noise">节点噪声基线</option>
-                <option value="ab_verify">平台 A/B 对照</option>
-              </select>
-              <input class="inp mono" id="probe-rec-sig" type="text" placeholder="目标防重签名（必填）" required>
-              <div class="two-col">
-                <input class="inp mono" id="probe-rec-score" type="number" step="0.01" placeholder="得分">
-                <input class="inp mono" id="probe-rec-est" type="number" step="0.01" placeholder="隐藏估算">
-              </div>
-              <div class="two-col">
-                <input class="inp mono" id="probe-rec-hv" type="number" step="0.0001" placeholder="h/v(可选)">
-                <input class="inp mono" id="probe-rec-vis" type="number" step="0.01" placeholder="可见分 vis_score(可选)">
-              </div>
-              <div class="two-col">
-                <input class="inp mono" id="probe-rec-base-score" type="number" step="0.01" placeholder="同节点基线分(可选)">
-                <input class="inp mono" id="probe-rec-base-hv" type="number" step="0.0001" placeholder="同节点基线 h/v(可选)">
-              </div>
-              <div class="two-col">
-                <input class="inp mono" id="probe-rec-local-proxy" type="number" step="0.0001" placeholder="本地代理(可选)">
-                <input class="inp mono" id="probe-rec-wbi" type="number" step="0.001" placeholder="大桶带宽比(可选)">
-              </div>
-              <input class="inp mono" id="probe-rec-node" type="text" maxlength="80" placeholder="配对节点标识 node_id(可选，如 fast_node_1)">
-              <input class="inp" id="probe-rec-conclusion" type="text" placeholder="记录结论、来源与未知项，入账不等于验收">
-              <div class="form-end">
-                <button class="btn-soft" type="button" id="btn-cancel-probe-form">取消</button>
-                <button class="btn-primary" type="submit">写入账本</button>
-              </div>
-            </form>
-            <div id="rail-probe-protocol-box" class="stack-list"></div>
-            <div id="rail-probes-list"></div>
-          </div>
-
-          <div class="paper command-records" id="rail-pane-memory" hidden>
-            <div class="rail-subhead">
-              <span>约定与注入上下文</span>
-              <button class="btn-link" type="button" id="btn-edit-note" hidden>编辑约定</button>
-            </div>
-            <div id="rail-memory-list"></div>
-          </div>
-          <section class="card" id="rail-pane-chat" aria-label="AI 会话" hidden>
-            <div class="chat-toolbar">
-              <div class="toolbar-group">
-                <div class="segment" id="ai-mode-seg">
-                  <button type="button" class="active" data-mode="team">团队指挥</button>
-                  <button type="button" data-mode="private">私密推演</button>
-                </div>
-                <select class="pill-select" id="ai-thread-select" aria-label="会话切换" hidden></select>
-              </div>
-              <div class="toolbar-group">
-                <button class="btn-soft" type="button" id="btn-ai-new-thread" hidden>+ 新会话</button>
-                <button class="council-toggle" type="button" id="btn-ai-council">✦ 深度会诊</button>
-              </div>
-            </div>
-
-            <div class="scroll chat-stream" id="ai-chat-stream" role="log" aria-live="polite"></div>
-
-            <form class="composer-wrap" id="ai-composer-form">
-              <div class="ai-composer-meta row-between">
-                <span class="lbl" id="ai-policy-note" hidden></span>
-                <label class="toolbar-group lbl" id="ai-command-label" hidden>
-                  <input type="checkbox" id="ai-request-command" autocomplete="off">
-                  本次请求正式下发
-                </label>
-              </div>
-              <div class="quick-prompts" id="ai-quick-prompts">
-                <button class="chip-btn" type="button" data-q="全局 10 题现在 ROI 最高的是哪两道？NPU 和提测队列有没有堵住？">全局 ROI 排兵</button>
-                <button class="chip-btn" type="button" data-q="请查当前题目的源码、探针与最近失败实验，给出一条可执行的单变量实验工单。">查源码出工单</button>
-                <button class="chip-btn" type="button" data-q="结合踩坑墓地与近期连败情况，按 ascend-apex-probe 复核历史证据和缺口，只读分析，不派发。">评估换方向</button>
-              </div>
-              <div class="composer">
-                <textarea id="ai-input" aria-label="作战目标或指令" rows="1" maxlength="4000" placeholder="输入作战目标或指令，Enter 发送，Shift+Enter 换行..."></textarea>
-                <button class="btn-primary" type="submit" id="btn-ai-send"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#send"></use></svg>发送</button>
-              </div>
-            </form>
-          </section>
-        </div>
-
-        <!-- VIEW 3: KB FLYWHEEL -->
-        <div class="view wrap" id="view-kb" role="tabpanel" aria-labelledby="nav-kb" hidden>
-          <div id="kb-stage-seg" class="library-shelf" role="group" aria-label="知识目录">
-            <button type="button" data-stage="active" aria-pressed="true">
-              <span class="library-folder"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#book-open"></use></svg></span>
-              <span class="library-folder-label">生效</span><span class="library-count">—</span>
-            </button>
-            <button type="button" data-stage="pending" aria-pressed="false">
-              <span class="library-folder"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#clipboard-list"></use></svg></span>
-              <span class="library-folder-label">待审</span><span class="library-count">—</span>
-            </button>
-            <button type="button" data-stage="canary" aria-pressed="false">
-              <span class="library-folder"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#git-branch"></use></svg></span>
-              <span class="library-folder-label">灰度</span><span class="library-count">—</span>
-            </button>
-            <button type="button" data-stage="probes" aria-pressed="false">
-              <span class="library-folder"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#microscope"></use></svg></span>
-              <span class="library-folder-label">探针池</span><span class="library-count">—</span>
-            </button>
-            <button type="button" data-stage="audit" aria-pressed="false">
-              <span class="library-folder"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#shield-check"></use></svg></span>
-              <span class="library-folder-label">审计</span><span class="library-count">—</span>
-            </button>
-          </div>
-
-          <div class="library-tools">
-            <label class="library-search">
-              <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#search"></use></svg>
-              <input id="kb-search" aria-label="搜索规则或算子" type="search" placeholder="搜索标题、算子或内容" autocomplete="off">
-            </label>
-            <select class="pill-select" id="kb-probe-op-filter" aria-label="按算子筛选探针" hidden></select>
-            <button class="btn primary" type="button" id="btn-kb-propose" aria-haspopup="dialog" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>提交知识</button>
-            <div class="library-menu">
-              <button class="btn" id="btn-kb-more" type="button" aria-label="更多操作" aria-expanded="false" aria-controls="kb-actions">
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#ellipsis"></use></svg><span>更多操作</span>
-              </button>
-              <div class="paper" id="kb-actions" hidden>
-                <a id="link-kb-download-kit" href="/api/v1/skills/contest-kit.zip" download="ascendc-op-contest-kit.zip"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#package-check"></use></svg>下载技能包</a>
-                <button type="button" id="btn-kb-scan" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#scan-line"></use></svg>扫描策划</button>
-                <button type="button" id="btn-kb-llm-propose" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#sparkles"></use></svg><span>AI 提炼规则</span></button>
-                <button type="button" id="btn-kb-evolve" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#git-merge"></use></svg>触发演化</button>
-                <button type="button" id="btn-kb-rollback" hidden><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#clock-3"></use></svg>回滚规则</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="research-toolbar" id="kb-research-toolbar" hidden></div>
-          <section class="library-catalog" aria-labelledby="kb-catalog-label">
-            <header class="library-header">
-              <h2 id="kb-catalog-label">生效知识</h2>
-              <span id="kb-results" role="status"></span>
-              <div class="switch" role="group" aria-label="目录布局" id="kb-layout">
-                <button type="button" aria-pressed="true" aria-label="网格视图" title="网格视图" data-layout="grid"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#grid"></use></svg></button>
-                <button type="button" aria-pressed="false" aria-label="列表视图" title="列表视图" data-layout="list"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#menu"></use></svg></button>
-              </div>
-            </header>
-            <div id="kb-list" data-layout="grid"><div class="empty">正在加载知识目录…</div></div>
-            <div id="kb-pager" hidden>
-              <button type="button" id="kb-prev-page" class="btn-soft"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-left"></use></svg>上一页</button>
-              <span id="kb-page"></span>
-              <button type="button" id="kb-next-page" class="btn-soft">下一页<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg></button>
-            </div>
-          </section>
-
-          <div class="overlay right" id="kb-detail-drawer" role="dialog" aria-modal="true" aria-labelledby="kb-detail-title" hidden>
-            <div class="drawer">
-              <header class="card-head bordered">
-                <span class="tag c-purple" id="kb-detail-kind"></span>
-                <button id="btn-close-kb-detail" type="button" class="tool" aria-label="关闭知识详情"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#x"></use></svg></button>
-              </header>
-              <div class="scroll library-detail">
-                <h2 id="kb-detail-title"></h2>
-                <div class="kb-detail" id="kb-detail-body"></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="overlay right" id="kb-propose-drawer" role="dialog" aria-modal="true" aria-labelledby="kb-propose-title" hidden>
-            <form class="drawer" id="kb-propose-form">
-              <header class="card-head bordered">
-                <h2 id="kb-propose-title">提交知识</h2>
-                <button id="btn-close-kb-prop" type="button" class="tool" aria-label="关闭提交表单"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#x"></use></svg></button>
-              </header>
-              <div class="scroll library-form">
-                <label class="field"><span>所属算子</span><select class="inp mono" id="kb-prop-op" required></select></label>
-                <label class="field"><span>分类</span><select class="inp" id="kb-prop-cat"><option value="optimization">优化经验</option><option value="pitfall">踩坑/禁区</option><option value="hardware">硬件微架构</option><option value="probe">探针结论</option></select></label>
-                <label class="field"><span>效果方向</span><select class="inp" id="kb-prop-effect"><option value="improvement">正向提速</option><option value="regression">负向退化</option><option value="neutral">中性约束</option></select></label>
-                <label class="field"><span>机制标签（逗号分隔）</span><input class="inp mono" id="kb-prop-tags" type="text" placeholder="如 l1i, cold, pack64"></label>
-                <label class="field full-span"><span>核心知识结论（必填）</span><textarea class="inp" id="kb-prop-stmt" rows="5" maxlength="600" placeholder="简洁写出可复用的机制结论与实测收益" required></textarea></label>
-                <label class="field"><span>适用条件（可选）</span><input class="inp" id="kb-prop-when" type="text" maxlength="400" placeholder="什么时候适用"></label>
-                <label class="field"><span>不适用条件（可选）</span><input class="inp" id="kb-prop-when-not" type="text" maxlength="400" placeholder="什么时候禁用"></label>
-              </div>
-              <div class="modal-foot">
-                <button class="btn-soft" type="button" id="btn-kb-prop-cancel">取消</button>
-                <button class="btn-primary" type="submit">提交知识</button>
-              </div>
-            </form>
-          </div>
-        </div>
-
-        <!-- VIEW 4: COMPUTE & RUNS -->
-        <div class="view wrap" id="view-compute" role="tabpanel" aria-labelledby="nav-compute" hidden>
-          <section class="paper pool-summary" id="compute-summary" aria-label="算力概览"></section>
-          <div class="paper pool-workbench">
-            <div class="pool-tabs" role="tablist" aria-label="算力与流水分区">
-              <button type="button" id="pool-tab-resources" role="tab" aria-controls="pool-resources" aria-selected="true" data-pool-tab="resources">
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#server"></use></svg>算力资源
-              </button>
-              <button type="button" id="pool-tab-queue" role="tab" aria-controls="pool-queue" aria-selected="false" tabindex="-1" data-pool-tab="queue">
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#clipboard-list"></use></svg>评测队列
-              </button>
-              <button type="button" id="pool-tab-runs" role="tab" aria-controls="pool-runs" aria-selected="false" tabindex="-1" data-pool-tab="runs">
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#activity"></use></svg>实验流水
-              </button>
-              <button type="button" id="pool-tab-budget" role="tab" aria-controls="pool-budget" aria-selected="false" tabindex="-1" data-pool-tab="budget">
-                <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#gauge"></use></svg>探针预算
-              </button>
-            </div>
-
-            <div id="pool-resources" role="tabpanel" aria-labelledby="pool-tab-resources">
-              <section class="pool-fleet">
-                <div class="pool-head">
-                  <h2>910B 算力池<span id="pool-node-count"></span></h2>
-                  <button class="btn-primary" type="button" id="btn-compute-mount-npu"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>挂载 NPU</button>
-                </div>
-                <div id="compute-npu-rack"></div>
-              </section>
-              <aside class="pool-rail" aria-label="提测与在线端">
-                <div class="pool-head">
-                  <h2>提测通道</h2>
-                  <button class="btn-link" type="button" id="btn-compute-mount-sub"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg>提测端</button>
-                </div>
-                <div id="compute-judge-box"></div>
-                <div class="pool-head">
-                  <h2>在线执行端<span id="pool-agent-count"></span></h2>
-                  <button class="btn-link" type="button" id="pool-mount-agent">接入指引<svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#arrow-up-right"></use></svg></button>
-                </div>
-                <div id="pool-agents"></div>
-              </aside>
-            </div>
-
-            <section id="pool-queue" role="tabpanel" aria-labelledby="pool-tab-queue" hidden>
-              <div class="pool-head"><h2>等待评测<span id="pool-wait-count"></span></h2><span id="pool-wait-time"></span></div>
-              <div id="compute-queue-strip"></div>
-            </section>
-
-            <section id="pool-runs" role="tabpanel" aria-labelledby="pool-tab-runs" hidden>
-              <div class="pool-head">
-                <h2>实验记录<span id="pool-run-count" role="status"></span></h2>
-                <div class="pool-filters">
-                  <select class="pill-select" id="run-filter-op" aria-label="按算子筛选"></select>
-                  <select class="pill-select" id="run-filter-decision" aria-label="按裁决筛选">
-                    <option value="">全部裁决</option>
-                    <option value="queued_eval">排队评测</option>
-                    <option value="promoted">已晋升</option>
-                    <option value="queued_main">排队冲榜</option>
-                    <option value="queued_probe">排队探针</option>
-                    <option value="probe_only_completed">探针完成</option>
-                    <option value="gate_failed">门禁失败</option>
-                    <option value="eval_failed">评测失败</option>
-                    <option value="probe_rejected">探针驳回</option>
-                    <option value="no_gain">无显著增益</option>
-                    <option value="needs_rebase">需重基线</option>
-                    <option value="rolled_back">已回滚</option>
-                    <option value="canceled">已取消</option>
-                  </select>
-                </div>
-              </div>
-              <table class="pool-runs-table" aria-label="实验流水">
-                <thead><tr>
-                  <th>实验编号</th><th>算子</th><th>分桶 / 策略</th><th>提交人</th><th>回传分</th><th>裁决</th><th>操作</th>
-                </tr></thead>
-                <tbody id="runs-tbody"></tbody>
-              </table>
-              <button class="btn-soft" id="pool-more-runs" type="button" hidden>加载更多</button>
-            </section>
-
-            <section id="pool-budget" role="tabpanel" aria-labelledby="pool-tab-budget" hidden>
-              <div class="pool-head">
-                <h2>预算与通道</h2>
-                <select class="pill-select" id="pool-budget-op" aria-label="按算子查看预算"></select>
-              </div>
-              <div id="compute-budget-ledger"></div>
-            </section>
-          </div>
-        </div>
-
-        <!-- VIEW 5: SETTINGS & TEAM -->
-        <div class="view wrap" id="view-settings" role="tabpanel" aria-labelledby="nav-settings" hidden>
-          <aside class="settings-rail paper">
-            <div class="settings-team">
-              <span class="settings-emblem" aria-hidden="true"></span>
-              <div><strong id="settings-team-name"></strong><span id="settings-team-role"></span></div>
-            </div>
-            <nav id="set-seg" aria-label="设置分类">
-                <button type="button" id="settings-tab-members" data-set="members" aria-controls="set-pane-members" aria-pressed="true">
-                  <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#users"></use></svg><span>战队成员<small>账号与邀请链接</small></span><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg>
-                </button>
-                <button type="button" id="settings-tab-policy" data-set="policy" aria-controls="set-pane-policy" aria-pressed="false">
-                  <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#sliders-horizontal"></use></svg><span>冲榜策略<small>榜单绑定与算子配置</small></span><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg>
-                </button>
-                <button type="button" id="settings-tab-llm" data-set="llm" aria-controls="set-pane-llm" aria-pressed="false">
-                  <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#bot"></use></svg><span>AI 模型<small>接口、策略与模板</small></span><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg>
-                </button>
-                <button type="button" id="settings-tab-governance" data-set="governance" aria-controls="set-pane-governance" aria-pressed="false">
-                  <svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#shield-check"></use></svg><span>探针治理<small>协议、材料与迁移</small></span><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#chevron-right"></use></svg>
-                </button>
-            </nav>
-            <div class="settings-connect">
-              <button class="btn-soft" type="button" id="btn-set-onboard"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#cable"></use></svg>一键接入向导</button>
-            </div>
-          </aside>
-          <section class="settings-content">
-            <div class="card" id="set-pane-members" aria-labelledby="settings-tab-members">
-              <div class="card-head">
-                <h2>战队成员<span class="member-count num" id="settings-member-total"></span></h2>
-                <div class="toolbar-group" id="members-captain-actions" hidden>
-                  <button class="btn-soft" type="button" id="btn-create-invite"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#link-2"></use></svg>生成邀请链接</button>
-                  <button class="btn-primary" type="button" id="btn-toggle-add-member" aria-expanded="false" aria-controls="member-add-form"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#user-plus"></use></svg>添加成员</button>
-                </div>
-              </div>
-              <div class="pane-body">
-                <div class="invite-banner" id="invite-result-box" hidden>
-                  <div><strong>邀请链接已生成</strong><code class="mono" id="invite-result-url"></code></div>
-                  <button class="btn-soft" type="button" id="btn-copy-invite">复制</button>
-                </div>
-                <form class="settings-grid inline-card" id="member-add-form" hidden>
-                  <h3 class="full-span">添加成员</h3>
-                  <label class="field"><span>登录账号</span><input class="inp mono" id="add-member-username" type="text" autocomplete="off" placeholder="账号或邮箱" minlength="2" maxlength="80" required></label>
-                  <label class="field"><span>显示名称</span><input class="inp" id="add-member-display" type="text" minlength="1" maxlength="80" required></label>
-                  <label class="field"><span>初始密码（≥8位）</span><input class="inp" id="add-member-password" type="password" autocomplete="new-password" minlength="8" maxlength="128" required></label>
-                  <label class="field"><span>角色</span><select class="inp" id="add-member-role"><option value="contributor">队员</option><option value="reader">只读成员</option><option value="maintainer">队长</option></select></label>
-                  <div class="full-span form-end">
-                    <button class="btn-soft" type="button" id="btn-cancel-add-member">取消</button>
-                    <button class="btn-primary" type="submit">确认添加</button>
-                  </div>
-                </form>
-                <div class="member-filters">
-                  <label class="member-query"><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#search"></use></svg><input type="search" id="member-query" placeholder="搜索成员或账号" aria-label="搜索成员或账号"></label>
-                  <select class="inp" id="member-role-filter" aria-label="筛选成员角色">
-                    <option value="">全部角色</option>
-                    <option value="maintainer">队长</option>
-                    <option value="contributor">队员</option>
-                    <option value="reader">只读成员</option>
-                  </select>
-                  <span class="member-stats num" id="member-stats" aria-live="polite"></span>
-                </div>
-                <table class="clean-table member-table" aria-label="战队成员">
-                  <thead><tr><th>成员</th><th>角色</th><th>状态</th><th>活跃凭证</th><th>操作</th></tr></thead>
-                  <tbody id="members-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-            <div class="card" id="invites-section" hidden>
-              <div class="card-head">
-                <h2>邀请链接</h2>
-                <span class="member-stats" id="invite-stats"></span>
-              </div>
-              <div class="pane-body">
-                <table class="clean-table invite-table" aria-label="邀请链接">
-                  <thead><tr><th>角色</th><th>使用次数</th><th>有效期至</th><th>操作</th></tr></thead>
-                  <tbody id="invites-tbody"></tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="card" id="set-pane-policy" aria-labelledby="settings-tab-policy" hidden>
-              <div class="card-head bordered">
-                <h2>冲榜策略</h2>
-                <span class="tag c-muted" id="policy-lock-badge">读取策略中…</span>
-              </div>
-              <div class="pane-body">
-                <form class="settings-grid" id="board-config-form">
-                  <label class="field full-span">
-                    <span>线上榜单队名</span>
-                    <div class="inline-row">
-                      <input class="inp" id="board-team-name" type="text" maxlength="120" placeholder="输入在赛事榜单显示的队名">
-                      <button class="btn-primary" type="submit" id="btn-save-board-team" hidden>保存并同步</button>
-                    </div>
-                  </label>
-                </form>
-                <form class="settings-grid" id="policy-form" hidden>
-                  <label class="field full-span"><span>选择算子</span><select class="inp mono" id="policy-op-select"></select></label>
-                  <label class="field"><span>最小晋升增益</span><input class="inp mono" id="policy-min-gain" required type="number" step="0.1" min="0" max="100" value="0.8"></label>
-                  <label class="field"><span>大 Shape 封口阈值</span><input class="inp mono" id="policy-large-ratio" required type="number" step="0.01" min="0.5" max="1.5" value="0.95"></label>
-                  <label class="field"><span>每日主号预留次数</span><input class="inp mono" id="policy-daily-reserve" required type="number" step="1" min="0" max="50" value="3"></label>
-                  <label class="field"><span>单题租约时长（分钟，30–180）</span><input class="inp mono" id="policy-lease-minutes" type="number" step="5" min="30" max="180" value="90"></label>
-                  <label class="toggle-box full-span">
-                    <span>主号自动冲榜晋升</span>
-                    <input id="policy-auto-promote" type="checkbox">
-                  </label>
-                  <div class="full-span form-end" id="policy-captain-actions" hidden>
-                    <button class="btn-danger" type="button" id="btn-unlock-rollback" hidden>解除保护锁</button>
-                    <button class="btn-primary" type="submit">保存策略</button>
-                  </div>
-                </form>
-              </div>
-            </div>
-
-            <div class="card" id="set-pane-llm" aria-labelledby="settings-tab-llm" hidden>
-              <div class="card-head bordered">
-                <h2>AI 模型与模板库</h2>
-                <span class="tag c-blue mono" id="llm-quota-pill">读取额度中…</span>
-              </div>
-              <div class="pane-body">
-                <div class="segment mb-14" id="llm-sub-seg" aria-label="AI 设置">
-                  <button type="button" class="active" data-llm="providers" aria-pressed="true">模型接口</button>
-                  <button type="button" data-llm="profiles" aria-pressed="false">上下文策略</button>
-                  <button type="button" data-llm="templates" aria-pressed="false">预置模板</button>
-                </div>
-
-                <div id="llm-pane-providers">
-                  <details class="settings-editor">
-                    <summary><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg><span>新增模型接口</span><span>编辑模型接口</span></summary>
-                    <form class="settings-grid inline-card" id="provider-form" hidden>
-                      <label class="field"><span>接口名称</span><input class="inp" id="prov-name" type="text" placeholder="如 DeepSeek / OpenRouter" required></label>
-                      <label class="field"><span>Base URL</span><input class="inp mono" id="prov-url" type="text" placeholder="api.deepseek.com/v1" required></label>
-                      <label class="field"><span>API Key（加密存储）</span><input class="inp mono" id="prov-key" type="password" autocomplete="off" placeholder="编辑留空保留原密钥"></label>
-                      <label class="field"><span>默认模型</span>
-                        <div class="inline-row">
-                          <input class="inp mono" id="prov-model" type="text" list="prov-model-list" placeholder="如 deepseek-reasoner">
-                          <datalist id="prov-model-list"></datalist>
-                          <button class="btn-soft" type="button" id="btn-fetch-models">拉取</button>
-                        </div>
-                      </label>
-                      <div class="full-span form-end">
-                        <button class="btn-soft" type="button" id="btn-prov-cancel" hidden>取消编辑</button>
-                        <button class="btn-primary" type="submit" id="btn-prov-save">保存接口</button>
-                      </div>
-                    </form>
-                  </details>
-                  <div class="stack-list" id="providers-list"></div>
-                </div>
-
-                <div id="llm-pane-profiles" hidden>
-                  <details class="settings-editor">
-                    <summary><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg><span>新增上下文策略</span><span>编辑上下文策略</span></summary>
-                    <form class="settings-grid inline-card" id="profile-cfg-form" hidden>
-                      <label class="field"><span>配置名称</span><input class="inp" id="prof-name" type="text" placeholder="默认总指挥" required></label>
-                      <label class="field"><span>角色</span><select class="inp" id="prof-role"><option value="commander">总指挥</option><option value="supervisor">督察</option><option value="probe_analyst">探针分析</option></select></label>
-                      <label class="field"><span>模型接口</span><select class="inp" id="prof-provider"></select></label>
-                      <label class="field"><span>指定模型</span><input class="inp mono" id="prof-model" type="text" placeholder="留空用接口默认"></label>
-                      <label class="field"><span>自动档位</span><select class="inp" id="prof-automode"><option value="tiered_auto">分级自动</option><option value="full_auto">全自动</option><option value="manual_approval">人工审批</option></select></label>
-                      <label class="field"><span>思考等级</span><select class="inp" id="prof-reasoning"><option value="">默认</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-                      <label class="field full-span"><span>System Prompt</span><textarea class="inp mono" id="prof-prompt" rows="3" placeholder="留空使用内置总指挥提示词"></textarea></label>
-                      <div class="full-span form-end">
-                        <button class="btn-soft" type="button" id="btn-prof-cancel" hidden>取消编辑</button>
-                        <button class="btn-primary" type="submit">保存策略</button>
-                      </div>
-                    </form>
-                  </details>
-                  <div class="stack-list" id="profiles-list"></div>
-                </div>
-
-                <div id="llm-pane-templates" hidden>
-                  <details class="settings-editor">
-                    <summary><svg class="ic" aria-hidden="true"><use href="/manage/assets/apex-symbols.svg?v=2#plus"></use></svg><span>新增模板</span><span>编辑模板</span></summary>
-                    <form class="settings-grid inline-card" id="template-cfg-form" hidden>
-                      <label class="field"><span>模板 Key</span><input class="inp mono" id="tpl-key" type="text" maxlength="80" placeholder="如 commander_custom" required></label>
-                      <label class="field"><span>分类</span><select class="inp" id="tpl-category"><option value="prompt">prompt</option><option value="archetype">archetype</option><option value="dossier">dossier</option></select></label>
-                      <label class="field full-span"><span>标题</span><input class="inp" id="tpl-title" type="text" maxlength="140" placeholder="模板名称" required></label>
-                      <label class="field full-span"><span>说明（可选）</span><input class="inp" id="tpl-desc" type="text" maxlength="400" placeholder="用途说明"></label>
-                      <label class="field full-span"><span>模板内容（支持 JSON 或纯提示词文本）</span><textarea class="inp mono" id="tpl-content" rows="4" placeholder='{"system_prompt": "..."} 或直接输入提示词' required></textarea></label>
-                      <div class="full-span form-end">
-                        <button class="btn-soft" type="button" id="btn-tpl-cancel" hidden>取消编辑</button>
-                        <button class="btn-primary" type="submit">保存模板</button>
-                      </div>
-                    </form>
-                  </details>
-                  <div class="stack-list" id="templates-list"></div>
-                </div>
-              </div>
-            </div>
-
-            <div class="card" id="set-pane-governance" aria-labelledby="settings-tab-governance" hidden>
-              <div class="card-head bordered">
-                <h2>探针治理与迁移</h2>
-                <span class="tag c-blue" id="governance-mode" hidden></span>
-              </div>
-              <div class="pane-body stack-list" id="governance-body"></div>
-            </div>
-          </section>
-        </div>
-
-        <!-- OVERLAY 1: OP HOLOGRAM DRAWER -->
-        <div class="overlay right" id="op-drawer" role="dialog" aria-modal="true" aria-labelledby="dr-title" hidden>
-          <div class="drawer">
-            <div class="card-head bordered">
-              <h2 class="mono" id="dr-title">--</h2>
-              <button class="btn-soft" type="button" id="btn-close-drawer">关闭</button>
-            </div>
-            <div class="drawer-bar">
-              <div class="segment" id="dr-seg">
-                <button type="button" class="active" data-dr="buckets">分桶</button>
-                <button type="button" data-dr="runs">流水</button>
-                <button type="button" data-dr="probes">探针</button>
-                <button type="button" data-dr="dossier">档案</button>
-              </div>
-              <div class="toolbar-group">
-                <button class="btn-link" type="button" id="btn-dr-sync-board">同步本题榜单</button>
-                <button class="btn-link" type="button" id="btn-dr-download" hidden>下载基线</button>
-              </div>
-            </div>
-            <div class="scroll drawer-body" id="dr-body"></div>
-            <div class="modal-foot spread-foot">
-              <div class="toolbar-group" id="dr-captain-bar" hidden>
-                <button class="btn-soft" type="button" id="btn-dr-toggle-promote">切换自动晋升</button>
-                <button class="btn-danger" type="button" id="btn-dr-unlock" hidden>解除保护锁</button>
-              </div>
-              <button class="btn-primary" type="button" id="btn-dr-ask-ai">进入 AI 指挥台</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- OVERLAY 2: 30s ONBOARDING (4-in-1) -->
-        <div class="overlay" id="modal-onboard" role="dialog" aria-modal="true" aria-labelledby="onboard-title" hidden>
-          <div class="modal">
-            <div class="card-head bordered">
-              <h2 id="onboard-title">一键接入</h2>
-              <button class="btn-soft" type="button" id="btn-close-onboard">关闭</button>
-            </div>
-            <div class="modal-body">
-              <div class="soft-box row-between" id="ob-token">
-                <code class="mono" id="onboard-token-val">点击右侧生成个人接入凭证</code>
-                <button class="btn-primary" type="button" id="btn-issue-token">生成凭证</button>
-              </div>
-              <div class="segment" id="onboard-seg">
-                <button type="button" class="active" data-ob="mcp">MCP</button>
-                <button type="button" data-ob="gemini" id="ob-gemini" hidden>Gemini OAuth</button>
-                <button type="button" data-ob="coder">Coder Worker</button>
-                <button type="button" data-ob="npu">910B NPU</button>
-                <button type="button" data-ob="submitter">本地提测端</button>
-              </div>
-              <div class="soft-box" id="ob-gemini-opts" hidden>
-                <select class="inp" id="ob-gemini-client" aria-label="Gemini 客户端">
-                  <option value="cli">Gemini CLI</option>
-                  <option value="web">Gemini 网页版</option>
-                </select>
-                <span class="lbl" id="ob-gemini-help"></span>
-              </div>
-              <div class="inline-row" id="ob-npu-opts" hidden>
-                <select class="inp" id="ob-npu-vis" aria-label="共享模式"><option value="team_shared">共享给战队</option><option value="personal_only">仅自己用</option></select>
-                <input class="inp mono" id="ob-npu-dev" type="number" min="0" max="15" value="0" aria-label="Device ID">
-                <input class="inp mono" id="ob-npu-name" type="text" value="npu-910b-0" aria-label="节点名">
-              </div>
-              <div class="inline-row" id="ob-sub-opts" hidden>
-                <select class="inp" id="ob-sub-kind" aria-label="提测通道"><option value="probe">探针端 (probe)</option><option value="main">主号端 (main)</option></select>
-                <input class="inp mono" id="ob-sub-path" type="text" value="~/.cannjudge/session.json" aria-label="会话路径">
-              </div>
-              <pre class="code-snippet" id="onboard-code"></pre>
-            </div>
-            <div class="modal-foot">
-              <button class="btn-soft" type="button" id="btn-copy-onboard">复制命令</button>
-              <button class="btn-primary" type="button" id="btn-done-onboard">完成</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- OVERLAY 3: DIFF MODAL -->
-        <div class="overlay" id="modal-diff" role="dialog" aria-modal="true" aria-labelledby="diff-title" hidden>
-          <div class="modal">
-            <div class="card-head bordered">
-              <h2 class="mono" id="diff-title">实验改动</h2>
-              <button class="btn-soft" type="button" id="btn-close-diff">关闭</button>
-            </div>
-            <div class="modal-body">
-              <div class="soft-box" id="diff-meta-box"></div>
-              <pre class="code-snippet" id="diff-content"></pre>
-            </div>
-            <div class="modal-foot">
-              <button class="btn-soft" type="button" id="btn-diff-cancel">关闭</button>
-              <button class="btn-primary" type="button" id="btn-diff-ask-ai">让 AI 诊断</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- OVERLAY 4: PROFILE MODAL -->
         <div class="overlay" id="modal-brief" role="dialog" aria-modal="true" aria-labelledby="aw-brief-title" hidden>
           <div class="modal sm">
             <div class="card-head bordered">
-              <h2 id="aw-brief-title">今日简报</h2>
+              <h2 id="aw-brief-title">赛况速览</h2>
               <button class="btn-soft" type="button" id="btn-close-brief">关闭</button>
             </div>
             <div class="modal-body" id="aw-brief-content"></div>
@@ -998,53 +283,13 @@
             </form>
           </div>
         </div>
-
-        <!-- OVERLAY 5: NEW TASK MODAL -->
-        <div class="overlay" id="modal-task" role="dialog" aria-modal="true" aria-labelledby="task-modal-title" hidden>
-          <div class="modal sm">
-            <div class="card-head bordered">
-              <h2 id="task-modal-title">新建指挥工单</h2>
-              <button class="btn-soft" type="button" id="btn-close-task">关闭</button>
-            </div>
-            <form id="new-task-form">
-              <div class="modal-body">
-                <div class="two-col">
-                  <label class="field"><span>目标算子</span><select class="inp mono" id="nt-op" required></select></label>
-                  <label class="field"><span>类型</span>
-                    <select class="inp" id="nt-kind">
-                      <option value="RUN_EXPERIMENT">实验工单</option>
-                      <option value="REQUEST_PROBE">精准探针</option>
-                      <option value="REDIRECT">切方向</option>
-                      <option value="BAN_HYPOTHESIS">拉黑方向</option>
-                      <option value="FORCE_HANDOFF">强制换班</option>
-                    </select>
-                  </label>
-                </div>
-                <label class="field"><span>工单标题</span><input class="inp" id="nt-title" type="text" maxlength="160" required></label>
-                <label class="field"><span>目标与假设</span><textarea class="inp" id="nt-goal" rows="2" maxlength="2000"></textarea></label>
-                <label class="field"><span>修改文件（选填）</span><input class="inp mono" id="nt-path" type="text" maxlength="200" placeholder="如 op_host/tiling.cpp"></label>
-              </div>
-              <div class="modal-foot">
-                <button class="btn-soft" type="button" id="btn-cancel-task">取消</button>
-                <button class="btn-primary" type="submit">创建工单</button>
-              </div>
+      <div class="overlay" id="modal-edit" role="dialog" aria-modal="true" aria-labelledby="edit-title" hidden>
+          <div class="modal">
+            <div class="card-head bordered"><h2 id="edit-title"></h2><button class="btn-soft" type="button" id="btn-close-edit">取消</button></div>
+            <form id="edit-form">
+              <div id="edit-body" class="modal-body"></div>
+              <div class="modal-foot"><span role="alert" class="c-red" id="edit-error"></span><button id="edit-submit" type="submit" class="btn-primary">确认</button></div>
             </form>
-          </div>
-        </div>
-
-        <!-- OVERLAY 6: CONFIRM MODAL -->
-        <div class="overlay" id="modal-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
-          <div class="modal sm">
-            <div class="card-head bordered">
-              <h2 id="confirm-title">确认操作</h2>
-            </div>
-            <div class="modal-body">
-              <p id="confirm-msg"></p>
-            </div>
-            <div class="modal-foot">
-              <button class="btn-soft" type="button" id="btn-confirm-cancel">取消</button>
-              <button class="btn-danger" type="button" id="btn-confirm-ok">确认</button>
-            </div>
           </div>
         </div>
     </main>

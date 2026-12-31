@@ -16,6 +16,8 @@ from app.governance.verification_routes import (
     SubmitVerificationInput,
     VerifyTaskQuery,
 )
+from app.platform.batches import BatchId
+from app.publisher.schemas import ContextTag
 from app.schemas import BatchInput, EvidenceInput, FamilyProposalInput, ProposalInput
 
 server = FastMCP("Ascend Apex Hub")
@@ -26,7 +28,9 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _request(path: str, payload: dict | None = None) -> dict[str, Any]:
+def _request(
+    path: str, payload: dict | None = None, *, batch_id: BatchId | None = None
+) -> dict[str, Any]:
     endpoint = os.getenv("APEX_HUB_URL", "http://127.0.0.1:8000").rstrip("/")
     parsed = urlsplit(endpoint)
     loopback = parsed.scheme == "http" and parsed.hostname in {
@@ -57,6 +61,8 @@ def _request(path: str, payload: dict | None = None) -> dict[str, Any]:
             "Content-Type": "application/json",
         },
     )
+    if batch_id is not None:
+        request.add_header("X-Apex-Batch", batch_id)
     opener = build_opener(ProxyHandler({}), NoRedirect())
     try:
         with opener.open(request, timeout=10) as response:
@@ -93,8 +99,9 @@ def kb_search(
     context: dict | None = None,
     limit: int = 20,
     cursor: int = 0,
+    batch_id: BatchId = "b1",
 ) -> dict[str, Any]:
-    """Search knowledge in an explicitly pinned release."""
+    """Search a pinned release for the selected competition batch."""
     return _request(
         "/search",
         {
@@ -104,13 +111,22 @@ def kb_search(
             "limit": limit,
             "cursor": cursor,
         },
+        batch_id=batch_id,
     )
 
 
 @server.tool()
-def kb_get(entry_id: UUID, release: int) -> dict[str, Any]:
-    """Read a knowledge entry by ID in a pinned release."""
-    return _request(f"/knowledge/{entry_id}?{urlencode({'release': release})}")
+def kb_get(
+    entry_id: UUID,
+    release: int,
+    batch_id: BatchId = "b1",
+    op_slug: ContextTag | None = None,
+) -> dict[str, Any]:
+    """Read a pinned entry. Pass op_slug to select one problem in a multi-operator scope."""
+    params: dict[str, int | str] = {"release": release}
+    if op_slug is not None:
+        params["op_slug"] = op_slug
+    return _request(f"/knowledge/{entry_id}?{urlencode(params)}", batch_id=batch_id)
 
 
 @server.tool()

@@ -3,7 +3,7 @@
 from alembic import op
 
 revision = "0031_self_profile"
-down_revision = "0030_council_storage"
+down_revision = "0024_member_removal"
 branch_labels = depends_on = None
 
 ROLE = "apex_hub_api"
